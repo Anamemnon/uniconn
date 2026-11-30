@@ -374,6 +374,44 @@ class LocalTransport(BaseTransport):
         return self._connected
 
     @staticmethod
+    def _has_unquoted_single_quote(command: str) -> bool:
+        """Проверить наличие одинарной кавычки вне двойных кавычек."""
+        in_double = False
+        escaped = False
+        for ch in command:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                if in_double:
+                    escaped = True
+                continue
+            if ch == '"':
+                in_double = not in_double
+            elif ch == "'" and not in_double:
+                return True
+        return False
+
+    @classmethod
+    def _tokenize_windows_posix_command(cls, command: str) -> list[str] | None:
+        """Токенизировать POSIX-подобную строку команды на Windows без порчи путей."""
+        cmd_stripped = command.strip()
+        cmd_first = cmd_stripped.split(None, 1)[0].lower() if cmd_stripped else ""
+        if not (cls._has_unquoted_single_quote(command) or cmd_first in _POLYFILL_CMDS):
+            return None
+        try:
+            parts = shlex.split(command, posix=True)
+        except ValueError:
+            return None
+        if not parts:
+            return None
+        has_shell_operators = any(
+            token in ("&&", "||", "|", ";", "&") or token.startswith((">", "<"))
+            for token in parts
+        )
+        return None if has_shell_operators else parts
+
+    @staticmethod
     def _prepare_cmd_for_platform(command: str | Sequence[str]) -> str:
         """Адаптировать экранирование аргументов (POSIX shlex vs Windows CommandLineToArgvW)."""
         if sys.platform != "win32":
@@ -391,30 +429,11 @@ class LocalTransport(BaseTransport):
         if not isinstance(command, str):
             return str(command)
 
-        cmd_stripped = command.strip()
-        cmd_first = cmd_stripped.split(None, 1)[0].lower() if cmd_stripped else ""
-        needs_tokenization = (
-            "'" in command
-            or cmd_first in _POLYFILL_CMDS
-            or any(
-                cmd_stripped.lower().startswith(f"{cmd} ")
-                for cmd in _POLYFILL_CMDS
-            )
-        )
-        if needs_tokenization:
-            try:
-                parts = shlex.split(command, posix=True)
-                if parts:
-                    has_shell_operators = any(
-                        token in ("&&", "||", "|", ";", "&") or token.startswith((">", "<"))
-                        for token in parts
-                    )
-                    if not has_shell_operators:
-                        polyfilled = _apply_windows_polyfills(parts)
-                        final_parts = polyfilled if polyfilled is not None else parts
-                        return subprocess.list2cmdline(final_parts)
-            except ValueError:
-                pass
+        parts = LocalTransport._tokenize_windows_posix_command(command)
+        if parts is not None:
+            polyfilled = _apply_windows_polyfills(parts)
+            final_parts = polyfilled if polyfilled is not None else parts
+            return subprocess.list2cmdline(final_parts)
 
         return command
 
@@ -429,7 +448,6 @@ class LocalTransport(BaseTransport):
         raw_cmd_str = (
             command if isinstance(command, str) else " ".join(str(c) for c in command)
         )
-        cmd_to_exec = self._prepare_cmd_for_platform(command)
 
         env = kwargs.get("env")
         final_env: dict[str, str] | None = {**os.environ, **env} if env else None
@@ -456,27 +474,28 @@ class LocalTransport(BaseTransport):
         if stdin_bytes is not None:
             proc_kwargs["stdin"] = asyncio.subprocess.PIPE
 
-        # Определение способа запуска: exec (без shell) vs shell
+        # Определение способа запуска: exec (без shell) vs shell без повторной токенизации
         exec_parts: list[str] | None = None
         if isinstance(command, (list, tuple)):
             parts = [str(c) for c in command]
             if sys.platform == "win32":
                 polyfilled = _apply_windows_polyfills(parts)
                 exec_parts = polyfilled if polyfilled is not None else parts
+                cmd_to_exec = subprocess.list2cmdline(exec_parts)
             else:
                 exec_parts = parts
+                cmd_to_exec = shlex.join(parts)
         elif isinstance(command, str) and sys.platform == "win32":
-            cmd_stripped = command.strip()
-            cmd_first = cmd_stripped.split(None, 1)[0].lower() if cmd_stripped else ""
-            if "'" in command or cmd_first in _POLYFILL_CMDS:
-                with contextlib.suppress(ValueError):
-                    sh_parts = shlex.split(command, posix=True)
-                    has_ops = any(
-                        t in ("&&", "||", "|", ";", "&") or t.startswith((">", "<"))
-                        for t in sh_parts
-                    )
-                    if not has_ops:
-                        exec_parts = _apply_windows_polyfills(sh_parts)
+            sh_parts = self._tokenize_windows_posix_command(command)
+            if sh_parts is not None:
+                polyfilled = _apply_windows_polyfills(sh_parts)
+                exec_parts = polyfilled
+                final_parts = polyfilled if polyfilled is not None else sh_parts
+                cmd_to_exec = subprocess.list2cmdline(final_parts)
+            else:
+                cmd_to_exec = command
+        else:
+            cmd_to_exec = str(command)
 
         return exec_parts, cmd_to_exec, proc_kwargs, raw_cmd_str, stdin_bytes
 

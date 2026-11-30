@@ -36,11 +36,11 @@ This guide explains how ``uniconn`` works under the hood: how ``Connection`` and
                      │  1. ContextMiddleware (cd / env)                   │
                      │  2. HITLApprovalMiddleware (optional 2-phase auth) │
                      │  3. PolicyGuardrailMiddleware (optional AST/ABAC)  │
-                     │  4. SudoMiddleware (sudo -S / -n + stdin injection)│
-                     │  5. HookMiddleware (before_run / after_run)        │
-                     │  6. DryRunMiddleware (synthetic Result on dry_run) │
-                     │  7. ObservabilityMiddleware (logs, raise_on_error) │
-                     │  8. AutoDiagnosticMiddleware (root-cause probes)   │
+                     │  4. HookMiddleware (before_run / after_run)        │
+                     │  5. DryRunMiddleware (synthetic Result on dry_run) │
+                     │  6. ObservabilityMiddleware (logs, raise_on_error) │
+                     │  7. AutoDiagnosticMiddleware (root-cause probes)   │
+                     │  8. SudoMiddleware (sudo -n/-S + stdin injection)  │
                      │  9. CircuitBreakerMiddleware (CLOSED/OPEN/HALF)    │
                      │ 10. RateLimitMiddleware (async Token Bucket)       │
                      │ 11. RetryMiddleware (Exponential Backoff + Jitter) │
@@ -91,20 +91,20 @@ Exact Middleware Execution Order
      - ``PolicyGuardrailMiddleware`` *(optional)*
      - If attached, parses the shell command into an Abstract Syntax Tree (``CommandASTParser``) to unwrap nested ``sudo``/``sh -c``/``base64`` wrappers and evaluates ABAC/OPA rules (raising ``PolicyViolationError`` on ``DENY``).
    * - **4**
-     - ``SudoMiddleware``
-     - If ``request.sudo=True``, transforms ``request.exec_command`` into ``sudo -S -p '' [-u user] -- sh -c '...'`` (when a password is provided via ``sudo_password`` or ``ConnectionConfig``) and prepends the secret password to ``request.transport_kwargs["input"]``, or uses ``sudo -n`` for passwordless sudo.
-   * - **5**
      - ``HookMiddleware``
      - Invokes all registered ``before_run(command, host, transport_kwargs)`` callbacks before downstream execution, and ``after_run(result)`` callbacks after downstream execution completes.
-   * - **6**
+   * - **5**
      - ``DryRunMiddleware``
      - If ``request.dry_run=True`` (or connection-wide ``dry_run=True``), logs ``command.dry_run`` and immediately short-circuits the pipeline, returning a synthetic ``Result(exit_code=0, stdout="", _dry_run=True)`` without touching the network or circuit breaker.
-   * - **7**
+   * - **6**
      - ``ObservabilityMiddleware``
      - Binds ``host``, ``transport``, and ``uri_safe`` to ``structlog`` context, logs ``command.start`` and ``command.finish`` (redacting command text if ``sensitive=True``), invokes ``on_error`` hooks on exception, and calls ``result.raise_for_status()`` if ``raise_on_error=True``.
-   * - **8**
+   * - **7**
      - ``AutoDiagnosticMiddleware``
      - If ``result.exit_code != 0`` and ``diagnose=True`` (or ``conn.auto_diagnostics=True``), runs bounded root-cause probes (within ``timeout_budget=2.0s``) using the platform strategy (Linux, Windows, or Passive) and attaches ``DiagnosticSummary`` to ``result.diagnostic``.
+   * - **8**
+     - ``SudoMiddleware``
+     - If ``request.sudo=True``, probes ``sudo -n`` first when a password is configured (to avoid leaking secrets into ``stdin`` on ``NOPASSWD`` hosts) and automatically falls back to ``sudo -S -k -p '' [-u user] -- sh -c '...'`` (caching the per-user result), without triggering outer hooks, ``raise_on_error``, or diagnostic probes on the speculative ``sudo -n`` attempt.
    * - **9**
      - ``CircuitBreakerMiddleware``
      - Checks ``conn.circuit_breaker``. If the circuit is ``OPEN``, immediately raises ``CircuitOpenError`` without network I/O. Records ``record_success()`` on completion or ``record_failure()`` on ``ConnectionError`` / ``TimeoutError``.
@@ -122,8 +122,9 @@ Exact Middleware Execution Order
 
    Understanding middleware order explains key operational guarantees:
 
-   - Because ``HookMiddleware`` (Step 5) sits **before** ``DryRunMiddleware`` (Step 6), your ``before_run`` and ``after_run`` audit hooks still fire during ``dry_run=True`` simulations!
-   - Because ``ObservabilityMiddleware`` (Step 7) sits **outside** ``AutoDiagnosticMiddleware`` (Step 8), when ``raise_on_error=True`` raises ``ExecutionError``, ``err.diagnostic`` is **already populated** with the root-cause ``DiagnosticSummary``.
+   - Because ``HookMiddleware`` (Step 4) sits **before** ``DryRunMiddleware`` (Step 5), your ``before_run`` and ``after_run`` audit hooks still fire during ``dry_run=True`` simulations!
+   - Because ``ObservabilityMiddleware`` (Step 6) sits **outside** ``AutoDiagnosticMiddleware`` (Step 7), when ``raise_on_error=True`` raises ``ExecutionError``, ``err.diagnostic`` is **already populated** with the root-cause ``DiagnosticSummary``.
+   - Because ``SudoMiddleware`` (Step 8) sits **inside** ``HookMiddleware``, ``ObservabilityMiddleware``, and ``AutoDiagnosticMiddleware``, a speculative ``sudo -n`` probe followed by ``sudo -S`` fallback never triggers duplicate hooks, premature ``ExecutionError``, or wasted diagnostic probes (nor leaks ``sudo_password`` into ``before_run``).
    - Because ``CircuitBreakerMiddleware`` (Step 9) sits **outside** ``RetryMiddleware`` (Step 11), a single ``conn.run()`` call only trips the circuit breaker after all retry attempts for that call have been exhausted.
 
 4. Deep Dive: Core Subsystems

@@ -73,11 +73,11 @@ class CommandPipeline:
                 hook_mw = HookMiddleware(self._conn)
                 self._middlewares = [
                     ContextMiddleware(self._conn),
-                    SudoMiddleware(self._conn),
                     hook_mw,
                     DryRunMiddleware(self._conn),
                     ObservabilityMiddleware(self._conn, hook_mw),
                     AutoDiagnosticMiddleware(self._conn),
+                    SudoMiddleware(self._conn),
                     CircuitBreakerMiddleware(self._conn),
                     RateLimitMiddleware(self._conn),
                     RetryMiddleware(self._conn),

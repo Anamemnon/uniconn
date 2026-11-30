@@ -25,7 +25,7 @@ from tenacity import (
 )
 
 from .._logging import log_context, log_event
-from ..exceptions import CircuitOpenError, ConnectionError, TimeoutError
+from ..exceptions import CircuitOpenError, ConnectionError, ExecutionError, TimeoutError
 from ..result import DiagnosticSummary, Result
 from .auto_diagnostics import (
     DiagnosticStrategy,
@@ -143,8 +143,10 @@ class ContextMiddleware:
         self._conn = conn
 
     async def __call__(self, request: CommandRequest, call_next: NextHandler) -> Result:
-        """Применить контекст рабочей директории и окружения перед передачей запроса."""
+        """Применить контекст рабочей директории, окружения и ``input`` перед передачей запроса."""
         self._conn.context.apply_to_kwargs(request.transport_kwargs)
+        if request.input_data is not None and "input" not in request.transport_kwargs:
+            request.transport_kwargs["input"] = request.input_data
         return await call_next(request)
 
 
@@ -353,6 +355,15 @@ _SUDO_PWD_REQUIRED_HINTS: tuple[str, ...] = (
 )
 
 
+def _get_sudo_nopasswd_cache(conn: Connection) -> dict[str | None, bool]:
+    """Вернуть (или лениво инициализировать) per-user кэш ``NOPASSWD`` на соединении."""
+    cache: dict[str | None, bool] | None = getattr(conn, "_sudo_nopasswd_cache", None)
+    if cache is None:
+        cache = {}
+        conn._sudo_nopasswd_cache = cache  # type: ignore[attr-defined]
+    return cache
+
+
 class SudoMiddleware:
     """Оборачивает команду в ``sudo -S/-n`` и инжектирует пароль в ``stdin``."""
 
@@ -395,18 +406,62 @@ class SudoMiddleware:
         elif nopasswd or fallback_input is not None:
             request.transport_kwargs.pop("input", None)
 
+    def _needs_password_fallback(self, sudo_user: str | None, stderr: str | None) -> bool:
+        """Определить по ``stderr``, нужен ли фоллбэк на ``sudo -S``, и обновить кэш."""
+        err_lower = (stderr or "").lower()
+        cache = _get_sudo_nopasswd_cache(self._conn)
+        if any(hint in err_lower for hint in _SUDO_PWD_REQUIRED_HINTS):
+            cache[sudo_user] = False
+            return True
+        if "sudo:" not in err_lower:
+            cache[sudo_user] = True
+        return False
+
+    async def _probe_bytes_nopasswd(
+        self,
+        request: CommandRequest,
+        call_next: NextHandler,
+        orig_input_state: tuple[bool, Any],
+    ) -> Result:
+        """Выполнить спекулятивный зонд ``sudo -n`` для ``output_format == 'bytes'``."""
+        cache = _get_sudo_nopasswd_cache(self._conn)
+        orig_raise = request.raise_on_error
+        request.raise_on_error = True
+        try:
+            result = await call_next(request)
+        except ExecutionError as exc:
+            request.raise_on_error = orig_raise
+            if self._needs_password_fallback(request.sudo_user, exc.stderr):
+                self._apply_prepared_sudo(request, nopasswd=False, fallback_input=orig_input_state)
+                return await call_next(request)
+            if orig_raise:
+                raise
+            raw_out = (exc.stdout or "").encode("utf-8", errors="replace")
+            return Result(
+                exit_code=exc.exit_code if exc.exit_code is not None else 1,
+                stdout=exc.stdout or "",
+                stderr=exc.stderr or "",
+                duration=0.0,
+                command=request.command,
+                host=self._conn.config.host,
+                sensitive=request.sensitive,
+                raw_bytes=raw_out,
+            )
+        else:
+            cache[request.sudo_user] = True
+            return result
+        finally:
+            request.raise_on_error = orig_raise
+
     async def __call__(self, request: CommandRequest, call_next: NextHandler) -> Result:
         """При необходимости обернуть команду в ``sudo``, избегая утечки пароля при NOPASSWD."""
         if not request.sudo:
-            self._apply_prepared_sudo(request, nopasswd=False)
+            if request.input_data is not None and "input" not in request.transport_kwargs:
+                request.transport_kwargs["input"] = request.input_data
             return await call_next(request)
 
         has_pwd = self._has_sudo_password(request)
-        cache: dict[str | None, bool] | None = getattr(self._conn, "_sudo_nopasswd_cache", None)
-        if cache is None:
-            cache = {}
-            self._conn._sudo_nopasswd_cache = cache  # type: ignore[attr-defined]
-
+        cache = _get_sudo_nopasswd_cache(self._conn)
         cached = cache.get(request.sudo_user)
 
         if not has_pwd or cached is True:
@@ -422,16 +477,15 @@ class SudoMiddleware:
         orig_input_state = ("input" in request.transport_kwargs, request.transport_kwargs.get("input"))
         self._apply_prepared_sudo(request, nopasswd=True)
 
+        if request.output_format == "bytes":
+            return await self._probe_bytes_nopasswd(request, call_next, orig_input_state)
+
         result = await call_next(request)
         exit_code = getattr(result, "exit_code", None)
         if isinstance(exit_code, int) and exit_code != 0:
-            err_lower = (getattr(result, "stderr", None) or "").lower()
-            if any(hint in err_lower for hint in _SUDO_PWD_REQUIRED_HINTS):
-                cache[request.sudo_user] = False
+            if self._needs_password_fallback(request.sudo_user, getattr(result, "stderr", None)):
                 self._apply_prepared_sudo(request, nopasswd=False, fallback_input=orig_input_state)
                 return await call_next(request)
-            if "sudo:" not in err_lower:
-                cache[request.sudo_user] = True
             return result
 
         cache[request.sudo_user] = True
@@ -572,6 +626,11 @@ class ObservabilityMiddleware:
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
+                if request.sensitive and isinstance(exc, ExecutionError):
+                    exc.command = "***REDACTED***"
+                    exc.stdout = "***REDACTED***"
+                    exc.stderr = "***REDACTED***"
+                    exc.diagnostic = None
                 log_event(
                     self._conn.logger,
                     logging.DEBUG,
@@ -707,6 +766,10 @@ class AutoDiagnosticMiddleware:
             if remaining <= 0.02:
                 raise builtins.TimeoutError("Diagnostic timeout budget exhausted")
 
+            sudo_cache: dict[str | None, bool] | None = getattr(
+                self._conn, "_sudo_nopasswd_cache", None
+            )
+            probe_nopasswd = bool(sudo_cache.get(request.sudo_user)) if sudo_cache else False
             exec_cmd, effective_input = prepare_sudo_command(
                 probe_cmd,
                 sudo=request.sudo,
@@ -715,6 +778,7 @@ class AutoDiagnosticMiddleware:
                 input_data=None,
                 config_options=self._conn.config.options,
                 config_password=self._conn.config.password,
+                nopasswd=probe_nopasswd,
             )
             probe_kwargs: dict[str, Any] = {}
             if effective_input is not None:

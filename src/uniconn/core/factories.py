@@ -53,11 +53,11 @@ _META_KEYS = (
 
 _DEFAULT_MW_TYPES = (
     ContextMiddleware,
-    SudoMiddleware,
     HookMiddleware,
     DryRunMiddleware,
     ObservabilityMiddleware,
     AutoDiagnosticMiddleware,
+    SudoMiddleware,
     CircuitBreakerMiddleware,
     RateLimitMiddleware,
     RetryMiddleware,

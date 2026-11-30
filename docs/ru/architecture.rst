@@ -36,11 +36,11 @@
                      │  1. ContextMiddleware (стек cd / переменные env)   │
                      │  2. HITLApprovalMiddleware (двухфазные аппрувы)    │
                      │  3. PolicyGuardrailMiddleware (AST-разбор и ABAC)  │
-                     │  4. SudoMiddleware (sudo -S / -n и ввод пароля)    │
-                     │  5. HookMiddleware (хуки before_run / after_run)   │
-                     │  6. DryRunMiddleware (короткое замыкание dry_run)  │
-                     │  7. ObservabilityMiddleware (логи, raise_on_error) │
-                     │  8. AutoDiagnosticMiddleware (зонды самодиагностики)│
+                     │  4. HookMiddleware (хуки before_run / after_run)   │
+                     │  5. DryRunMiddleware (короткое замыкание dry_run)  │
+                     │  6. ObservabilityMiddleware (логи, raise_on_error) │
+                     │  7. AutoDiagnosticMiddleware (зонды самодиагностики)│
+                     │  8. SudoMiddleware (sudo -n/-S и ввод пароля)      │
                      │  9. CircuitBreakerMiddleware (предохранитель сети) │
                      │ 10. RateLimitMiddleware (асинхронный Token Bucket) │
                      │ 11. RetryMiddleware (Exponential Backoff + Jitter) │
@@ -91,20 +91,20 @@
      - ``PolicyGuardrailMiddleware`` *(опционально)*
      - Если подключён, строит синтаксическое дерево команды через ``CommandASTParser`` (раскрывая вложенные обёртки ``sudo``, ``sh -c``, ``find -exec``, ``base64``) и проверяет правила ``EmbeddedPolicyEngine`` или ``OPAPolicyEngine``.
    * - **4**
-     - ``SudoMiddleware``
-     - При ``request.sudo=True`` преобразует команду в ``sudo -S -p '' [-u user] -- sh -c '...'`` (если задан пароль ``sudo_password`` или пароль подключения) и безопасно подставляет пароль в ``stdin`` транспорта, либо использует ``sudo -n`` для беспарольного sudo.
-   * - **5**
      - ``HookMiddleware``
      - Вызывает все пользовательские хуки ``before_run(command, host, transport_kwargs)`` до выполнения и ``after_run(result)`` после получения результата.
-   * - **6**
+   * - **5**
      - ``DryRunMiddleware``
      - Если активен ``dry_run=True``, логирует событие ``command.dry_run`` и мгновенно возвращает синтетический ``Result(exit_code=0, stdout="", _dry_run=True)`` без обращения к сети и без срабатывания ``CircuitBreaker``.
-   * - **7**
+   * - **6**
      - ``ObservabilityMiddleware``
      - Привязывает ``host``, ``transport`` и ``uri_safe`` к контексту ``structlog``, пишет события ``command.start`` и ``command.finish`` (маскируя секреты при ``sensitive=True``), вызывает хуки ``on_error`` при исключениях и проверяет ``result.raise_for_status()`` при ``raise_on_error=True``.
-   * - **8**
+   * - **7**
      - ``AutoDiagnosticMiddleware``
      - Если команда завершилась с ``exit_code != 0`` и включён ``diagnose=True`` (или ``conn.auto_diagnostics=True``), запускает изолированные диагностические зонды в рамках тайм-бюджета (по умолчанию ``2.0 с``) и прикрепляет ``DiagnosticSummary`` к ``result.diagnostic``.
+   * - **8**
+     - ``SudoMiddleware``
+     - При ``request.sudo=True`` и наличии пароля сначала проверяет ``sudo -n`` (чтобы пароль не попал в ``stdin`` на хостах с ``NOPASSWD``) и при необходимости автоматически переключается на ``sudo -S -k -p '' [-u user] -- sh -c '...'`` с кэшированием по ``sudo_user``, не вызывая повторных хуков, ``raise_on_error`` и диагностических зондов на спекулятивной попытке ``sudo -n``.
    * - **9**
      - ``CircuitBreakerMiddleware``
      - Проверяет состояние ``conn.circuit_breaker``. Если цепь разомкнута (``OPEN``), мгновенно выбрасывает ``CircuitOpenError``. Фиксирует успех или сетевой сбой (``ConnectionError``, ``TimeoutError``).
@@ -122,8 +122,9 @@
 
    Почему порядок слоёв в ``CommandPipeline`` критически важен:
 
-   - ``HookMiddleware`` (шаг 5) расположен **до** ``DryRunMiddleware`` (шаг 6), поэтому ваши аудит-хуки ``before_run`` и ``after_run`` гарантированно вызываются даже в режиме симуляции ``dry_run=True``.
-   - ``ObservabilityMiddleware`` (шаг 7) оборачивает ``AutoDiagnosticMiddleware`` (шаг 8) снаружи: благодаря этому при ``raise_on_error=True`` выброшенное исключение ``ExecutionError`` **уже содержит** готовый отчёт ``err.diagnostic``!
+   - ``HookMiddleware`` (шаг 4) расположен **до** ``DryRunMiddleware`` (шаг 5), поэтому ваши аудит-хуки ``before_run`` и ``after_run`` гарантированно вызываются даже в режиме симуляции ``dry_run=True``.
+   - ``ObservabilityMiddleware`` (шаг 6) оборачивает ``AutoDiagnosticMiddleware`` (шаг 7) снаружи: благодаря этому при ``raise_on_error=True`` выброшенное исключение ``ExecutionError`` **уже содержит** готовый отчёт ``err.diagnostic``!
+   - ``SudoMiddleware`` (шаг 8) расположен **внутри** ``HookMiddleware``, ``ObservabilityMiddleware`` и ``AutoDiagnosticMiddleware``, поэтому спекулятивный зонд ``sudo -n`` и последующий фоллбэк ``sudo -S`` не вызывают дублирования хуков, преждевременного ``ExecutionError`` или лишних зондов диагностики (и не передают ``sudo_password`` в ``before_run``).
    - ``CircuitBreakerMiddleware`` (шаг 9) расположен **снаружи** ``RetryMiddleware`` (шаг 11), поэтому счётчик аварийного размыкателя увеличивается только тогда, когда исчерпаны все попытки ретрая.
 
 4. Внутреннее устройство ключевых подсистем

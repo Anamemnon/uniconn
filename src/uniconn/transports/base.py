@@ -329,7 +329,10 @@ class BaseTransport(ABC):
         **kwargs: Any,
     ) -> bytes:
         """Выполнить команду и вернуть сырой байтовый вывод (stdout)."""
+        raise_on_error = bool(kwargs.pop("raise_on_error", False))
         result = await self.run(command, timeout=timeout, **kwargs)
+        if raise_on_error:
+            result.raise_for_status()
         return result.stdout.encode("utf-8")
 
     async def upload(

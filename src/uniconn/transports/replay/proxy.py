@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ...config.models import ConnectionConfig
-from ...exceptions import CassetteError, CassetteMissError
+from ...exceptions import CassetteError, CassetteMissError, ExecutionError
 from ...result import Result
 from ..base import BaseTransport
 from ._proxy_advanced import _CassetteAdvancedMixin
@@ -223,6 +223,7 @@ class CassetteTransportProxy(_CassetteFsMixin, _CassetteAdvancedMixin, BaseTrans
         sensitive = bool(kwargs.get("sensitive", False))
 
         if self._can_replay():
+            raise_on_error = bool(kwargs.get("raise_on_error", False))
             matched = self._match_exec(command, cwd, is_sudo)
             if matched is not None:
                 self._raise_recorded_error(
@@ -231,6 +232,15 @@ class CassetteTransportProxy(_CassetteFsMixin, _CassetteAdvancedMixin, BaseTrans
                     command=command,
                     host=self.config.host,
                 )
+                if raise_on_error and matched.exit_code != 0:
+                    raise ExecutionError(
+                        f"Command failed with exit code {matched.exit_code}",
+                        command=command,
+                        exit_code=matched.exit_code,
+                        stdout=matched.stdout,
+                        stderr=matched.stderr,
+                        host=self.config.host,
+                    )
                 if matched.stdout_base64 is not None:
                     return base64.b64decode(matched.stdout_base64)
                 return matched.stdout.encode("utf-8")

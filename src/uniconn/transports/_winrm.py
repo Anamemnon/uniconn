@@ -579,8 +579,9 @@ class WinRMTransport(BaseTransport):
         **kwargs: Any,
     ) -> bytes:
         """Выполнить команду и вернуть сырые байты ``stdout``."""
+        raise_on_error = bool(kwargs.pop("raise_on_error", False))
         res = await self.run(command, timeout=timeout, **kwargs)
-        if kwargs.get("raise_on_error"):
+        if raise_on_error:
             res.raise_for_status()
         return res.raw_bytes if res.raw_bytes else res.stdout.encode("utf-8")
 

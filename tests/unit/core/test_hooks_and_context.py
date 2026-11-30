@@ -639,3 +639,324 @@ async def test_host_temp_manager_uses_windows_detection_for_ssh_hosts() -> None:
     assert any("Remove-Item" in c for c in opt_cmds)
 
 
+@pytest.mark.asyncio
+async def test_sudo_pipeline_order_places_sudo_after_observability_and_diagnostics() -> None:
+    """SudoMiddleware находится после Hook/DryRun/Observability/AutoDiagnostic и до CircuitBreaker/Retry."""
+    from uniconn.core._middlewares import (
+        AutoDiagnosticMiddleware,
+        CircuitBreakerMiddleware,
+        DryRunMiddleware,
+        HookMiddleware,
+        ObservabilityMiddleware,
+        RateLimitMiddleware,
+        RetryMiddleware,
+        SudoMiddleware,
+    )
+
+    conn = Connection.from_uri("local://")
+    mw_types = [type(mw) for mw in conn.pipeline.middlewares]
+
+    sudo_idx = mw_types.index(SudoMiddleware)
+    assert mw_types.index(HookMiddleware) < sudo_idx
+    assert mw_types.index(DryRunMiddleware) < sudo_idx
+    assert mw_types.index(ObservabilityMiddleware) < sudo_idx
+    assert mw_types.index(AutoDiagnosticMiddleware) < sudo_idx
+    assert sudo_idx < mw_types.index(CircuitBreakerMiddleware)
+    assert sudo_idx < mw_types.index(RateLimitMiddleware)
+    assert sudo_idx < mw_types.index(RetryMiddleware)
+    await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_sudo_fallback_with_raise_on_error_and_single_hook_invocation() -> None:
+    """Спекулятивный sudo -n не ломает raise_on_error=True, не дублирует хуки/спаны и не утекает в before_run."""
+    from uniconn import InMemoryTracer, otel_tracing_hook
+    from uniconn.result import Result
+
+    before_calls: list[tuple[str, dict]] = []
+    after_calls: list[int] = []
+    error_calls: list[tuple[str, int | None]] = []
+
+    tracer = InMemoryTracer()
+    conn = Connection.from_uri(
+        "local://",
+        before_run=[lambda cmd, _host, kw: before_calls.append((cmd, dict(kw)))],
+        after_run=[lambda res: after_calls.append(res.exit_code)],
+        on_error=[lambda exc, cmd, _host: error_calls.append((cmd, getattr(exc, "exit_code", None)))],
+    )
+    otel_tracing_hook(tracer=tracer).attach(conn)
+
+    async def fake_run(cmd: str, **kwargs: object) -> Result:
+        if cmd.startswith("sudo -n "):
+            return Result(
+                exit_code=1,
+                stdout="",
+                stderr="sudo: a password is required\n",
+                duration=0.01,
+                command=cmd,
+                host="localhost",
+            )
+        if "fail_cmd" in cmd:
+            return Result(
+                exit_code=2,
+                stdout="",
+                stderr="command failed\n",
+                duration=0.01,
+                command=cmd,
+                host="localhost",
+            )
+        return Result(
+            exit_code=0,
+            stdout="root\n",
+            stderr="",
+            duration=0.01,
+            command=cmd,
+            host="localhost",
+        )
+
+    conn._transport.run = AsyncMock(side_effect=fake_run)  # type: ignore[method-assign]
+    conn._transport._connected = True
+
+    res = await conn.run("whoami", sudo=True, sudo_password="secret_pw", raise_on_error=True)
+    assert res.ok
+    assert res.text == "root"
+    assert getattr(conn, "_sudo_nopasswd_cache", {}).get(None) is False
+    assert before_calls == [("whoami", {})]
+    assert after_calls == [0]
+    assert error_calls == []
+    assert len(tracer.spans) == 1
+    assert tracer.spans[0].status_code == "OK"
+
+    # Сбрасываем кэш и проверяем реальный сбой финального sudo -S при raise_on_error=True
+    conn._sudo_nopasswd_cache.clear()  # type: ignore[attr-defined]
+    before_calls.clear()
+    after_calls.clear()
+    error_calls.clear()
+    tracer.clear()
+
+    with pytest.raises(ExecutionError) as exc_info:
+        await conn.run("fail_cmd", sudo=True, sudo_password="secret_pw", raise_on_error=True)
+
+    assert exc_info.value.exit_code == 2
+    assert before_calls == [("fail_cmd", {})]
+    assert after_calls == []
+    assert error_calls == [("fail_cmd", 2)]
+    assert len(tracer.spans) == 1
+    assert tracer.spans[0].status_code == "ERROR"
+
+
+@pytest.mark.asyncio
+async def test_sudo_speculative_probe_skips_auto_diagnostics_and_caches_nopasswd_for_probes() -> None:
+    """AutoDiagnosticMiddleware не запускается на спекулятивном sudo -n и учитывает NOPASSWD-кэш в зондах."""
+    from uniconn.result import Result
+
+    conn = Connection.from_uri("ssh://admin@host.example?sudo_password=diag_secret", auto_diagnostics=True)
+    executed: list[tuple[str, object]] = []
+
+    async def fake_run(cmd: str, **kwargs: object) -> Result:
+        executed.append((cmd, kwargs.get("input")))
+        if cmd.startswith("sudo -n ") and "whoami" in cmd:
+            return Result(
+                exit_code=1,
+                stdout="",
+                stderr="sudo: a password is required\n",
+                duration=0.01,
+                command=cmd,
+                host="host.example",
+            )
+        if "systemctl restart broken" in cmd:
+            return Result(
+                exit_code=5,
+                stdout="",
+                stderr="Failed to restart broken.service: Unit broken.service not found.\n",
+                duration=0.01,
+                command=cmd,
+                host="host.example",
+            )
+        return Result(exit_code=0, stdout="ok\n", stderr="", duration=0.01, command=cmd, host="host.example")
+
+    conn._transport.run = AsyncMock(side_effect=fake_run)  # type: ignore[method-assign]
+    conn._transport._connected = True
+
+    # 1. Первый вызов sudo=True с фоллбэком: диагностика не должна запускаться на sudo -n
+    res = await conn.run("whoami", sudo=True)
+    assert res.ok
+    assert res.diagnostic is None
+    assert len(executed) == 2
+    assert executed[0][0].startswith("sudo -n ")
+    assert executed[1][0].startswith("sudo -S ")
+
+    # 2. Реальный сбой sudo -S при raise_on_error=True заполняет ExecutionError.diagnostic
+    executed.clear()
+    with pytest.raises(ExecutionError) as exc_info:
+        await conn.run("systemctl restart broken", sudo=True, raise_on_error=True, diagnose=True)
+    assert exc_info.value.exit_code == 5
+    assert exc_info.value.diagnostic is not None
+    assert any(cmd.startswith("sudo -S ") for cmd, _ in executed[1:])
+
+    # 3. На хосте с NOPASSWD диагностические зонды не передают пароль в stdin
+    conn._sudo_nopasswd_cache.clear()  # type: ignore[attr-defined]
+    executed.clear()
+    await conn.run("echo ok", sudo=True)
+    assert getattr(conn, "_sudo_nopasswd_cache", {}).get(None) is True
+
+    executed.clear()
+    fail_res = await conn.run("systemctl restart broken", sudo=True, diagnose=True)
+    assert fail_res.diagnostic is not None
+    assert all(inp is None for _, inp in executed)
+    assert all(cmd.startswith("sudo -n ") for cmd, _ in executed)
+
+
+@pytest.mark.asyncio
+async def test_sudo_stream_and_run_bytes_fallback() -> None:
+    """stream() и run_bytes(..., sudo=True, raise_on_error=True/False) корректно работают с новым порядком."""
+    conn = Connection.from_uri("ssh://admin@host.example?sudo_password=stream_secret")
+    conn._transport._connected = True
+
+    stream_calls: list[tuple[object, object]] = []
+
+    async def fake_stream(cmd: object, timeout: float | None = None, **kwargs: object):
+        stream_calls.append((cmd, kwargs.get("input")))
+        yield "line1"
+
+    conn._transport.stream = fake_stream  # type: ignore[method-assign]
+    lines = [line async for line in conn.stream("tail -f /var/log/syslog", sudo=True)]
+    assert lines == ["line1"]
+    assert stream_calls == [("sudo -S -k -p '' -- sh -c 'tail -f /var/log/syslog'", "stream_secret\n")]
+
+    # Проверяем run_bytes с первым зондом sudo -n -> ExecutionError -> фоллбэк на sudo -S
+    conn._sudo_nopasswd_cache.clear()  # type: ignore[attr-defined]
+    bytes_calls: list[tuple[str, bool, object]] = []
+
+    async def fake_run_bytes(cmd: str, timeout: float | None = None, **kwargs: object) -> bytes:
+        raise_flag = bool(kwargs.get("raise_on_error", False))
+        bytes_calls.append((cmd, raise_flag, kwargs.get("input")))
+        if cmd.startswith("sudo -n "):
+            if raise_flag:
+                raise ExecutionError(
+                    "Command failed with exit code 1",
+                    command=cmd,
+                    exit_code=1,
+                    stdout="",
+                    stderr="sudo: a password is required\n",
+                    host="host.example",
+                )
+            return b""
+        return b"secret-bytes"
+
+    conn._transport.run_bytes = AsyncMock(side_effect=fake_run_bytes)  # type: ignore[method-assign]
+    raw = await conn.run_bytes("cat /root/file", sudo=True, raise_on_error=True)
+    assert raw == b"secret-bytes"
+    assert bytes_calls[0][0].startswith("sudo -n ")
+    assert bytes_calls[1][0].startswith("sudo -S ")
+    assert bytes_calls[1][2] == "stream_secret\n"
+
+    # Не-sudo ошибка в run_bytes при raise_on_error=False не выбрасывает ExecutionError
+    conn._sudo_nopasswd_cache.clear()  # type: ignore[attr-defined]
+
+    async def fake_run_bytes_missing(cmd: str, timeout: float | None = None, **kwargs: object) -> bytes:
+        if kwargs.get("raise_on_error"):
+            raise ExecutionError(
+                "Command failed with exit code 1",
+                command=cmd,
+                exit_code=1,
+                stdout="",
+                stderr="cat: /root/missing: No such file or directory\n",
+                host="host.example",
+            )
+        return b""
+
+    conn._transport.run_bytes = AsyncMock(side_effect=fake_run_bytes_missing)  # type: ignore[method-assign]
+    raw_missing = await conn.run_bytes("cat /root/missing", sudo=True, raise_on_error=False)
+    assert raw_missing == b""
+
+
+@pytest.mark.asyncio
+async def test_sudo_run_bytes_basetransport_fallback_and_sensitive_redaction() -> None:
+    """BaseTransport.run_bytes поддерживает raise_on_error для фоллбэка sudo, а sensitive=True маскирует ExecutionError."""
+    from uniconn.config.models import ConnectionConfig
+    from uniconn.core.pipeline import CommandRequest
+    from uniconn.result import Result
+    from uniconn.transports.base import BaseTransport
+
+    class MinimalRunTransport(BaseTransport):
+        name = "minimal"
+
+        async def connect(self) -> None:
+            self._connected = True
+
+        async def disconnect(self) -> None:
+            self._connected = False
+
+        async def stream(self, command: str, timeout: float | None = None, **kwargs: object):
+            if False:  # pragma: no cover
+                yield ""
+
+        async def run(self, command: str, timeout: float | None = None, **kwargs: object) -> Result:
+            if command.startswith("sudo -n "):
+                return Result(
+                    exit_code=1,
+                    stdout="",
+                    stderr="sudo: a password is required\n",
+                    duration=0.01,
+                    command=command,
+                    host=self.config.host,
+                )
+            if "secret_fail" in command:
+                return Result(
+                    exit_code=2,
+                    stdout="leaked_stdout_secret",
+                    stderr="leaked_stderr_secret",
+                    duration=0.01,
+                    command=command,
+                    host=self.config.host,
+                )
+            return Result(
+                exit_code=0,
+                stdout="ok_bytes",
+                stderr="",
+                duration=0.01,
+                command=command,
+                host=self.config.host,
+            )
+
+    cfg = ConnectionConfig(transport="local", host="minimal-host", options={"sudo_password": "pw"})
+    transport = MinimalRunTransport(cfg)
+    conn = Connection(transport, cfg)
+    await transport.connect()
+
+    # 1. BaseTransport.run_bytes должен корректно откатиться с sudo -n на sudo -S (а не кэшировать True)
+    data = await conn.run_bytes("cat /etc/shadow", sudo=True, raise_on_error=False)
+    assert data == b"ok_bytes"
+    assert getattr(conn, "_sudo_nopasswd_cache", {}).get(None) is False
+
+    # 2. run_bytes с sensitive=True и raise_on_error=True должен маскировать ExecutionError
+    with pytest.raises(ExecutionError) as exc_info:
+        await conn.run_bytes("secret_fail", sudo=True, sensitive=True, raise_on_error=True)
+    assert exc_info.value.command == "***REDACTED***"
+    assert exc_info.value.stdout == "***REDACTED***"
+    assert exc_info.value.stderr == "***REDACTED***"
+
+    # 3. При sudo=False SudoMiddleware сохраняет кастомный exec_command и переносит input_data
+    seen_req: list[tuple[str, object]] = []
+
+    async def capture_terminal(req: CommandRequest) -> Result:
+        seen_req.append((req.exec_command, req.transport_kwargs.get("input")))
+        return Result(exit_code=0, stdout="ok", stderr="", duration=0.01, command=req.command)
+
+    custom_req = CommandRequest(
+        raw_command="logical",
+        command="logical",
+        exec_command="custom_rewritten_cmd",
+        input_data="payload",
+        sudo=False,
+    )
+    await conn.pipeline.execute(custom_req, terminal_handler=capture_terminal)
+    assert seen_req == [("custom_rewritten_cmd", "payload")]
+
+    # 4. При sudo=True + user input, before_run видит user input, но НЕ sudo_password
+    hook_inputs: list[object] = []
+    conn.add_hook("before_run", lambda _cmd, _host, kw: hook_inputs.append(kw.get("input")))
+    conn._sudo_nopasswd_cache.clear()  # type: ignore[attr-defined]
+    await conn.run("cat", sudo=True, input="user_stdin")
+    assert hook_inputs == ["user_stdin"]
