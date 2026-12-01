@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from ..._logging import get_logger
+from ...core.resilience import LoopBoundResource
 from ...exceptions import (
     AuthenticationError,
     ExecutionError,
@@ -387,6 +388,12 @@ class _ClientStreamChannel:
                 return
 
 
+def _make_set_event() -> asyncio.Event:
+    ev = asyncio.Event()
+    ev.set()
+    return ev
+
+
 class AsyncGrpcHttp2Client:
     """Мультиплексированный HTTP/2 gRPC-клиент поверх ``asyncio`` и ``h2`` / ``jh2``."""
 
@@ -410,12 +417,25 @@ class AsyncGrpcHttp2Client:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._streams: dict[int, _ClientStreamChannel] = {}
-        self._conn_window_event = asyncio.Event()
-        self._conn_window_event.set()
-        self._connect_lock = asyncio.Lock()
-        self._write_lock = asyncio.Lock()
+        self._conn_window_event_holder: LoopBoundResource[asyncio.Event] = LoopBoundResource(
+            _make_set_event
+        )
+        self._connect_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
+        self._write_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._recv_task: asyncio.Task[None] | None = None
         self._closed = False
+
+    @property
+    def _conn_window_event(self) -> asyncio.Event:
+        return self._conn_window_event_holder.get()
+
+    @property
+    def _connect_lock(self) -> asyncio.Lock:
+        return self._connect_lock_holder.get()
+
+    @property
+    def _write_lock(self) -> asyncio.Lock:
+        return self._write_lock_holder.get()
 
     @property
     def is_connected(self) -> bool:
@@ -439,6 +459,7 @@ class AsyncGrpcHttp2Client:
             if self.is_connected:
                 return
             self._config_mod, self._conn_mod, self._events_mod = _resolve_h2_modules()
+            self._conn_window_event.set()
             self._closed = False
 
             try:

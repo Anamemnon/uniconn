@@ -29,7 +29,7 @@ from ..config.inventory_providers import (
 from ..config.models import ConnectionConfig
 from ..core.bridge import pool_fan_out_dict
 from ..core.connection import Connection, _resolve_rate_limiter, format_command
-from ..core.resilience import CircuitBreaker, RateLimiter
+from ..core.resilience import CircuitBreaker, LoopBoundResource, RateLimiter
 from ..result import EnsureResult, NetResult, PingResult, Result
 from ..services.facts_models import FactsDiffReport, FactSpec, diff_facts
 from .services import (
@@ -81,7 +81,10 @@ class ConnectionPool:
         self._logger = logger or logging.getLogger(__name__)
         self._dry_run = dry_run
         self._auto_diagnostics = auto_diagnostics
-        self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._semaphore_holder: LoopBoundResource[asyncio.Semaphore] = LoopBoundResource(
+            lambda: asyncio.Semaphore(max_concurrent)
+        )
+        self._semaphore_override: asyncio.Semaphore | None = None
         self._active_conns: dict[int, Connection] = {}
         self._cassette_conns: dict[int, Connection] = {}
         self._is_entered = False
@@ -170,6 +173,17 @@ class ConnectionPool:
     def max_fail_ratio(self) -> float:
         """Максимально допустимая доля ошибок в батче пула."""
         return self._max_fail_ratio
+
+    @property
+    def _semaphore(self) -> asyncio.Semaphore:
+        """Семафор пула, привязанный к текущему циклу событий (или явная подмена)."""
+        if self._semaphore_override is not None:
+            return self._semaphore_override
+        return self._semaphore_holder.get()
+
+    @_semaphore.setter
+    def _semaphore(self, value: asyncio.Semaphore | None) -> None:
+        self._semaphore_override = value
 
     @property
     def semaphore(self) -> asyncio.Semaphore:
@@ -374,7 +388,8 @@ class ConnectionPool:
         )
         sub_pool._colliding_hosts = self._colliding_hosts
         sub_pool._target_keys = selected_keys
-        sub_pool._semaphore = self._semaphore
+        sub_pool._semaphore_holder = self._semaphore_holder
+        sub_pool._semaphore_override = self._semaphore_override
         sub_pool._circuit_breakers = self._circuit_breakers
         sub_pool._conn_initializers = list(self._conn_initializers)
         if selected_cassette:

@@ -1309,4 +1309,75 @@ class TestStreamingChecksumAndSyncDirArchive:
             with pytest.raises(ValueError, match="archive_threshold"):
                 sconn.files.sync_dir(src_dir, dst_dir, archive_threshold=0)
 
+    @pytest.mark.asyncio
+    async def test_sync_dir_archive_decompressor_error_marker_triggers_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        """B-11: ошибка декомпрессора в пайплайне фиксируется маркерным файлом и запускает fallback."""
+        import asyncio
+        import shutil
+        import subprocess
+
+        from uniconn.exceptions import ExecutionError
+        from uniconn.services._dir_sync import _build_archive_extract_command
+
+        cmd_zst = _build_archive_extract_command(
+            q_dst="'/var/www/app'",
+            q_arch="'/tmp/s/uniconn_sync.tar.zst'",
+            q_fail="'/tmp/s/uniconn_decomp.fail'",
+            codec="zst",
+            remote_caps={"tar", "zst"},
+            preserve_permissions=False,
+        )
+        assert "zstd -dc '/tmp/s/uniconn_sync.tar.zst'" in cmd_zst
+        assert "| tar -xf - -C '/var/www/app'" in cmd_zst
+        assert "[ ! -f '/tmp/s/uniconn_decomp.fail' ]" in cmd_zst
+
+        # Проверяем реальное поведение POSIX-шаблона маркера, если в среде доступен /bin/sh
+        sh_bin = shutil.which("sh")
+        if sh_bin is not None and sys.platform != "win32":
+            fail_file = tmp_path / "decomp.fail"
+            dst = tmp_path / "out"
+            shell_cmd = (
+                f"rm -f -- '{fail_file}' && mkdir -p -- '{dst}' && "
+                f"(false || {{ rc=$?; [ \"$rc\" -ne 141 ] && : > '{fail_file}'; exit \"$rc\"; }}) "
+                f"| true && [ ! -f '{fail_file}' ]"
+            )
+            proc = await asyncio.to_thread(subprocess.run, [sh_bin, "-c", shell_cmd], check=False)
+            assert proc.returncode != 0
+            assert fail_file.exists()
+
+        # При ExecutionError от распаковки archive="auto" переходит на пофайловую загрузку
+        local_dir = tmp_path / "src_fallback"
+        local_dir.mkdir()
+        (local_dir / "a.txt").write_text("payload", encoding="utf-8")
+
+        conn = Connection.from_uri("ssh://deploy@app-node")
+        conn._transport._connected = True
+        conn._python_worker = None
+        conn._transport.exists = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        conn._transport.mkdir = AsyncMock()  # type: ignore[method-assign]
+        conn._transport.upload = AsyncMock()  # type: ignore[method-assign]
+        conn._transport.write_file = AsyncMock()  # type: ignore[method-assign]
+        conn._create_temp_dir = AsyncMock(return_value=str(tmp_path / "stage"))  # type: ignore[method-assign]
+        conn._remove_temp_dir = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        (tmp_path / "stage").mkdir(exist_ok=True)
+
+        async def _failing_extract_run(cmd: str, **kwargs: Any) -> Result:
+            if "command -v tar" in cmd:
+                return Result(exit_code=0, stdout=":gz:tar\n", stderr="", duration=0.01, command=cmd)
+            if "uniconn_decomp.fail" in cmd:
+                raise ExecutionError("decompressor marker failed", command=cmd, exit_code=1)
+            return Result(exit_code=0, stdout="", stderr="", duration=0.01, command=cmd)
+
+        conn.run = AsyncMock(side_effect=_failing_extract_run)  # type: ignore[method-assign]
+        res = await conn.files.sync_dir(
+            local_dir,
+            "/remote/app",
+            archive="auto",
+            archive_threshold=1,
+        )
+        assert res.uploaded == ["a.txt"]
+        conn._transport.write_file.assert_awaited_once()
+
 

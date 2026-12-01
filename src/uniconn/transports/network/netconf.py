@@ -14,6 +14,7 @@ from typing import Any, Literal, cast
 import asyncssh
 
 from ...config.models import ConnectionConfig
+from ...core.resilience import LoopBoundResource
 from ...exceptions import (
     AuthenticationError,
     ExecutionError,
@@ -55,13 +56,17 @@ class NetconfTransport(BaseTransport):
         self._ssh_conn: asyncssh.SSHClientConnection | None = None
         self._process: Any = None
         self._read_buf = bytearray()
-        self._rpc_lock = asyncio.Lock()
+        self._rpc_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._msg_counter = 100
         self._framing_version: Literal["1.0", "1.1"] = "1.0"
         self._server_capabilities: list[str] = []
         self._session_id: str | None = None
         self._vendor: str = "ietf"
         self._default_datastore: str = str(config.options.get("datastore") or "candidate")
+
+    @property
+    def _rpc_lock(self) -> asyncio.Lock:
+        return self._rpc_lock_holder.get()
 
     @property
     def name(self) -> str:

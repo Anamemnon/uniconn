@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -413,6 +416,190 @@ class TestWinRMTransportExecution:
             await transport.connect()
             collected = [line async for line in transport.stream("Get-Content -Wait app.log")]
             assert collected == ["line 1\r\n", "line 2\r\n", "line 3"]
+
+    async def test_concurrent_connect_run_and_stream_serialize_protocol_without_deadlock(self) -> None:
+        """B-08: connect(), run() (вкл. _session) и stream() сериализованы и не вызывают deadlock при вложенном run()."""
+
+        class _ThreadCheckingProtocol(FakeWinRMProtocol):
+            def __init__(self) -> None:
+                super().__init__()
+                self._state_lock = threading.Lock()
+                self.active_calls = 0
+                self.max_active_calls = 0
+
+            def _enter(self) -> None:
+                with self._state_lock:
+                    self.active_calls += 1
+                    self.max_active_calls = max(self.max_active_calls, self.active_calls)
+                time.sleep(0.015)
+
+            def _exit(self) -> None:
+                with self._state_lock:
+                    self.active_calls -= 1
+
+            def open_shell(self, **kwargs: object) -> str:
+                self._enter()
+                try:
+                    return super().open_shell(**kwargs)
+                finally:
+                    self._exit()
+
+            def run_command(self, shell_id: str, command: str, arguments: list[str] | tuple[str, ...] = ()) -> str:
+                self._enter()
+                try:
+                    return super().run_command(shell_id, command, arguments)
+                finally:
+                    self._exit()
+
+            def get_command_output(self, shell_id: str, command_id: str) -> tuple[bytes, bytes, int]:
+                self._enter()
+                try:
+                    return super().get_command_output(shell_id, command_id)
+                finally:
+                    self._exit()
+
+            def _raw_get_command_output(self, shell_id: str, command_id: str) -> tuple[bytes, bytes, int, bool]:
+                self._enter()
+                try:
+                    step = getattr(self, "_poll_step", 0) + 1
+                    self._poll_step = step
+                    if step == 1:
+                        return b"tick-1\n", b"", 0, False
+                    return b"tick-2\n", b"", 0, True
+                finally:
+                    self._exit()
+
+            def cleanup_command(self, shell_id: str, command_id: str) -> None:
+                self._enter()
+                try:
+                    super().cleanup_command(shell_id, command_id)
+                finally:
+                    self._exit()
+
+            def close_shell(self, shell_id: str) -> None:
+                self._enter()
+                try:
+                    super().close_shell(shell_id)
+                finally:
+                    self._exit()
+
+        proto = _ThreadCheckingProtocol()
+        fake_mod = _make_fake_winrm_module(proto)
+
+        with patch("uniconn.transports._winrm.winrm", fake_mod):
+            cfg = ConnectionConfig(
+                transport="winrm",
+                host="win-host",
+                username="admin",
+                password="pwd",
+                options={"validate_on_connect": True},
+            )
+            transport = WinRMTransport(cfg)
+
+            # 1. Параллельный connect() строит Protocol строго один раз
+            await asyncio.gather(transport.connect(), transport.connect())
+            assert fake_mod.Protocol.call_count == 1
+            assert len(proto.opened_shells) == 1
+
+            # 2. Параллельный stream() и run() не пересекаются на одном Protocol и не конфликтуют в потоках
+            stream_lines: list[str] = []
+
+            async def _consume_stream() -> None:
+                async for ln in transport.stream("Get-Content -Wait app.log", timeout=7.0):
+                    stream_lines.append(ln)
+                    # Вызов run() прямо изнутри async for по stream() не должен давать deadlock
+                    if "tick-1" in ln:
+                        nested = await transport.run("Write-Output nested", timeout=4.0)
+                        assert nested.ok
+
+            _, parallel_res = await asyncio.gather(
+                _consume_stream(),
+                transport.run("Get-Service", timeout=5.0),
+            )
+            assert parallel_res.ok
+            assert stream_lines == ["tick-1\n", "tick-2\n"]
+            assert proto.max_active_calls == 1
+            assert proto.operation_timeout_sec == 20
+
+            # 3. _session также сериализуется через lock
+            sess_active = 0
+            sess_max = 0
+
+            def _run_ps(cmd: str) -> SimpleNamespace:
+                nonlocal sess_active, sess_max
+                sess_active += 1
+                sess_max = max(sess_max, sess_active)
+                time.sleep(0.015)
+                sess_active -= 1
+                return SimpleNamespace(std_out=cmd.encode(), std_err=b"", status_code=0)
+
+            transport._session = SimpleNamespace(run_ps=_run_ps)
+            s1, s2 = await asyncio.gather(transport.run("s1"), transport.run("s2"))
+            assert s1.ok and s2.ok
+            assert sess_max == 1
+            await transport.disconnect()
+
+    def test_winrm_transport_reusable_across_multiple_asyncio_run_loops(self) -> None:
+        """B-11: WinRMTransport переиспользуется между двумя последовательными asyncio.run()."""
+        proto = FakeWinRMProtocol()
+        fake_mod = _make_fake_winrm_module(proto)
+
+        with patch("uniconn.transports._winrm.winrm", fake_mod):
+            cfg = ConnectionConfig(transport="winrm", host="win-host", username="admin", password="pwd")
+            transport = WinRMTransport(cfg)
+
+            async def _cycle() -> None:
+                await transport.connect()
+                res = await asyncio.gather(transport.run("echo a"), transport.run("echo b"))
+                assert all(r.ok for r in res)
+                await transport.disconnect()
+
+            asyncio.run(_cycle())
+            asyncio.run(_cycle())
+
+    async def test_winrm_call_protocol_checks_connected_under_lock(self) -> None:
+        """run() и _call_protocol внутри _protocol_lock блокируют вызов после disconnect() без создания Protocol."""
+        proto = FakeWinRMProtocol()
+        fake_mod = _make_fake_winrm_module(proto)
+
+        with patch("uniconn.transports._winrm.winrm", fake_mod):
+            cfg = ConnectionConfig(transport="winrm", host="win-host", username="admin", password="pwd")
+            transport = WinRMTransport(cfg)
+            await transport.connect()
+            calls_before = fake_mod.Protocol.call_count
+
+            await transport._protocol_lock.acquire()
+            try:
+                task = asyncio.create_task(transport.run("Write-Output after-close"))
+                await asyncio.sleep(0)
+            finally:
+                # Имитируем гонку: disconnect выставил _connected=False и _protocol=None уже после входа в run()
+                transport._connected = False
+                transport._protocol = None
+                transport._protocol_lock.release()
+
+            with pytest.raises(ConnectionError, match="not connected"):
+                await task
+            assert fake_mod.Protocol.call_count == calls_before
+            assert transport._protocol is None
+
+            # То же для ветки _session: disconnect() между проверкой и захватом _protocol_lock
+            transport._connected = True
+            transport._session = SimpleNamespace(
+                run_ps=lambda _cmd: SimpleNamespace(std_out=b"ok", std_err=b"", status_code=0)
+            )
+            await transport._protocol_lock.acquire()
+            try:
+                sess_task = asyncio.create_task(transport.run("Write-Output session-after-close"))
+                await asyncio.sleep(0)
+            finally:
+                transport._connected = False
+                transport._session = None
+                transport._protocol_lock.release()
+
+            with pytest.raises(ConnectionError, match="not connected"):
+                await sess_task
+            assert fake_mod.Protocol.call_count == calls_before
 
 
 class TestWinRMFileOperationsAndDomainServices:

@@ -17,6 +17,7 @@ from .renderers import (
     box,
     build_cli_pool,
     print_json,
+    resolve_pool_target_labels,
 )
 
 
@@ -103,7 +104,7 @@ async def _exec_upload(
             batch_size=batch_size,
             max_fail_ratio=max_fail_ratio,
         )
-        target_labels = [pool._target_key(t) for t in pool._uris]
+        target_labels = resolve_pool_target_labels(pool)
         extra_kw = _build_transfer_kwargs(
             verify=verify,
             protocol=protocol,

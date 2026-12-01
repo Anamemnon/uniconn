@@ -19,12 +19,14 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, Self, runtime_checkable
 
 from .._logging import SecretMaskingFilter
+from ..core.resilience import LoopBoundResource
 from ..exceptions import (
     ApprovalAlreadyConsumedError,
     ApprovalExpiredError,
@@ -350,8 +352,9 @@ class ApprovalManager:
         """Инициализировать менеджер заявок (по умолчанию 100% in-memory ``InMemoryStateStore``)."""
         self.policy = policy or HITLPolicy(enabled=True)
         self._retention_seconds = max(1.0, float(retention_seconds))
-        self._secret_lock = asyncio.Lock()
+        self._secret_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._events: dict[str, asyncio.Event] = {}
+        self._event_loops: dict[str, weakref.ref[asyncio.AbstractEventLoop]] = {}
 
         if store is not None:
             self._store: StateStore = store
@@ -388,6 +391,10 @@ class ApprovalManager:
             self._channels: list[ApprovalChannel] = list(channels)
         else:
             self._channels = self._build_default_channels()
+
+    @property
+    def _secret_lock(self) -> asyncio.Lock:
+        return self._secret_lock_holder.get()
 
     @property
     def store(self) -> StateStore:
@@ -570,10 +577,36 @@ class ApprovalManager:
     def _normalize_tenant_id(tenant_id: str | None) -> str | None:
         return tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else None
 
+    def _get_or_create_event(self, approval_id: str, *, reset: bool = False) -> asyncio.Event:
+        """Получить или пересоздать ``asyncio.Event`` для текущего цикла событий."""
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        existing = self._events.get(approval_id)
+        was_set = False
+        if existing is not None and not reset:
+            if loop is None:
+                return existing
+            loop_ref = self._event_loops.get(approval_id)
+            if loop_ref is not None and loop_ref() is loop:
+                return existing
+            was_set = existing.is_set()
+
+        fresh = asyncio.Event()
+        if was_set:
+            fresh.set()
+        self._events[approval_id] = fresh
+        if loop is not None:
+            self._event_loops[approval_id] = weakref.ref(loop)
+        else:
+            self._event_loops.pop(approval_id, None)
+        return fresh
+
     def _signal_local_event(self, approval_id: str) -> None:
-        ev = self._events.get(approval_id)
-        if ev is not None:
-            ev.set()
+        if approval_id in self._events:
+            self._get_or_create_event(approval_id).set()
 
     def _cleanup_local_events(self, max_events: int = 1024) -> None:
         if len(self._events) <= max_events:
@@ -581,6 +614,7 @@ class ApprovalManager:
         done_keys = [k for k, ev in self._events.items() if ev.is_set()]
         for k in done_keys[: max(0, len(self._events) - max_events // 2)]:
             self._events.pop(k, None)
+            self._event_loops.pop(k, None)
 
     @staticmethod
     def _raise_for_terminal_status(
@@ -763,7 +797,7 @@ class ApprovalManager:
             ttl_seconds=effective_ttl + self._retention_seconds,
             expected_version=0,
         )
-        self._events[approval_id] = asyncio.Event()
+        self._get_or_create_event(approval_id, reset=True)
         self._write_audit_entry("approval.requested", req)
 
         # Оповещаем подключённые каналы (например, stderr или webhook)
@@ -1000,7 +1034,7 @@ class ApprovalManager:
             else req.remaining_seconds()
         )
         deadline = time.monotonic() + max(0.01, max_wait)
-        ev = self._events.setdefault(appr_key, asyncio.Event())
+        ev = self._get_or_create_event(appr_key)
 
         while time.monotonic() < deadline:
             req = await self.get_request(appr_key, tenant_id=tenant_id, strict_tenant=strict_tenant)

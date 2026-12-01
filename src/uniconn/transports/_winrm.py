@@ -10,14 +10,16 @@ import contextlib
 import json
 import posixpath
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from ..config.models import ConnectionConfig
 from ..core._shell_quoting import parse_bool, ps_quote
+from ..core.resilience import LoopBoundResource
 from ..exceptions import (
     AuthenticationError,
     ConfigurationError,
@@ -61,6 +63,7 @@ _XML_DECL_RE = re.compile(r"<\?xml[^>]*\?>", flags=re.IGNORECASE)
 _FORBIDDEN_XML_RE = re.compile(r"<!\s*(DOCTYPE|ENTITY)\b", flags=re.IGNORECASE)
 _CMD_UNSAFE_CWD_RE = re.compile(r'[\r\n\x00&|^%<>"!]')
 _ps_quote = ps_quote
+_R = TypeVar("_R")
 
 
 def _unescape_clixml_text(text: str) -> str:
@@ -241,7 +244,12 @@ class WinRMTransport(BaseTransport):
         )
         self._protocol: Any = None
         self._session: Any = None
-        self._protocol_lock = asyncio.Lock()
+        self._protocol_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
+        self._sync_io_lock = threading.Lock()
+
+    @property
+    def _protocol_lock(self) -> asyncio.Lock:
+        return self._protocol_lock_holder.get()
 
     @property
     def name(self) -> str:
@@ -363,21 +371,121 @@ class WinRMTransport(BaseTransport):
         if self._connected:
             return
         try:
-            if self._protocol is None:
-                self._protocol = self._build_protocol()
-            if parse_bool(self.config.options.get("validate_on_connect"), default=False):
-                shell_id = await asyncio.to_thread(self._protocol.open_shell)
-                await asyncio.to_thread(self._protocol.close_shell, shell_id)
-            self._connected = True
+            async with self._protocol_lock:
+                if self._connected:
+                    return
+                if self._protocol is None:
+                    self._protocol = self._build_protocol()
+                try:
+                    if parse_bool(self.config.options.get("validate_on_connect"), default=False):
+                        await self._exec_on_protocol_locked(
+                            self._protocol,
+                            self._validate_shell_sync,
+                            apply_timeouts=False,
+                        )
+                except Exception:
+                    self._connected = False
+                    raise
+                self._connected = True
         except Exception as exc:
-            self._connected = False
             raise self._map_exception(exc) from exc
+
+    @staticmethod
+    def _validate_shell_sync(protocol: Any) -> None:
+        shell_id = protocol.open_shell()
+        protocol.close_shell(shell_id)
+
+    @staticmethod
+    def _coerce_winrm_bytes(raw: Any) -> bytes:
+        if isinstance(raw, bytes):
+            return raw
+        return str(raw or "").encode("utf-8")
 
     async def disconnect(self) -> None:
         """Закрыть подключение WinRM."""
-        self._protocol = None
-        self._session = None
-        self._connected = False
+        async with self._protocol_lock:
+            self._protocol = None
+            self._session = None
+            self._connected = False
+
+    def _invoke_sync_io(self, fn: Callable[..., _R], *args: Any, **kwargs: Any) -> _R:
+        """Выполнить синхронную операцию pywinrm/Session под общей потоковой блокировкой."""
+        with self._sync_io_lock:
+            return fn(*args, **kwargs)
+
+    async def _call_protocol(
+        self,
+        fn: Callable[[Any], _R],
+        *,
+        timeout: float | None = None,
+        apply_timeouts: bool = True,
+        wait_timeout: float | None = None,
+    ) -> _R:
+        """Единый потокобезопасный фасад вызовов ``pywinrm.Protocol``."""
+        async with self._protocol_lock:
+            if not self._connected:
+                raise ConnectionError("WinRM transport is not connected", host=self.config.host)
+            protocol = self._get_protocol_for_call(timeout=timeout)
+            return await self._exec_on_protocol_locked(
+                protocol,
+                fn,
+                timeout=timeout,
+                apply_timeouts=apply_timeouts,
+                wait_timeout=wait_timeout,
+            )
+
+    async def _call_existing_protocol(
+        self,
+        fn: Callable[[Any], _R],
+        *,
+        timeout: float | None = None,
+        apply_timeouts: bool = True,
+        wait_timeout: float | None = None,
+        require_connected: bool = False,
+    ) -> _R | None:
+        """Выполнить RPC на текущем ``self._protocol`` без пересоздания после ``disconnect()``."""
+        async with self._protocol_lock:
+            if require_connected and not self._connected:
+                return None
+            protocol = self._protocol
+            if protocol is None:
+                return None
+            return await self._exec_on_protocol_locked(
+                protocol,
+                fn,
+                timeout=timeout,
+                apply_timeouts=apply_timeouts,
+                wait_timeout=wait_timeout,
+            )
+
+    async def _exec_on_protocol_locked(
+        self,
+        protocol: Any,
+        fn: Callable[[Any], _R],
+        *,
+        timeout: float | None = None,
+        apply_timeouts: bool = True,
+        wait_timeout: float | None = None,
+    ) -> _R:
+        prev_op = getattr(protocol, "operation_timeout_sec", None)
+        prev_read = getattr(protocol, "read_timeout_sec", None)
+        if apply_timeouts and timeout is not None:
+            op_sec, read_sec = self._compute_timeouts(timeout)
+            with contextlib.suppress(Exception):
+                protocol.operation_timeout_sec = op_sec
+                protocol.read_timeout_sec = read_sec
+        try:
+            coro = asyncio.to_thread(self._invoke_sync_io, fn, protocol)
+            if wait_timeout is not None:
+                return await asyncio.wait_for(coro, timeout=wait_timeout)
+            return await coro
+        finally:
+            if apply_timeouts and timeout is not None:
+                with contextlib.suppress(Exception):
+                    if prev_op is not None:
+                        protocol.operation_timeout_sec = prev_op
+                    if prev_read is not None:
+                        protocol.read_timeout_sec = prev_read
 
     def _get_protocol_for_call(self, timeout: float | None = None) -> Any:
         """Вернуть экземпляр ``Protocol`` для выполнения запроса."""
@@ -421,16 +529,8 @@ class WinRMTransport(BaseTransport):
             std_out, std_err, status_code = protocol.get_command_output(
                 shell_id, command_id
             )
-            out_bytes = (
-                std_out
-                if isinstance(std_out, bytes)
-                else str(std_out or "").encode("utf-8")
-            )
-            err_bytes = (
-                std_err
-                if isinstance(std_err, bytes)
-                else str(std_err or "").encode("utf-8")
-            )
+            out_bytes = self._coerce_winrm_bytes(std_out)
+            err_bytes = self._coerce_winrm_bytes(std_err)
             return out_bytes, err_bytes, int(status_code or 0)
         finally:
             if command_id is not None:
@@ -486,24 +586,28 @@ class WinRMTransport(BaseTransport):
         t0 = time.monotonic()
         try:
             if self._session is not None and cwd is None and env is None and input_data is None:
-                if shell_mode in ("cmd", "cmd.exe") and hasattr(self._session, "run_cmd"):
-                    resp = await asyncio.to_thread(self._session.run_cmd, command)
-                elif hasattr(self._session, "run_ps"):
-                    resp = await asyncio.to_thread(self._session.run_ps, command)
-                else:
-                    resp = None
+                resp: Any = None
+                async with self._protocol_lock:
+                    if not self._connected:
+                        raise ConnectionError("WinRM transport is not connected", host=self.config.host)
+                    session = self._session
+                    if session is not None:
+                        sess_fn: Callable[[str], Any] | None = None
+                        if shell_mode in ("cmd", "cmd.exe") and hasattr(session, "run_cmd"):
+                            sess_fn = session.run_cmd
+                        elif hasattr(session, "run_ps"):
+                            sess_fn = session.run_ps
+                        if sess_fn is not None:
+                            coro = asyncio.to_thread(self._invoke_sync_io, sess_fn, command)
+                            resp = (
+                                await asyncio.wait_for(coro, timeout=timeout + 2.0)
+                                if timeout is not None
+                                else await coro
+                            )
 
                 if resp is not None:
-                    out_b = (
-                        resp.std_out
-                        if isinstance(resp.std_out, bytes)
-                        else str(resp.std_out or "").encode("utf-8")
-                    )
-                    err_b = (
-                        resp.std_err
-                        if isinstance(resp.std_err, bytes)
-                        else str(resp.std_err or "").encode("utf-8")
-                    )
+                    out_b = self._coerce_winrm_bytes(resp.std_out)
+                    err_b = self._coerce_winrm_bytes(resp.std_err)
                     code = int(getattr(resp, "status_code", 0) or 0)
                     stdout_str = out_b.decode("utf-8", errors="replace")
                     stderr_str = clean_clixml_stderr(err_b)
@@ -524,38 +628,17 @@ class WinRMTransport(BaseTransport):
                 env=env,
                 input_data=input_data,
             )
-            async with self._protocol_lock:
-                protocol = self._get_protocol_for_call(timeout=timeout)
-                prev_op = getattr(protocol, "operation_timeout_sec", None)
-                prev_read = getattr(protocol, "read_timeout_sec", None)
-                if timeout is not None:
-                    op_sec, read_sec = self._compute_timeouts(timeout)
-                    with contextlib.suppress(Exception):
-                        protocol.operation_timeout_sec = op_sec
-                        protocol.read_timeout_sec = read_sec
-
-                try:
-                    coro = asyncio.to_thread(
-                        self._exec_sync,
-                        protocol,
-                        exec_cmd,
-                        exec_args,
-                        cwd=proto_cwd,
-                        env=proto_env,
-                    )
-                    if timeout is not None:
-                        out_bytes, err_bytes, status_code = await asyncio.wait_for(
-                            coro, timeout=timeout + 2.0
-                        )
-                    else:
-                        out_bytes, err_bytes, status_code = await coro
-                finally:
-                    if timeout is not None:
-                        with contextlib.suppress(Exception):
-                            if prev_op is not None:
-                                protocol.operation_timeout_sec = prev_op
-                            if prev_read is not None:
-                                protocol.read_timeout_sec = prev_read
+            out_bytes, err_bytes, status_code = await self._call_protocol(
+                lambda protocol: self._exec_sync(
+                    protocol,
+                    exec_cmd,
+                    exec_args,
+                    cwd=proto_cwd,
+                    env=proto_env,
+                ),
+                timeout=timeout,
+                wait_timeout=(timeout + 2.0 if timeout is not None else None),
+            )
 
         except Exception as exc:
             raise self._map_exception(exc, command=command) from exc
@@ -607,9 +690,13 @@ class WinRMTransport(BaseTransport):
             env=env,
             input_data=input_data,
         )
-        protocol = self._get_protocol_for_call(timeout=timeout)
+        async with self._protocol_lock:
+            if not self._connected:
+                raise ConnectionError("WinRM transport is not connected", host=self.config.host)
+            protocol = self._get_protocol_for_call(timeout=timeout)
+            supports_raw_poll = hasattr(protocol, "_raw_get_command_output")
 
-        if not hasattr(protocol, "_raw_get_command_output"):
+        if not supports_raw_poll:
             res = await self.run(command, timeout=timeout, **kwargs)
             for line in res.stdout.splitlines(keepends=True):
                 yield line
@@ -619,15 +706,32 @@ class WinRMTransport(BaseTransport):
         command_id: str | None = None
         buffer = ""
         try:
-            shell_id = await asyncio.to_thread(protocol.open_shell)
-            command_id = await asyncio.to_thread(
-                protocol.run_command, shell_id, exec_cmd, exec_args
+            async with self._protocol_lock:
+                if not self._connected:
+                    return
+                protocol = self._get_protocol_for_call(timeout=timeout)
+                shell_id = await self._exec_on_protocol_locked(
+                    protocol,
+                    lambda proto: proto.open_shell(),
+                    timeout=timeout,
+                )
+            command_id = await self._call_existing_protocol(
+                lambda proto: proto.run_command(shell_id, exec_cmd, exec_args),
+                timeout=timeout,
+                require_connected=True,
             )
+            if command_id is None:
+                return
             command_done = False
             while not command_done:
-                raw_out, _raw_err, _rc, command_done = await asyncio.to_thread(
-                    protocol._raw_get_command_output, shell_id, command_id
+                poll_res = await self._call_existing_protocol(
+                    lambda proto: proto._raw_get_command_output(shell_id, command_id),
+                    timeout=timeout,
+                    require_connected=True,
                 )
+                if poll_res is None:
+                    break
+                raw_out, _raw_err, _rc, command_done = poll_res
                 if raw_out:
                     chunk_str = (
                         raw_out.decode("utf-8", errors="replace")
@@ -644,11 +748,20 @@ class WinRMTransport(BaseTransport):
             raise self._map_exception(exc, command=command) from exc
         finally:
             if shell_id is not None and command_id is not None:
+                sid = shell_id
+                cid = command_id
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(protocol.cleanup_command, shell_id, command_id)
+                    await self._call_existing_protocol(
+                        lambda proto: proto.cleanup_command(sid, cid),
+                        apply_timeouts=False,
+                    )
             if shell_id is not None:
+                sid = shell_id
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(protocol.close_shell, shell_id)
+                    await self._call_existing_protocol(
+                        lambda proto: proto.close_shell(sid),
+                        apply_timeouts=False,
+                    )
 
     async def ping(self, timeout: float | None = None) -> bool:
         """Проверить живость WinRM-соединения."""

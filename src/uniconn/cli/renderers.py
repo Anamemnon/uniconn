@@ -323,3 +323,11 @@ def build_cli_pool(
         **batch_kwargs,
     )
 
+
+def resolve_pool_target_labels(pool: Any) -> list[str]:
+    """Вернуть уникальные метки хостов пула с сохранением совместимости с mock-пулами."""
+    key_for_index = getattr(pool, "_key_for_index", None)
+    if callable(key_for_index) and isinstance(getattr(pool, "_target_keys", None), list):
+        return [str(key_for_index(idx, target)) for idx, target in enumerate(pool._uris)]
+    return [str(pool._target_key(target)) for target in pool._uris]
+

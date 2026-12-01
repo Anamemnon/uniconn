@@ -38,6 +38,9 @@ class _SerialTransferMixin:
     def _flush_input_buffer(self) -> None:  # pragma: no cover - overridden in SerialTransport
         return None
 
+    async def _aflush_input_buffer(self) -> None:  # pragma: no cover - overridden in SerialTransport
+        self._flush_input_buffer()
+
     async def _prepare_modem_transfer(
         self,
         trigger_command: str | None = None,
@@ -47,7 +50,7 @@ class _SerialTransferMixin:
         if not self._connected or not self._reader or not self._writer:
             raise ConnectionError("Serial transport is not connected", host=self._device)
 
-        self._flush_input_buffer()
+        await self._aflush_input_buffer()
 
         if trigger_command:
             cmd_str = trigger_command

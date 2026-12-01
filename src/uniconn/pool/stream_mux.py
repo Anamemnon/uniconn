@@ -32,7 +32,7 @@ class PoolStreamMultiplexer:
         queue: asyncio.Queue[tuple[str, str] | BaseException | object] = asyncio.Queue()
 
         async def _pump_host(idx: int, target: PoolTarget) -> None:
-            key = self._pool._target_key(target)
+            key = self._pool._key_for_index(idx, target)
             try:
                 async with (
                     self._pool._semaphore,

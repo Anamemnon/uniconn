@@ -199,7 +199,7 @@ class PoolNotificationBatch:
 
         self._batches.clear()
         for idx, target in enumerate(self._pool._uris):
-            key = self._pool._target_key(target)
+            key = self._pool._key_for_index(idx, target)
             conn = self._pool._active_conns.get(idx)
             if conn is not None:
                 batch = conn.state.batch_notifications()
@@ -251,7 +251,7 @@ class _BasePoolPlanContext:
         self._bindings.clear()
         try:
             for idx, target in enumerate(self._pool._uris):
-                key = self._pool._target_key(target)
+                key = self._pool._key_for_index(idx, target)
                 self._on_host_registered(key)
                 conn = self._pool._active_conns.get(idx)
                 if conn is not None:

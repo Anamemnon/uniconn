@@ -419,3 +419,65 @@ async def test_pool_map_safe_propagates_timeout_and_cancellation() -> None:
     safe_out = await bad_pool.map_safe("uptime")
     assert len(safe_out) == 1
 
+
+@pytest.mark.asyncio
+async def test_pool_stream_disambiguates_duplicate_targets() -> None:
+    """B-07: PoolStreamMultiplexer маркирует строки разными ключами для одинаковых URI."""
+    from uniconn.core.connection import Connection
+
+    c1 = Connection.from_uri("local://")
+    c2 = Connection.from_uri("local://")
+    c1._transport._connected = True
+    c2._transport._connected = True
+
+    async def _stream_one(_cmd: object, **_kw: object):
+        yield "from-c1"
+
+    async def _stream_two(_cmd: object, **_kw: object):
+        yield "from-c2"
+
+    c1.stream = _stream_one  # type: ignore[method-assign]
+    c2.stream = _stream_two  # type: ignore[method-assign]
+
+    pool = ConnectionPool([c1, c2])
+    items = [item async for item in pool.stream("echo hi")]
+    assert sorted(items) == [("local://localhost#1", "from-c1"), ("local://localhost#2", "from-c2")]
+
+
+def test_pool_semaphore_reusable_across_multiple_asyncio_run_loops() -> None:
+    """B-11: ConnectionPool и его select() переиспользуются между разными asyncio.run() без ошибки цикла."""
+    from uniconn.core.connection import Connection
+
+    c1 = Connection.from_uri("local://")
+    c2 = Connection.from_uri("local://")
+    c1._transport._connected = True
+    c2._transport._connected = True
+    c1.run = AsyncMock(  # type: ignore[method-assign]
+        return_value=Result(exit_code=0, stdout="1", stderr="", duration=0.01, command="id", host="h1")
+    )
+    c2.run = AsyncMock(  # type: ignore[method-assign]
+        return_value=Result(exit_code=0, stdout="2", stderr="", duration=0.01, command="id", host="h2")
+    )
+
+    pool = ConnectionPool([c1, c2], max_concurrent=1)
+    # Синхронное чтение свойства вне активного loop не должно падать
+    assert pool.semaphore is not None
+
+    async def _run_pass(target_pool: ConnectionPool) -> dict[str, Result]:
+        return await target_pool.run("id")
+
+    res1 = asyncio.run(_run_pass(pool))
+    sub = pool.select(["local://localhost#1"])
+    res2 = asyncio.run(_run_pass(pool))
+    res_sub = asyncio.run(_run_pass(sub))
+
+    assert sorted(res1.keys()) == ["local://localhost#1", "local://localhost#2"]
+    assert sorted(res2.keys()) == ["local://localhost#1", "local://localhost#2"]
+    assert list(res_sub.keys()) == ["local://localhost#1"]
+
+    from uniconn.cli.renderers import resolve_pool_target_labels
+
+    dup_uri_pool = ConnectionPool(["local://", "local://"])
+    assert resolve_pool_target_labels(dup_uri_pool) == ["local://#1", "local://#2"]
+
+

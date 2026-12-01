@@ -10,6 +10,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from ..core.resilience import LoopBoundResource
 from ..exceptions import ConfigurationError
 from ..security.url_validation import open_ssrf_safe_url, validate_outbound_url
 from ._auth_models import (
@@ -64,11 +65,15 @@ class OAuth2JWTValidator:
         self._default_tenant = default_tenant
         self._require_tenant = require_tenant
         self._fetcher = fetcher
-        self._lock = asyncio.Lock()
+        self._lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._discovered_jwks_url: str | None = config.jwks_url
         self._jwks_keys: list[dict[str, Any]] = []
         self._jwks_fetched_at: float = 0.0
         self._jwks_expires_at: float = 0.0
+
+    @property
+    def _lock(self) -> asyncio.Lock:
+        return self._lock_holder.get()
 
     async def _fetch_json(self, url: str) -> dict[str, Any]:
         validate_outbound_url(

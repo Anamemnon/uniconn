@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, Self, runtime_checkable
 
+from ..core.resilience import LoopBoundResource
 from ..exceptions import ConcurrencyConflictError
 
 DEFAULT_STATE_DB_PATH: Path = Path.home() / ".uniconn" / "state.db"
@@ -213,8 +214,12 @@ class InMemoryStateStore:
 
     def __init__(self) -> None:
         """Инициализировать пустое in-memory хранилище."""
-        self._lock = asyncio.Lock()
+        self._lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._entries: dict[tuple[str, str], StateRecord] = {}
+
+    @property
+    def _lock(self) -> asyncio.Lock:
+        return self._lock_holder.get()
 
     async def __aenter__(self) -> Self:
         return self

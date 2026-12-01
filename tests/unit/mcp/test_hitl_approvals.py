@@ -702,3 +702,61 @@ class TestPipelineAndChannels:
             raw_disk += wal_file.read_bytes()
         assert b"supersecret_db_pass" not in raw_disk
 
+    def test_approval_manager_reusable_across_multiple_asyncio_run_loops(self) -> None:
+        """B-11: ApprovalManager + InMemoryStateStore переиспользуются между разными asyncio.run()."""
+        mgr = ApprovalManager(policy=HITLPolicy(enabled=True))
+        req_id_holder: list[str] = []
+
+        async def _run_first_loop() -> None:
+            # Прогреваем с конкуренцией _secret_lock и ожиданием wait_for_decision()
+            r1, r2 = await asyncio.gather(
+                mgr.create_request(
+                    target_host="db-01",
+                    tool_name="uniconn_run",
+                    risk_tier=ActionRiskTier.TIER_2_DESTRUCTIVE,
+                    command="systemctl restart postgresql",
+                ),
+                mgr.create_request(
+                    target_host="db-02",
+                    tool_name="uniconn_run",
+                    risk_tier=ActionRiskTier.TIER_2_DESTRUCTIVE,
+                    command="systemctl restart redis",
+                ),
+            )
+            req_id_holder.append(r1.approval_id)
+            req_id_holder.append(r2.approval_id)
+
+            async def _approve_delayed() -> None:
+                await asyncio.sleep(0.02)
+                await mgr.approve(r1.approval_id, decided_by="op-1")
+
+            t = asyncio.create_task(_approve_delayed())
+            decided = await mgr.wait_for_decision(r1.approval_id, timeout=1.0, poll_interval=0.5)
+            await t
+            assert decided.status == ApprovalStatus.APPROVED
+
+        async def _run_second_loop() -> None:
+            pending_id = req_id_holder[1]
+
+            async def _approve_delayed2() -> None:
+                await asyncio.sleep(0.02)
+                await mgr.approve(pending_id, decided_by="op-2")
+
+            t2 = asyncio.create_task(_approve_delayed2())
+            decided2 = await mgr.wait_for_decision(pending_id, timeout=1.0, poll_interval=0.5)
+            await t2
+            assert decided2.status == ApprovalStatus.APPROVED
+            consumed = await mgr.verify_and_consume(
+                pending_id,
+                target_host="db-02",
+                tool_name="uniconn_run",
+                command="systemctl restart redis",
+            )
+            assert consumed.status == ApprovalStatus.CONSUMED
+
+        try:
+            asyncio.run(_run_first_loop())
+            asyncio.run(_run_second_loop())
+        finally:
+            asyncio.run(mgr.close())
+

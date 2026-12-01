@@ -713,3 +713,44 @@ def test_compute_before_digest_includes_actions_and_to_summary_marks_failed_item
     assert "[OK]" not in summary
 
 
+@pytest.mark.asyncio
+async def test_pool_plan_and_notification_batch_disambiguate_duplicate_targets(tmp_path: Path) -> None:
+    """B-07: PoolNotificationBatch и PoolPlan/ApplyPlan не перезаписывают одинаковые URI пула."""
+    notified: list[str] = []
+    pool = ConnectionPool(["local://", "local://"])
+
+    async with pool.state.batch_notifications() as batch:
+        keys = sorted(batch.batches.keys())
+        assert keys == ["local://#1", "local://#2"]
+        for idx, (key, conn) in enumerate(zip(pool._target_keys, pool._active_conns.values(), strict=True)):
+            cfg_file = tmp_path / f"notify_{idx}.txt"
+            await conn.state.ensure_file(
+                str(cfg_file),
+                content=f"node={idx}\n",
+                notify=("hook", lambda k=key: notified.append(k)),
+            )
+
+    assert sorted(notified) == ["local://#1", "local://#2"]
+    assert sorted(batch.results.keys()) == ["local://#1", "local://#2"]
+    assert batch.ok is True
+
+    files_by_key = {
+        "local://#1": tmp_path / "dup1.txt",
+        "local://#2": tmp_path / "dup2.txt",
+    }
+    async with pool.state.plan(flow_name="dup_plan") as plan:
+        assert sorted(plan.hosts) == ["local://#1", "local://#2"]
+        for key, conn in zip(pool._target_keys, pool._active_conns.values(), strict=True):
+            assert key in plan.hosts
+            await conn.state.ensure_file(str(files_by_key[key]), content=f"{key}\n")
+
+    assert sorted(plan.changed_hosts) == ["local://#1", "local://#2"]
+    async with pool.state.apply_plan(plan, strict=True) as applier:
+        assert applier.plan is plan
+        for key, conn in zip(pool._target_keys, pool._active_conns.values(), strict=True):
+            await conn.state.ensure_file(str(files_by_key[key]), content=f"{key}\n")
+    assert files_by_key["local://#1"].read_text(encoding="utf-8") == "local://#1\n"
+    assert files_by_key["local://#2"].read_text(encoding="utf-8") == "local://#2\n"
+
+
+

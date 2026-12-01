@@ -106,24 +106,81 @@ class SSHJumpChainManager:
 
         return await asyncssh_mod.connect(**proxy_kwargs)
 
-    async def close_all(self) -> None:
+    @staticmethod
+    async def _close_single_tunnel(conn: Any, *, timeout: float) -> None:
+        with contextlib.suppress(Exception):
+            conn.close()
+        wait_closed = getattr(conn, "wait_closed", None)
+        if callable(wait_closed):
+            with contextlib.suppress(Exception, TimeoutError):
+                res = wait_closed()
+                if inspect.isawaitable(res):
+                    await asyncio.wait_for(res, timeout=timeout)
+
+    @staticmethod
+    async def _await_proc_wait(proc: Any, *, timeout: float) -> bool:
+        wait_fn = getattr(proc, "wait", None)
+        if not callable(wait_fn):
+            return True
+        res = wait_fn()
+        if inspect.isawaitable(res):
+            await asyncio.wait_for(res, timeout=timeout)
+        return True
+
+    @staticmethod
+    def _kill_proc_sync(proc: Any) -> None:
+        rc = getattr(proc, "returncode", None)
+        if isinstance(rc, int):
+            return
+        kill_fn = getattr(proc, "kill", None)
+        if callable(kill_fn):
+            with contextlib.suppress(Exception, ProcessLookupError):
+                kill_fn()
+
+    @staticmethod
+    def _terminate_proc_sync(proc: Any) -> None:
+        term_fn = getattr(proc, "terminate", None)
+        if callable(term_fn):
+            with contextlib.suppress(Exception, ProcessLookupError):
+                term_fn()
+
+    @classmethod
+    async def _close_single_proxy_proc(cls, proc: Any, *, wait_timeout: float) -> None:
+        waited_cleanly = False
+        kill_attempted = False
+        try:
+            cls._terminate_proc_sync(proc)
+            try:
+                waited_cleanly = await cls._await_proc_wait(proc, timeout=wait_timeout)
+            except TimeoutError:
+                kill_attempted = True
+                cls._kill_proc_sync(proc)
+                with contextlib.suppress(Exception, TimeoutError):
+                    waited_cleanly = await cls._await_proc_wait(proc, timeout=wait_timeout)
+            except Exception:
+                pass
+        finally:
+            if not waited_cleanly and not kill_attempted:
+                cls._kill_proc_sync(proc)
+
+    async def close_all(self, *, close_timeout: float = 2.0) -> None:
         """Закрыть все промежуточные jump-соединения и процессы ProxyCommand в обратном порядке."""
         try:
             while self.tunnel_conns:
                 conn = self.tunnel_conns.pop()
-                with contextlib.suppress(Exception):
-                    conn.close()
-                with contextlib.suppress(Exception):
-                    await conn.wait_closed()
+                await self._close_single_tunnel(conn, timeout=close_timeout)
             while self.proxy_procs:
                 proc = self.proxy_procs.pop()
+                await self._close_single_proxy_proc(proc, wait_timeout=close_timeout)
+        except BaseException:
+            while self.tunnel_conns:
+                conn = self.tunnel_conns.pop()
                 with contextlib.suppress(Exception):
-                    proc.terminate()
-                with contextlib.suppress(Exception):
-                    wait_fn = getattr(proc, "wait", None)
-                    if callable(wait_fn):
-                        res = wait_fn()
-                        if inspect.isawaitable(res):
-                            await res
+                    conn.close()
+            while self.proxy_procs:
+                proc = self.proxy_procs.pop()
+                self._terminate_proc_sync(proc)
+                self._kill_proc_sync(proc)
+            raise
         finally:
             self.active_proxy_command = None

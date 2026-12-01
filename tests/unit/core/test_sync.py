@@ -309,6 +309,30 @@ class TestEventLoopPortalStabilityAndResilience:
         time.sleep(0.05)
         assert aclose_called, "aclose() не был вызван при досрочном прерывании iter_async"
 
+    def test_iter_async_yields_exception_instances_and_re_raises_real_errors(self):
+        """B-10: iter_async возвращает yield-исключения как данные, а реальные ошибки пробрасывает."""
+        portal = EventLoopPortal(owner_name="EnvelopePortal")
+        payload_err1 = ValueError("data payload 1")
+        payload_err2 = RuntimeError("data payload 2")
+
+        async def _yield_exc_gen():
+            yield payload_err1
+            yield (1, "tuple-ok")
+            yield None
+            yield payload_err2
+
+        yielded = list(portal.iter_async(_yield_exc_gen()))
+        assert yielded == [payload_err1, (1, "tuple-ok"), None, payload_err2]
+
+        async def _yield_then_raise_gen():
+            yield payload_err1
+            raise RuntimeError("real failure")
+
+        it = portal.iter_async(_yield_then_raise_gen())
+        assert next(it) is payload_err1
+        with pytest.raises(RuntimeError, match="real failure"):
+            next(it)
+
     def test_concurrent_threads_deterministic_loop_initialization(self):
         """Множество потоков ОС одновременно вызывают get_loop() — цикл стартует без race condition."""
         from concurrent.futures import ThreadPoolExecutor

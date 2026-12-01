@@ -36,6 +36,8 @@ P = ParamSpec("P")
 R = TypeVar("R")
 T = TypeVar("T")
 _STREAM_DONE = object()
+_STREAM_ITEM = object()
+_STREAM_ERROR = object()
 
 
 def _extract_timeout(kwargs: Mapping[str, Any]) -> float | None:
@@ -415,18 +417,18 @@ class EventLoopPortal:
         except BaseException:
             _close_async_gen_sync(async_gen)
             raise
-        q: asyncio.Queue[Any] = asyncio.Queue(maxsize=max(1, buffer_size))
+        q: asyncio.Queue[tuple[object, Any] | object] = asyncio.Queue(maxsize=max(1, buffer_size))
 
         async def _pump() -> None:
             for var, val in caller_ctx.items():
                 var.set(val)
             try:
                 async for item in async_gen:
-                    await q.put(item)
+                    await q.put((_STREAM_ITEM, item))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                await q.put(exc)
+                await q.put((_STREAM_ERROR, exc))
             else:
                 await q.put(_STREAM_DONE)
 
@@ -440,17 +442,20 @@ class EventLoopPortal:
             while True:
                 get_future = _schedule_coro(q.get(), loop)
                 try:
-                    item = get_future.result(timeout=effective_timeout)
+                    envelope = get_future.result(timeout=effective_timeout)
                 except (concurrent.futures.TimeoutError, builtins.TimeoutError):
                     get_future.cancel()
                     raise TimeoutError(
                         f"{self._owner_name}.iter_async() timed out waiting for next item after {effective_timeout}s"
                     ) from None
-                if item is _STREAM_DONE:
+                if envelope is _STREAM_DONE:
                     break
-                if isinstance(item, Exception):
-                    raise item
-                yield item
+                if isinstance(envelope, tuple):
+                    tag, payload = envelope
+                    if tag is _STREAM_ERROR:
+                        raise payload
+                    if tag is _STREAM_ITEM:
+                        yield payload
         finally:
             if not pump_future.done():
                 pump_future.cancel()

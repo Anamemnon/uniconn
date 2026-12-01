@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from .._logging import SecretMaskingFilter
+from ..core.resilience import LoopBoundResource
 from ..orchestration.flow import Flow
 from ..orchestration.models import FlowReport
 from ..orchestration.scheduler import compute_active_tasks_by_tags
@@ -334,7 +335,7 @@ class FlowCheckpointStore:
         """Инициализировать хранилище чекпоинтов (по умолчанию zero-disk ``InMemoryStateStore``)."""
         self.ttl_seconds = max(1.0, float(ttl_seconds))
         self.max_token_bytes = max(1024, int(max_token_bytes))
-        self._secret_lock = asyncio.Lock()
+        self._secret_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
 
         if store is not None:
             self._store: StateStore = store
@@ -367,6 +368,10 @@ class FlowCheckpointStore:
         else:
             self._signing_key = secrets.token_hex(32).encode("utf-8")
             self._secret_synced = False
+
+    @property
+    def _secret_lock(self) -> asyncio.Lock:
+        return self._secret_lock_holder.get()
 
     @property
     def store(self) -> StateStore:

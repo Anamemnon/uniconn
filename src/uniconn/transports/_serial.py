@@ -362,7 +362,7 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
         self.set_rts(not rts)
 
     def _flush_input_buffer(self) -> None:
-        """Очистить входной системный буфер (и буфер StreamReader в threaded-режиме) от старых данных."""
+        """Очистить входной системный буфер (и отсечь старые RX-байты в threaded-режиме)."""
         if isinstance(self._writer, ThreadedSerialWriter):
             self._writer.flush_input()
             return
@@ -370,6 +370,13 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
         if s is not None and hasattr(s, "reset_input_buffer"):
             with contextlib.suppress(Exception):
                 s.reset_input_buffer()
+
+    async def _aflush_input_buffer(self) -> None:
+        """Асинхронно сбросить входной буфер порта и гарантированно дренировать ``StreamReader``."""
+        if isinstance(self._writer, ThreadedSerialWriter):
+            await self._writer.aflush_input()
+            return
+        self._flush_input_buffer()
 
     async def connect(self) -> None:
         """Открыть serial порт (через ``pyserial-asyncio`` на POSIX или thread-backed адаптер на Windows/Proactor)."""
@@ -609,7 +616,7 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
         encoding: str = kwargs.get("encoding", self.config.options.get("encoding", "utf-8"))
 
         if flush_buf:
-            self._flush_input_buffer()
+            await self._aflush_input_buffer()
 
         try:
             full_command = command + line_ending
@@ -671,7 +678,7 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
             )
         )
         if kwargs.get("flush_before_write", True):
-            self._flush_input_buffer()
+            await self._aflush_input_buffer()
 
         try:
             data = command if isinstance(command, bytes) else command.encode("utf-8")

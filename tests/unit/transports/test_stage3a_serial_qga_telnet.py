@@ -387,6 +387,139 @@ class TestSerialThreadedAndZmodem:
         finally:
             await transport.disconnect()
 
+    @pytest.mark.asyncio
+    async def test_threaded_serial_flush_input_epoch_and_no_private_buffer_access(self) -> None:
+        """B-09: flush_input()/aflush_input() не трогают _buffer, отсекают устаревшие RX-чанки и дренируют reader."""
+
+        class _NoPrivateBufferReader:
+            """Прокси поверх asyncio.StreamReader, запрещающий обращение к приватному _buffer."""
+
+            def __init__(self, inner: asyncio.StreamReader) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> Any:
+                if name == "_buffer":
+                    raise AssertionError("Private StreamReader._buffer must never be accessed")
+                return getattr(self._inner, name)
+
+        dev = _FakeSerialDevice(port="COM10")
+        raw_reader = asyncio.StreamReader()
+        proxy_reader: Any = _NoPrivateBufferReader(raw_reader)
+        loop = asyncio.get_running_loop()
+        writer = ThreadedSerialWriter(dev, proxy_reader, loop)
+        try:
+            # 1. Имитируем уже доставленные байты + синхронный flush_input() без доступа к _buffer
+            raw_reader.feed_data(b"OLD_SYNC_GARBAGE\r\n")
+            old_epoch = writer._flush_epoch
+            writer.flush_input()
+            assert writer._flush_epoch == old_epoch + 1
+
+            # 2. Устаревший callback из call_soon_threadsafe с прежней эпохой должен отброситься
+            writer._feed_rx_chunk(old_epoch, b"STALE_INFLIGHT\r\n")
+            raw_reader.feed_data(b"FRESH_OK\r\n")
+            data = await asyncio.wait_for(raw_reader.read(64), timeout=1.0)
+            assert data == b"FRESH_OK\r\n"
+
+            # 3. Асинхронный aflush_input() также сбрасывает запланированные устаревшие чанки
+            stale_epoch = writer._flush_epoch
+            writer._safe_call_soon(writer._feed_rx_chunk, stale_epoch, b"QUEUED_OLD\r\n")
+            raw_reader.feed_data(b"BUFFERED_OLD\r\n")
+            await writer.aflush_input()
+            dev.feed_rx(b"AFTER_AFLUSH\r\n")
+            fresh = await asyncio.wait_for(raw_reader.read(64), timeout=1.0)
+            assert fresh == b"AFTER_AFLUSH\r\n"
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_flush_input_uses_public_read_nowait_when_present(self) -> None:
+        """B-09: если reader предоставляет публичный read_nowait(), flush_input() дренирует его."""
+
+        class _NowaitReader:
+            def __init__(self) -> None:
+                self.chunks: list[bytes] = [b"stale-1", b"stale-2"]
+
+            def feed_data(self, payload: bytes) -> None:
+                self.chunks.append(payload)
+
+            def feed_eof(self) -> None:
+                return None
+
+            def read_nowait(self) -> bytes:
+                return self.chunks.pop(0) if self.chunks else b""
+
+            def at_eof(self) -> bool:
+                return False
+
+        dev = _FakeSerialDevice(port="COM11")
+        reader: Any = _NowaitReader()
+        writer = ThreadedSerialWriter(dev, reader, asyncio.get_running_loop())
+        try:
+            writer.flush_input()
+            assert reader.chunks == []
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_aflush_cancellation_does_not_leak_reader_task(self) -> None:
+        """Отмена aflush_input() на await не оставляет висящей задачу чтения reader.read()."""
+
+        class _SlowAsyncReader:
+            def __init__(self, target_loop: asyncio.AbstractEventLoop) -> None:
+                self._loop = target_loop
+                self.futs: list[asyncio.Future[bytes]] = []
+                self.outer_task: asyncio.Task[None] | None = None
+
+            def at_eof(self) -> bool:
+                return False
+
+            def feed_data(self, _payload: bytes) -> None:
+                return None
+
+            def feed_eof(self) -> None:
+                return None
+
+            def read(self, _n: int) -> asyncio.Future[bytes]:
+                fut: asyncio.Future[bytes] = self._loop.create_future()
+                self.futs.append(fut)
+                if self.outer_task is not None and asyncio.current_task() is not self.outer_task:
+                    self.outer_task.cancel()
+                return fut
+
+        dev = _FakeSerialDevice(port="COM12")
+        loop = asyncio.get_running_loop()
+        reader: Any = _SlowAsyncReader(loop)
+        writer = ThreadedSerialWriter(dev, reader, loop)
+        try:
+            task = asyncio.create_task(writer.aflush_input())
+            reader.outer_task = task
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0)
+            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+            assert len(reader.futs) >= 1
+            assert pending == []
+            assert all(f.cancelled() for f in reader.futs)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_flush_input_ignores_non_bytes_read_nowait_mock(self) -> None:
+        """flush_input() не зацикливается бесконечно, если reader является MagicMock с небайтовым read_nowait()."""
+        dev = _FakeSerialDevice(port="COM13")
+        mock_reader = MagicMock()
+        mock_reader.at_eof.return_value = False
+        writer = ThreadedSerialWriter(dev, mock_reader, asyncio.get_running_loop())
+        try:
+            writer.flush_input()
+            assert mock_reader.read_nowait.call_count == 1
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
 
 # ============================================================================
 # 2. QgaTransport: TcpQgaChannel, NamedPipeQgaChannel & URIParser

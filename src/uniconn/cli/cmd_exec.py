@@ -18,6 +18,7 @@ from .renderers import (
     box,
     build_cli_pool,
     print_json,
+    resolve_pool_target_labels,
 )
 
 
@@ -209,7 +210,7 @@ def register_exec_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
                 batch_size=batch_size,
                 max_fail_ratio=max_fail_ratio,
             )
-            target_labels = [pool._target_key(t) for t in pool._uris]
+            target_labels = resolve_pool_target_labels(pool)
             if output_format != "json":
                 console.print(f"[dim]Executing on {len(target_labels)} hosts...[/dim]\n")
 

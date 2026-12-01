@@ -11,6 +11,7 @@ from typing import Self
 from urllib.parse import urlparse, urlunparse
 
 from ..core.connection import Connection
+from ..core.resilience import LoopBoundResource
 from ..exceptions import BackgroundError, BackgroundPoolFullError
 from ._backends import (
     BackgroundBackendStrategy,
@@ -82,8 +83,10 @@ class BackgroundPool:
         self._start_times: dict[str, float] = {}
         self._counter = 0
 
-        self._monitor_sem = asyncio.Semaphore(max_monitors)
-        self._start_lock = asyncio.Lock()
+        self._monitor_sem_holder: LoopBoundResource[asyncio.Semaphore] = LoopBoundResource(
+            lambda: asyncio.Semaphore(max_monitors)
+        )
+        self._start_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._connection: Connection | None = None
         self._collector: BackgroundLogCollector | None = None
         self._remote_win_temp: str | None = None
@@ -92,6 +95,14 @@ class BackgroundPool:
             logger=self._logger,
             stale_ttl_seconds=stale_ttl_seconds,
         )
+
+    @property
+    def _monitor_sem(self) -> asyncio.Semaphore:
+        return self._monitor_sem_holder.get()
+
+    @property
+    def _start_lock(self) -> asyncio.Lock:
+        return self._start_lock_holder.get()
 
     @classmethod
     def from_config(

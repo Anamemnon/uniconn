@@ -408,3 +408,22 @@ async def test_python_worker_respects_small_timeout_precisely() -> None:
     elapsed = time.monotonic() - t0
     assert elapsed < 0.25
 
+
+def test_python_worker_reusable_across_multiple_asyncio_run_loops() -> None:
+    """B-11: RemotePythonWorker и Connection переиспользуются между последовательными asyncio.run()."""
+    import asyncio
+
+    conn = Connection.from_uri("local://")
+
+    async def _run_pass(x: int) -> int:
+        async with conn:
+            res = await asyncio.gather(
+                conn.run_python(lambda n: n + 1, x),
+                conn.run_python(lambda n: n * 2, x),
+            )
+            return res[0] + res[1]
+
+    assert asyncio.run(_run_pass(3)) == 10
+    assert asyncio.run(_run_pass(5)) == 16
+
+

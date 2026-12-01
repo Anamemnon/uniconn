@@ -572,3 +572,37 @@ async def test_session_pool_mass_close_isolates_close_failures() -> None:
     s1.close.assert_called_once()
     s2.close.assert_awaited_once()
 
+
+def test_session_pool_reusable_across_multiple_asyncio_run_loops() -> None:
+    """B-11: SSHSessionPool с ожиданием на _condition переиспользуется между разными asyncio.run()."""
+
+    def _build_conn(*_args: object, **_kwargs: object):
+        return make_mock_connection()
+
+    pool = SSHSessionPool("ssh://user@host", max_sessions_per_conn=1, max_connections=1)
+
+    async def _run_contended() -> None:
+        woke_up = False
+
+        async def _hold_then_release() -> None:
+            nonlocal woke_up
+            await asyncio.sleep(0.02)
+            async with pool._condition:
+                woke_up = True
+                pool._condition.notify_all()
+
+        async with pool._condition:
+            waiter_task = asyncio.create_task(_hold_then_release())
+            await pool._condition.wait()
+            await waiter_task
+
+        assert woke_up is True
+        res = await pool.run("uptime")
+        assert res.ok
+        await pool.close()
+
+    with patch("uniconn.pool.session_pool.Connection.from_uri", side_effect=_build_conn):
+        asyncio.run(_run_contended())
+        asyncio.run(_run_contended())
+
+

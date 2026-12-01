@@ -95,6 +95,9 @@ class ThreadedSerialWriter:
         self._closing = False
         self._closed = False
         self._close_lock = threading.Lock()
+        self._flush_epoch = 0
+        self._last_reset_at = 0.0
+        self._rx_epoch_lock = threading.Lock()
 
         self._rx_thread = threading.Thread(
             target=self._rx_loop,
@@ -122,14 +125,92 @@ class ThreadedSerialWriter:
         """Проверить, закрывается ли или уже закрыт writer."""
         return self._closing or self._closed
 
+    def _feed_rx_chunk(self, epoch: int, payload: bytes) -> None:
+        """Передать порцию RX в ``StreamReader``, если эпоха сброса ещё актуальна."""
+        with self._rx_epoch_lock:
+            if epoch != self._flush_epoch or self._closing or self._closed:
+                return
+        self._reader.feed_data(payload)
+
+    def _drain_reader_nowait(self) -> bool:
+        """Синхронно опустошить ``self._reader`` без приватных полей; вернуть True если тип поддержан."""
+        read_nowait = getattr(self._reader, "read_nowait", None)
+        if callable(read_nowait):
+            while True:
+                try:
+                    chunk = read_nowait()
+                except Exception:
+                    break
+                if not isinstance(chunk, (bytes, bytearray, memoryview, str)) or not chunk:
+                    break
+            return True
+
+        at_eof_fn = getattr(self._reader, "at_eof", None)
+        read_fn = getattr(self._reader, "read", None)
+        if not callable(read_fn):
+            return True
+
+        while not (callable(at_eof_fn) and at_eof_fn()):
+            maybe_coro: Any = read_fn(65536)
+            if not (hasattr(maybe_coro, "send") and hasattr(maybe_coro, "close")):
+                if isinstance(maybe_coro, asyncio.Future) and not maybe_coro.done():
+                    with contextlib.suppress(Exception):
+                        maybe_coro.cancel()
+                return False
+            try:
+                maybe_coro.send(None)
+            except StopIteration as stop:
+                if not stop.value:
+                    break
+            except Exception:
+                return False
+            else:
+                break
+            finally:
+                with contextlib.suppress(Exception):
+                    maybe_coro.close()
+        return True
+
     def flush_input(self) -> None:
-        """Сбросить аппаратный входной буфер порта и уже накопленные байты в ``StreamReader``."""
-        if hasattr(self._serial, "reset_input_buffer"):
-            with contextlib.suppress(Exception):
-                self._serial.reset_input_buffer()
-        buf = getattr(self._reader, "_buffer", None)
-        if isinstance(buf, bytearray):
-            buf.clear()
+        """Сбросить аппаратный входной буфер порта и накопленные данные по эпохе ``_flush_epoch``."""
+        with self._rx_epoch_lock:
+            if hasattr(self._serial, "reset_input_buffer"):
+                with contextlib.suppress(Exception):
+                    self._serial.reset_input_buffer()
+            self._last_reset_at = time.perf_counter()
+            self._flush_epoch += 1
+        with contextlib.suppress(Exception):
+            self._drain_reader_nowait()
+
+    async def aflush_input(self) -> None:
+        """Асинхронно сбросить входной буфер порта, отсечь in-flight RX-чанки и дренировать reader."""
+        self.flush_input()
+        # Позволяем уже запланированным call_soon_threadsafe коллбэкам выполниться и отброситься по эпохе.
+        await asyncio.sleep(0)
+        if self._drain_reader_nowait():
+            return
+
+        async def _read_once() -> bytes:
+            return await self._reader.read(65536)
+
+        loop = asyncio.get_running_loop()
+        while not self._reader.at_eof():
+            task = loop.create_task(_read_once())
+            try:
+                await asyncio.sleep(0)
+                if task.done():
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        chunk = task.result()
+                        if not chunk:
+                            break
+                        continue
+                    break
+                break
+            finally:
+                if not task.done():
+                    task.cancel()
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await task
 
     def _safe_call_soon(self, callback: Callable[..., Any], *args: Any) -> None:
         if not self._loop.is_closed():
@@ -166,8 +247,13 @@ class ThreadedSerialWriter:
                 to_read = min(self._read_chunk_size, max(1, in_waiting))
                 t0 = time.monotonic()
                 data = self._serial.read(to_read)
+                read_at = time.perf_counter()
                 if data:
-                    self._safe_call_soon(self._reader.feed_data, bytes(data))
+                    with self._rx_epoch_lock:
+                        if read_at < self._last_reset_at:
+                            continue
+                        epoch = self._flush_epoch
+                    self._safe_call_soon(self._feed_rx_chunk, epoch, bytes(data))
                 else:
                     # Защита от busy-spin на неблокирующих/фейковых портах с timeout=0
                     if (time.monotonic() - t0) < 0.002 and not self._stop_event.is_set():

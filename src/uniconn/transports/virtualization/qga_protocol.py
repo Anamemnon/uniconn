@@ -16,6 +16,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from typing import Any, Protocol, runtime_checkable
 
+from ...core.resilience import LoopBoundResource
 from ...exceptions import ConnectionError, ExecutionError, FileTransferError, TimeoutError
 from ..base import _iter_async_bytes
 
@@ -57,8 +58,12 @@ class StreamQgaChannelBase:
     def __init__(self) -> None:
         self._reader: asyncio.StreamReader | None = None
         self._writer: Any = None
-        self._lock = asyncio.Lock()
+        self._lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._open = False
+
+    @property
+    def _lock(self) -> asyncio.Lock:
+        return self._lock_holder.get()
 
     @property
     def is_open(self) -> bool:

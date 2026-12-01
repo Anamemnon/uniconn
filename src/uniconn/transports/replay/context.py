@@ -138,7 +138,7 @@ async def pool_use_cassette(
     conns_by_idx: dict[int, Connection] = {}
     keys_by_idx: dict[int, str] = {}
     for idx, target in enumerate(pool._uris):
-        key = pool._target_key(target)
+        key = pool._key_for_index(idx, target)
         keys_by_idx[idx] = key
         if pool._is_entered and idx in pool._active_conns:
             conns_by_idx[idx] = pool._active_conns[idx]

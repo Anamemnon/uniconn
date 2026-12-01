@@ -20,6 +20,7 @@ import re
 import shlex
 import sys
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -44,6 +45,7 @@ from ._worker_runtime import (
     _LambdaFinder as _LambdaFinder,
 )
 from .pipeline import CommandRequest, prepare_sudo_command
+from .resilience import LoopBoundResource
 
 if TYPE_CHECKING:
     from .connection import Connection
@@ -66,7 +68,8 @@ class RemotePythonWorker:
         if max_response_bytes < 1:
             raise ValueError("max_response_bytes must be >= 1")
         self._conn = conn
-        self._lock = asyncio.Lock()
+        self._lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
+        self._worker_loop_ref: weakref.ref[asyncio.AbstractEventLoop] | None = None
         self._req_id = 0
         self._max_response_bytes = int(max_response_bytes)
         self._local_proc: asyncio.subprocess.Process | None = None
@@ -75,6 +78,49 @@ class RemotePythonWorker:
         self._shell_eof = False
         self._unavailable = False
         self._active = False
+
+    @property
+    def _lock(self) -> asyncio.Lock:
+        return self._lock_holder.get()
+
+    @staticmethod
+    def _close_local_proc_sync(proc: asyncio.subprocess.Process, *, close_transport: bool) -> None:
+        if proc.stdin is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                proc.stdin.close()
+        with contextlib.suppress(OSError, ProcessLookupError, RuntimeError):
+            if proc.returncode is None:
+                proc.kill()
+        if close_transport:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                with contextlib.suppress(OSError, RuntimeError):
+                    transport.close()
+
+    def _invalidate_stale_loop_worker(self) -> None:
+        """Синхронно отвязать процессы воркера, если объект переиспользуется в новом event loop."""
+        if self._worker_loop_ref is None:
+            return
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        bound_loop = self._worker_loop_ref()
+        if bound_loop is current_loop:
+            return
+        self._active = False
+        self._shell_rx_buf.clear()
+        self._shell_eof = False
+        self._worker_loop_ref = None
+        if self._local_proc is not None:
+            proc = self._local_proc
+            self._local_proc = None
+            self._close_local_proc_sync(proc, close_transport=True)
+        if self._shell_proc is not None:
+            sproc = self._shell_proc
+            self._shell_proc = None
+            with contextlib.suppress(OSError, RuntimeError, ConnectionError):
+                sproc.close()
 
     @property
     def is_active(self) -> bool:
@@ -230,6 +276,7 @@ class RemotePythonWorker:
                 self._unavailable = True
                 return False
             self._local_proc = proc
+            self._worker_loop_ref = weakref.ref(asyncio.get_running_loop())
             self._active = True
             return True
         except (OSError, builtins.TimeoutError, ExecutionError, RuntimeError, ValueError) as exc:
@@ -342,6 +389,7 @@ class RemotePythonWorker:
                     break
                 if WORKER_READY_MARKER in line:
                     self._shell_proc = proc
+                    self._worker_loop_ref = weakref.ref(asyncio.get_running_loop())
                     self._active = True
                     return True
             self._shell_rx_buf.clear()
@@ -358,6 +406,7 @@ class RemotePythonWorker:
 
     async def ensure_started(self, timeout: float | None = None) -> bool:
         """Гарантировать, что постоянный воркер запущен (возвращает True при успехе)."""
+        self._invalidate_stale_loop_worker()
         if self.is_active:
             return True
         if self._unavailable:
@@ -608,6 +657,7 @@ class RemotePythonWorker:
     ) -> Any:
         """Низкоуровневое выполнение RPC-запроса под защитой асинхронной блокировки."""
         async with self._lock:
+            self._invalidate_stale_loop_worker()
             self._req_id += 1
             bypass_pipeline = bool(params.pop("_bypass_pipeline", False))
             payload: dict[str, Any] = {"id": self._req_id, "op": op, **params}
@@ -760,17 +810,14 @@ class RemotePythonWorker:
     async def _reset_worker(self) -> None:
         """Сбросить аварийно завершённый процесс воркера и закрыть пайп-транспорты (Windows Proactor)."""
         self._active = False
+        self._worker_loop_ref = None
         self._shell_rx_buf.clear()
         self._shell_eof = False
         if self._local_proc is not None:
             proc = self._local_proc
             self._local_proc = None
-            if proc.stdin is not None:
-                with contextlib.suppress(OSError, RuntimeError):
-                    proc.stdin.close()
+            self._close_local_proc_sync(proc, close_transport=False)
             with contextlib.suppress(OSError, ProcessLookupError, RuntimeError):
-                if proc.returncode is None:
-                    proc.kill()
                 await proc.wait()
             transport = getattr(proc, "_transport", None)
             if transport is not None:
@@ -792,6 +839,7 @@ class RemotePythonWorker:
     async def close(self) -> None:
         """Корректно остановить постоянный Python-воркер и закрыть пайпы."""
         async with self._lock:
+            self._invalidate_stale_loop_worker()
             if self._local_proc is not None and self._local_proc.returncode is None:
                 with contextlib.suppress(OSError, ProcessLookupError, RuntimeError, builtins.TimeoutError):
                     if self._local_proc.stdin is not None:

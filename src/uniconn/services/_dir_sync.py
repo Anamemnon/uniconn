@@ -276,6 +276,35 @@ def _build_sync_tar_archive(
     return archive_path
 
 
+def _build_archive_extract_command(
+    *,
+    q_dst: str,
+    q_arch: str,
+    q_fail: str | None,
+    codec: Literal["gz", "zst"],
+    remote_caps: set[str],
+    preserve_permissions: bool,
+) -> str:
+    """Сформировать переносимую POSIX-команду распаковки без потери ошибок декомпрессора."""
+    tar_flags = "-xpf" if preserve_permissions else "-xf"
+    tar_z_flags = "-xzpf" if preserve_permissions else "-xzf"
+    decomp_bin: str | None = None
+    if codec == "zst":
+        decomp_bin = "zstd"
+    elif "gz" in remote_caps:
+        decomp_bin = "gzip"
+
+    if decomp_bin is not None and q_fail is not None:
+        return (
+            f"rm -f -- {q_fail} && mkdir -p -- {q_dst} && "
+            f'({decomp_bin} -dc {q_arch} || {{ rc=$?; [ "$rc" -ne 141 ] && : > {q_fail}; exit "$rc"; }}) '
+            f"| tar {tar_flags} - -C {q_dst} && [ ! -f {q_fail} ]"
+        )
+    if decomp_bin is not None:
+        return f"mkdir -p -- {q_dst} && {decomp_bin} -dc {q_arch} | tar {tar_flags} - -C {q_dst}"
+    return f"mkdir -p -- {q_dst} && tar {tar_z_flags} {q_arch} -C {q_dst}"
+
+
 class DirectorySynchronizer:
     """Алгоритм инкрементальной синхронизации локального дерева директорий с удалённым хостом."""
 
@@ -629,20 +658,22 @@ class DirectorySynchronizer:
         )
         transport = self._conn.transport
         q_dst = shlex.quote(effective_remote)
-        tar_flags = "-xpf" if preserve_permissions else "-xf"
-        tar_z_flags = "-xzpf" if preserve_permissions else "-xzf"
         ext = ".tar.zst" if codec == "zst" else ".tar.gz"
         try:
             async with self._conn.temp_dir() as remote_tmp:
                 remote_archive = f"{str(remote_tmp).rstrip('/')}/uniconn_sync{ext}"
+                fail_marker = f"{str(remote_tmp).rstrip('/')}/uniconn_decomp.fail"
                 q_arch = shlex.quote(remote_archive)
+                q_fail = shlex.quote(fail_marker)
                 await transport.upload(str(local_archive), remote_archive)
-                if codec == "zst":
-                    extract_cmd = f"mkdir -p -- {q_dst} && zstd -dc {q_arch} | tar {tar_flags} - -C {q_dst}"
-                elif "gz" in remote_caps:
-                    extract_cmd = f"mkdir -p -- {q_dst} && gzip -dc {q_arch} | tar {tar_flags} - -C {q_dst}"
-                else:
-                    extract_cmd = f"mkdir -p -- {q_dst} && tar {tar_z_flags} {q_arch} -C {q_dst}"
+                extract_cmd = _build_archive_extract_command(
+                    q_dst=q_dst,
+                    q_arch=q_arch,
+                    q_fail=q_fail,
+                    codec=codec,
+                    remote_caps=remote_caps,
+                    preserve_permissions=preserve_permissions,
+                )
                 try:
                     await self._conn.run(extract_cmd, raise_on_error=True, dry_run=False)
                 except (ExecutionError, CapabilityNotSupportedError) as exc:

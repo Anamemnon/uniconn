@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 from ..core.connection import Connection, _resolve_rate_limiter
-from ..core.resilience import CircuitBreaker, RateLimiter
+from ..core.resilience import CircuitBreaker, LoopBoundResource, RateLimiter
 from ..exceptions import (
     CircuitOpenError,
     ConfigurationError,
@@ -96,8 +96,12 @@ class SSHSessionPool:
             self._circuit_breaker = None
 
         self._slots: list[_PooledConnectionSlot] = []
-        self._condition = asyncio.Condition()
+        self._condition_holder: LoopBoundResource[asyncio.Condition] = LoopBoundResource(asyncio.Condition)
         self._scale_down_events = 0
+
+    @property
+    def _condition(self) -> asyncio.Condition:
+        return self._condition_holder.get()
 
     @property
     def _connections(self) -> list[Connection]:

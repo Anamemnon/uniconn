@@ -328,6 +328,23 @@ class TestPoolSelectWithCassette:
             ping_map = await sub_replay.ping()
             assert ping_map["local://node-a"].alive is True
 
+    @pytest.mark.asyncio
+    async def test_pool_use_cassette_disambiguates_duplicate_targets(self, tmp_path: Path) -> None:
+        """B-07: pool.use_cassette формирует отдельные ключи для дублирующихся целей пула."""
+        cassette_dir = tmp_path / "dup_pool_cassettes"
+        pool = ConnectionPool(["local://", "local://"])
+
+        async with pool.use_cassette(cassette_dir, mode="all") as cassettes:
+            assert sorted(cassettes.keys()) == ["local://#1", "local://#2"]
+            await pool.run("echo dup_ok")
+
+        assert len(list(cassette_dir.glob("*.yaml"))) == 2
+        async with pool.use_cassette(cassette_dir, mode="none") as replay_cassettes:
+            assert sorted(replay_cassettes.keys()) == ["local://#1", "local://#2"]
+            replayed = await pool.run("echo dup_ok")
+            assert replayed["local://#1"].stdout.strip() == "dup_ok"
+            assert replayed["local://#2"].stdout.strip() == "dup_ok"
+
 
 class TestPathTraversalAndSyncScanFixes:
     """Регрессионные тесты для Windows/tilde нормализации путей и broken symlink в _op_sync_scan."""

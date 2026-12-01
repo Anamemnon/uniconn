@@ -7,10 +7,56 @@ import asyncio
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from enum import StrEnum
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from ..exceptions import CircuitOpenError
+
+T = TypeVar("T")
+
+
+class LoopBoundResource(Generic[T]):
+    """Потокобезопасный ленивый контейнер asyncio-примитивов с привязкой к текущему event loop."""
+
+    __slots__ = ("__weakref__", "_by_loop", "_factory", "_last_loop_ref", "_thread_lock", "_unbound")
+
+    def __init__(self, factory: Callable[[], T]) -> None:
+        self._factory = factory
+        self._by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, T] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._thread_lock = threading.Lock()
+        self._last_loop_ref: weakref.ref[asyncio.AbstractEventLoop] | None = None
+        self._unbound: T | None = None
+
+    @property
+    def by_loop(self) -> weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, T]:
+        """Словарь ресурсов по активным event loop."""
+        return self._by_loop
+
+    def get_with_loop(self) -> tuple[T, asyncio.AbstractEventLoop | None]:
+        """Атомарно вернуть пару ``(примитив, активный_loop)`` для текущего контекста."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            with self._thread_lock:
+                if self._unbound is None:
+                    self._unbound = self._factory()
+                return self._unbound, None
+
+        with self._thread_lock:
+            resource = self._by_loop.get(loop)
+            if resource is None:
+                resource = self._factory()
+                self._by_loop[loop] = resource
+            self._last_loop_ref = weakref.ref(loop)
+            return resource, loop
+
+    def get(self) -> T:
+        """Вернуть примитив для текущего ``asyncio.get_running_loop()`` (или unbound-заглушку вне цикла)."""
+        resource, _loop = self.get_with_loop()
+        return resource
 
 
 class CircuitState(StrEnum):
@@ -179,9 +225,8 @@ class RateLimiter:
         self._updated_at = time.monotonic()
         self._async_lock: asyncio.Lock | None = None
         self._async_lock_loop_ref: weakref.ref[asyncio.AbstractEventLoop] | None = None
-        self._loop_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            weakref.WeakKeyDictionary()
-        )
+        self._lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
+        self._loop_locks = self._lock_holder.by_loop
         self._thread_lock = threading.Lock()
         self._total_acquired = 0
         self._total_wait_seconds = 0.0
@@ -192,15 +237,11 @@ class RateLimiter:
 
     def _get_lock(self) -> asyncio.Lock:
         """Получить asyncio.Lock, привязанный к текущему активному циклу событий."""
-        loop = asyncio.get_running_loop()
-        with self._thread_lock:
-            lock = self._loop_locks.get(loop)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._loop_locks[loop] = lock
-            self._async_lock = lock
-            self._async_lock_loop_ref = weakref.ref(loop)
-            return lock
+        asyncio.get_running_loop()
+        lock, loop = self._lock_holder.get_with_loop()
+        self._async_lock = lock
+        self._async_lock_loop_ref = weakref.ref(loop) if loop is not None else None
+        return lock
 
     @property
     def rate(self) -> float:
@@ -274,5 +315,6 @@ class RateLimiter:
 __all__ = [
     "CircuitBreaker",
     "CircuitState",
+    "LoopBoundResource",
     "RateLimiter",
 ]

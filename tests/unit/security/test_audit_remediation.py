@@ -588,6 +588,66 @@ class TestReliabilityAndBugFixes:
         assert mgr.active_proxy_command is None
 
     @pytest.mark.asyncio
+    async def test_ssh_jump_chain_close_all_timeout_kills_and_cleans_remaining(self) -> None:
+        mgr = SSHJumpChainManager(ConnectionConfig(transport="ssh", host="target"))
+        c1 = MagicMock()
+        c1.close = MagicMock()
+        c1.wait_closed = AsyncMock(side_effect=TimeoutError("tunnel close timed out"))
+
+        hung_proc = MagicMock()
+        hung_proc.terminate = MagicMock()
+        hung_proc.kill = MagicMock()
+        hung_proc.wait = AsyncMock(side_effect=[TimeoutError("wait 1 timeout"), None])
+
+        second_proc = MagicMock()
+        second_proc.terminate = MagicMock()
+        second_proc.kill = MagicMock()
+        second_proc.wait = AsyncMock(side_effect=TimeoutError("still hung"))
+
+        mgr.tunnel_conns = [c1]
+        mgr.proxy_procs = [second_proc, hung_proc]
+        mgr.active_proxy_command = "nc h 22"
+
+        await mgr.close_all(close_timeout=0.05)
+        c1.close.assert_called_once()
+        hung_proc.terminate.assert_called_once()
+        hung_proc.kill.assert_called_once()
+        assert hung_proc.wait.await_count == 2
+        second_proc.terminate.assert_called_once()
+        second_proc.kill.assert_called_once()
+        assert mgr.active_proxy_command is None
+
+    @pytest.mark.asyncio
+    async def test_ssh_jump_chain_close_all_cancellation_reaps_remaining(self) -> None:
+        mgr = SSHJumpChainManager(ConnectionConfig(transport="ssh", host="target"))
+        rem_tunnel = MagicMock()
+        rem_tunnel.close = MagicMock()
+
+        rem_proc = MagicMock()
+        rem_proc.terminate = MagicMock()
+        rem_proc.kill = MagicMock()
+
+        active_proc = MagicMock()
+        active_proc.terminate = MagicMock()
+        active_proc.kill = MagicMock()
+        active_proc.wait = AsyncMock(side_effect=asyncio.CancelledError())
+
+        mgr.tunnel_conns = [rem_tunnel]
+        mgr.proxy_procs = [rem_proc, active_proc]
+        mgr.active_proxy_command = "nc h 22"
+
+        with pytest.raises(asyncio.CancelledError):
+            await mgr.close_all(close_timeout=0.05)
+
+        active_proc.kill.assert_called_once()
+        rem_proc.terminate.assert_called_once()
+        rem_proc.kill.assert_called_once()
+        rem_tunnel.close.assert_called_once()
+        assert mgr.proxy_procs == []
+        assert mgr.tunnel_conns == []
+        assert mgr.active_proxy_command is None
+
+    @pytest.mark.asyncio
     async def test_rate_limiter_uses_weakref_for_event_loop(self) -> None:
         rl = RateLimiter(rate=100.0, burst=5)
         await rl.acquire()

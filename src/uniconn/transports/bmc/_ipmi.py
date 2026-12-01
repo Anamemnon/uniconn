@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from ...core._shell_quoting import parse_bool
+from ...core.resilience import LoopBoundResource
 from ...exceptions import BMCCapabilityError
 from ...exceptions import TimeoutError as UniconnTimeoutError
 from ...result import Result
@@ -616,9 +617,13 @@ class IPMITransport(BaseTransport):
         self._reuse_session: bool = parse_bool(
             config.options.get("reuse_session"), default=True
         )
-        self._session_lock: asyncio.Lock = asyncio.Lock()
+        self._session_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._bmc: Any = None
         self._disconnect_epoch: int = 0
+
+    @property
+    def _session_lock(self) -> asyncio.Lock:
+        return self._session_lock_holder.get()
 
     @property
     def name(self) -> str:
