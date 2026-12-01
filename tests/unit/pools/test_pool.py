@@ -370,4 +370,52 @@ async def test_pool_disambiguates_same_host_different_ports_and_supports_run() -
         sync_pool.close()
 
 
+@pytest.mark.asyncio
+async def test_pool_map_safe_propagates_timeout_and_cancellation() -> None:
+    """B-03: map_safe() пропускает TimeoutError/CancelledError наружу, подавляя только Exception."""
+    from uniconn.core.connection import Connection
+
+    fast_conn = Connection.from_uri("local://")
+    fast_conn._transport._connected = True
+    fast_conn.run = AsyncMock(  # type: ignore[method-assign]
+        return_value=Result(exit_code=0, stdout="ok", stderr="", duration=0.01, command="uptime", host="h1")
+    )
+
+    started = asyncio.Event()
+    slow_conn = Connection.from_uri("local://")
+    slow_conn._transport._connected = True
+
+    async def _slow_run(*_args: object, **_kwargs: object) -> Result:
+        started.set()
+        await asyncio.sleep(5.0)
+        return Result(exit_code=0, stdout="late", stderr="", duration=5.0, command="uptime", host="h2")
+
+    slow_conn.run = _slow_run  # type: ignore[method-assign]
+
+    pool = ConnectionPool([fast_conn, slow_conn])
+
+    # 1. asyncio.wait_for должен завершиться TimeoutError, а не вернуть неполный словарь
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(pool.map_safe("uptime"), timeout=0.05)
+
+    # 2. Прямая отмена задачи map_safe должна выбрасывать CancelledError
+    started.clear()
+    task = asyncio.create_task(pool.map_safe("uptime"))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # 3. Обычный Exception в обвязке задачи вне внутреннего try по-прежнему подавляется except* Exception
+    bad_pool = ConnectionPool([fast_conn, slow_conn])
+    orig_key_fn = bad_pool._key_for_index
+
+    def _flaky_key(idx: int, target: object) -> str:
+        if idx == 1:
+            raise RuntimeError("unexpected key error")
+        return orig_key_fn(idx, target)  # type: ignore[arg-type]
+
+    bad_pool._key_for_index = _flaky_key  # type: ignore[method-assign]
+    safe_out = await bad_pool.map_safe("uptime")
+    assert len(safe_out) == 1
 

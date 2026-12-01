@@ -899,10 +899,12 @@ class ConnectionPool:
                 except Exception as e:
                     results[key] = e
 
-        with contextlib.suppress(BaseException):
+        try:
             async with asyncio.TaskGroup() as tg:
                 for idx, target in enumerate(self._uris):
                     tg.create_task(_run_single(idx, target))
+        except* Exception:
+            pass
 
         return results
 

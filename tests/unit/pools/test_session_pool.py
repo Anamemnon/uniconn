@@ -3,7 +3,7 @@
 
 import asyncio
 from datetime import datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -434,4 +434,141 @@ def test_session_pool_validation_and_stats():
     assert st["max_connections"] == 2
     assert st["adaptive"] is True
     assert st["scale_down_events"] == 0
+
+
+@pytest.mark.asyncio
+async def test_session_pool_health_check_drains_without_killing_active_slot() -> None:
+    """B-04: при health_check=True мёртвый слот с in_flight > 0 дренируется, не обрывая активную команду."""
+    cmd1_started = asyncio.Event()
+    release_cmd1 = asyncio.Event()
+    created: list[AsyncMock] = []
+
+    def make_conn(*_args, **_kwargs):
+        idx = len(created) + 1
+        conn = make_mock_connection(sleep_time=0.0)
+        if idx == 1:
+            conn.is_alive = AsyncMock(side_effect=lambda: not cmd1_started.is_set())
+
+            async def _gated_run(command, **_kw):
+                cmd1_started.set()
+                await release_cmd1.wait()
+                return Result(
+                    exit_code=0,
+                    stdout=f"c1:{command}",
+                    stderr="",
+                    duration=0.01,
+                    command=command,
+                    timestamp=datetime.now(),
+                    host="testhost",
+                )
+
+            conn.run = _gated_run
+        else:
+            conn.is_alive = AsyncMock(return_value=True)
+        created.append(conn)
+        return conn
+
+    with patch("uniconn.pool.session_pool.Connection.from_uri", side_effect=make_conn):
+        pool = SSHSessionPool(
+            "ssh://user@host",
+            max_sessions_per_conn=4,
+            max_connections=2,
+            health_check=True,
+        )
+        t1 = asyncio.create_task(pool.run("long_cmd"))
+        await asyncio.wait_for(cmd1_started.wait(), timeout=1.0)
+
+        # Пока cmd1 выполняется на слоте 1, cmd2 видит is_alive() == False,
+        # переводит слот 1 в draining (без close!) и уходит на новый слот 2
+        res2 = await pool.run("quick_cmd")
+        assert res2.stdout == "ok"
+        assert len(created) == 2
+        created[0].close.assert_not_awaited()
+        assert pool.draining_connections == 1
+
+        # После завершения cmd1 слот 1 штатно закрывается через _release_slot
+        release_cmd1.set()
+        res1 = await t1
+        assert res1.stdout == "c1:long_cmd"
+        created[0].close.assert_awaited_once()
+        assert pool.draining_connections == 0
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_session_pool_acquire_slot_balances_by_min_in_flight() -> None:
+    """B-04: _acquire_slot() выбирает открытый слот с минимальным in_flight."""
+    from uniconn.pool.session_pool import _PooledConnectionSlot
+
+    pool = SSHSessionPool("ssh://user@host", max_sessions_per_conn=4, max_connections=2)
+    c1 = make_mock_connection()
+    c2 = make_mock_connection()
+    s1 = _PooledConnectionSlot(conn=c1, in_flight=2)
+    s2 = _PooledConnectionSlot(conn=c2, in_flight=0)
+    pool._slots = [s1, s2]
+
+    chosen, is_creator = await pool._acquire_slot()
+    assert is_creator is False
+    assert chosen is s2
+    assert s2.in_flight == 1
+    await pool._release_slot(chosen)
+    s1.in_flight = 0
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_session_pool_mass_close_isolates_close_failures() -> None:
+    """B-04: ошибка close() на одном слоте не мешает закрытию остальных в close(), resize() и check_health()."""
+    from uniconn.pool.session_pool import _PooledConnectionSlot
+
+    # 1. close() закрывает все слоты, даже если первый падает с OSError
+    pool1 = SSHSessionPool("ssh://user@host", max_connections=3)
+    c1, c2, c3 = make_mock_connection(), make_mock_connection(), make_mock_connection()
+    c1.close = AsyncMock(side_effect=OSError("close boom"))
+    pool1._slots = [
+        _PooledConnectionSlot(conn=c1),
+        _PooledConnectionSlot(conn=c2),
+        _PooledConnectionSlot(conn=c3),
+    ]
+    await pool1.close()
+    c1.close.assert_awaited_once()
+    c2.close.assert_awaited_once()
+    c3.close.assert_awaited_once()
+
+    # 2. resize() закрывает оба лишних idle-слота даже при ошибке на первом
+    pool2 = SSHSessionPool("ssh://user@host", max_connections=3)
+    r1, r2, r3 = make_mock_connection(), make_mock_connection(), make_mock_connection()
+    r1.close = AsyncMock(side_effect=RuntimeError("resize close fail"))
+    pool2._slots = [
+        _PooledConnectionSlot(conn=r1),
+        _PooledConnectionSlot(conn=r2),
+        _PooledConnectionSlot(conn=r3, in_flight=1),
+    ]
+    await pool2.resize(max_connections=1)
+    r1.close.assert_awaited_once()
+    r2.close.assert_awaited_once()
+    r3.close.assert_not_awaited()
+    pool2._slots[-1].in_flight = 0
+    await pool2.close()
+
+    # 3. check_health() закрывает все мёртвые слоты даже при ошибке на одном из них
+    pool3 = SSHSessionPool("ssh://user@host", max_connections=2)
+    h1, h2 = make_mock_connection(), make_mock_connection()
+    h1.is_alive = AsyncMock(return_value=False)
+    h2.is_alive = AsyncMock(return_value=False)
+    h1.close = AsyncMock(side_effect=OSError("health close fail"))
+    pool3._slots = [_PooledConnectionSlot(conn=h1), _PooledConnectionSlot(conn=h2)]
+    remaining = await pool3.check_health()
+    assert remaining == 0
+    h1.close.assert_awaited_once()
+    h2.close.assert_awaited_once()
+
+    # 4. Синхронное исключение из conn.close() не вызывает RuntimeWarning и не пропускает закрытие остальных
+    pool4 = SSHSessionPool("ssh://user@host", max_connections=2)
+    s1, s2 = make_mock_connection(), make_mock_connection()
+    s1.close = MagicMock(side_effect=RuntimeError("sync close failure"))  # type: ignore[method-assign]
+    pool4._slots = [_PooledConnectionSlot(conn=s1), _PooledConnectionSlot(conn=s2)]
+    await pool4.close()
+    s1.close.assert_called_once()
+    s2.close.assert_awaited_once()
 

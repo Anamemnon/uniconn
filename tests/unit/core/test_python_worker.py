@@ -235,3 +235,176 @@ async def test_run_python_partial_kwonly_override_and_closure() -> None:
         assert await conn.run_python(p_override, scale=4, offset=2) == 22
         assert await conn.run_python(p_closure, 4) == 70
 
+
+async def test_python_worker_byte_framing_utf8_split_and_tail_preservation() -> None:
+    """B-05: _send_over_pipe декодирует UTF-8 после поиска b'\\n' и сохраняет хвост буфера."""
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn.core.python_worker import WORKER_RPC_PREFIX, RemotePythonWorker
+
+    conn = Connection.from_uri("ssh://user@host")
+    worker = RemotePythonWorker(conn)
+
+    msg = "Привет 🚀 мир"
+    frame1 = f"{WORKER_RPC_PREFIX}{json.dumps({'id': 1, 'ok': True, 'result': msg}, ensure_ascii=False)}\n".encode()
+    frame2 = f"{WORKER_RPC_PREFIX}{json.dumps({'id': 2, 'ok': True, 'result': 'second_ok'})}\n".encode()
+
+    # Разрезаем ровно посередине 4-байтового эмодзи 🚀 в frame1 и склеиваем хвост frame1 с началом frame2
+    rocket_pos = frame1.index("🚀".encode())
+    split_pos = rocket_pos + 2
+    part1 = frame1[:split_pos]
+    part2 = frame1[split_pos:] + frame2[:10]
+    part3 = frame2[10:]
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdin.write = MagicMock()
+    fake_proc.stdin.drain = AsyncMock()
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.read = AsyncMock(side_effect=[part1, part2, part3])
+    fake_proc.close = MagicMock()
+    fake_proc.wait_closed = AsyncMock()
+
+    worker._shell_proc = fake_proc
+    worker._active = True
+
+    res1 = await worker._send_over_pipe({"id": 1, "op": "call"}, timeout=2.0)
+    assert res1["result"] == msg
+    assert "\ufffd" not in res1["result"]
+
+    res2 = await worker._send_over_pipe({"id": 2, "op": "call"}, timeout=2.0)
+    assert res2["result"] == "second_ok"
+    assert len(worker._shell_rx_buf) == 0
+
+    await worker._reset_worker()
+    assert len(worker._shell_rx_buf) == 0
+
+
+async def test_python_worker_max_response_bytes_and_local_large_payload() -> None:
+    """B-05: ограничение max_response_bytes защищает от переполнения, а локальный пайп принимает > 64 КБ."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn.core.python_worker import RemotePythonWorker
+
+    # 1. Превышение max_response_bytes на shell-пайпе сбрасывает воркер и бросает ExecutionError
+    conn = Connection.from_uri("ssh://user@host")
+    worker = RemotePythonWorker(conn, max_response_bytes=256)
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdin.write = MagicMock()
+    fake_proc.stdin.drain = AsyncMock()
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.read = AsyncMock(return_value=b"A" * 512)
+    fake_proc.close = MagicMock()
+    fake_proc.wait_closed = AsyncMock()
+
+    worker._shell_proc = fake_proc
+    worker._active = True
+
+    with pytest.raises(ExecutionError, match="exceeded 256 bytes"):
+        await worker._send_over_pipe({"id": 1, "op": "call"}, timeout=2.0)
+    assert worker._shell_proc is None
+    assert len(worker._shell_rx_buf) == 0
+
+    # 2. Локальный постоянный воркер корректно читает JSON-ответы больше 64 KiB
+    async with Connection.from_uri("local://") as local_conn:
+        big_str = await local_conn.run_python(lambda: "x" * 100_000)
+        assert len(big_str) == 100_000
+
+
+async def test_python_worker_windows_shell_launch_avoids_stty_and_exec() -> None:
+    """B-05: _start_remote_shell_worker на Windows не использует POSIX stty/exec и фильтрует эхо."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn.core.python_worker import WORKER_READY_MARKER, RemotePythonWorker
+    from uniconn.services.facts_models import HostFacts
+    from uniconn.transports.base import ShellCapableTransport
+
+    # 1. Windows-путь с обратными слэшами (cmd.exe/powershell.exe) -> EncodedCommand без stty/exec
+    win_conn = Connection.from_dict(
+        {
+            "transport": "ssh",
+            "host": "win-host",
+            "options": {"python_interpreter": r"C:\Python 313\python.exe"},
+        }
+    )
+    win_conn._cached_facts = HostFacts(os_family="Windows", distro="Windows Server 2022")
+    win_conn._transport._connected = True  # type: ignore[attr-defined]
+
+    written_lines: list[str] = []
+    fake_proc = MagicMock()
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdin.write = MagicMock(side_effect=lambda data: written_lines.append(str(data)))
+    fake_proc.stdin.drain = AsyncMock()
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.read = AsyncMock(
+        side_effect=[
+            b"C:\\Users\\admin> powershell ...\r\n",
+            f"{WORKER_READY_MARKER}\r\n".encode(),
+        ]
+    )
+    fake_proc.close = MagicMock()
+    fake_proc.wait_closed = AsyncMock()
+
+    assert isinstance(win_conn.transport, ShellCapableTransport)
+    win_conn._transport.open_shell = AsyncMock(return_value=fake_proc)  # type: ignore[method-assign]
+
+    worker = RemotePythonWorker(win_conn)
+    started = await worker._start_remote_shell_worker(timeout=2.0)
+    assert started is True
+    assert len(written_lines) == 1
+    assert "stty" not in written_lines[0]
+    assert "exec " not in written_lines[0]
+    assert "powershell -NoProfile -NonInteractive -EncodedCommand " in written_lines[0]
+
+    # 2. Простой интерпретатор на Windows с явным shell=powershell -> прямой вызов без stty/exec
+    win_conn_ps = Connection.from_dict(
+        {
+            "transport": "ssh",
+            "host": "win-ps",
+            "options": {"python_interpreter": "python", "shell": "powershell"},
+        }
+    )
+    win_conn_ps._cached_facts = HostFacts(os_family="Windows", distro="Windows Server 2022")
+    ps_launch = RemotePythonWorker(win_conn_ps)._build_remote_shell_launch_command()
+    assert "stty" not in ps_launch
+    assert not ps_launch.startswith("exec ")
+    assert ps_launch.startswith("python -u -c ")
+
+
+async def test_python_worker_respects_small_timeout_precisely() -> None:
+    """_read_shell_line соблюдает короткий timeout (< 0.05s) без завышенной нижней границы."""
+    import asyncio
+    import time
+    from unittest.mock import MagicMock
+
+    from uniconn.core.python_worker import RemotePythonWorker
+    from uniconn.exceptions import TimeoutError as UniconnTimeoutError
+
+    conn = Connection.from_uri("ssh://user@host")
+    worker = RemotePythonWorker(conn)
+
+    async def slow_read(_n: int) -> bytes:
+        await asyncio.sleep(1.0)
+        return b""
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdin.write = MagicMock()
+    fake_proc.stdin.drain = MagicMock(side_effect=lambda: asyncio.sleep(0))
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.read = slow_read
+    fake_proc.close = MagicMock()
+    fake_proc.wait_closed = MagicMock(side_effect=lambda: asyncio.sleep(0))
+
+    worker._shell_proc = fake_proc
+    worker._active = True
+
+    t0 = time.monotonic()
+    with pytest.raises(UniconnTimeoutError):
+        await worker._send_over_pipe({"id": 1, "op": "call"}, timeout=0.015)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.25
+

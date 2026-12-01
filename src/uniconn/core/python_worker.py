@@ -50,17 +50,29 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+
 
 class RemotePythonWorker:
     """Менеджер постоянного удалённого Python-воркера для соединения ``Connection``."""
 
-    def __init__(self, conn: Connection) -> None:
+    def __init__(
+        self,
+        conn: Connection,
+        *,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    ) -> None:
         """Инициализировать менеджер Python-воркера."""
+        if max_response_bytes < 1:
+            raise ValueError("max_response_bytes must be >= 1")
         self._conn = conn
         self._lock = asyncio.Lock()
         self._req_id = 0
+        self._max_response_bytes = int(max_response_bytes)
         self._local_proc: asyncio.subprocess.Process | None = None
         self._shell_proc: ShellProcessProtocol | None = None
+        self._shell_rx_buf = bytearray()
+        self._shell_eof = False
         self._unavailable = False
         self._active = False
 
@@ -146,15 +158,20 @@ class RemotePythonWorker:
                 return False
         return True
 
+    def _is_windows_remote(self) -> bool:
+        """Проверить, относится ли удалённый хост к ОС Windows."""
+        from ..services.provisioning.windows import is_windows_connection
+
+        return self._conn.transport_name in ("winrm", "wsman") or (
+            self._conn.transport_name != "local" and is_windows_connection(self._conn)
+        )
+
     def _build_bootstrap_command(self) -> str:
         """Сформировать однострочную команду запуска постоянного воркера со сжатым base64-скриптом."""
         b64_script = base64.b64encode(WORKER_BOOTSTRAP_SCRIPT.encode("utf-8")).decode("ascii")
         raw_interp = self._python_interpreter()
-        from ..services.provisioning.windows import is_windows_connection
 
-        if self._conn.transport_name in ("winrm", "wsman") or (
-            self._conn.transport_name != "local" and is_windows_connection(self._conn)
-        ):
+        if self._is_windows_remote():
             from ._shell_quoting import ps_quote, validate_windows_interpreter
 
             clean_interp = validate_windows_interpreter(raw_interp or "python")
@@ -194,6 +211,7 @@ class RemotePythonWorker:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                limit=self._max_response_bytes,
             )
             if proc.stdout is None:
                 raise RuntimeError("Local Python worker subprocess was created without stdout pipe")
@@ -219,6 +237,77 @@ class RemotePythonWorker:
             self._unavailable = True
             return False
 
+    def _build_remote_shell_launch_command(self) -> str:
+        """Сформировать строку запуска воркера в интерактивном shell (POSIX / Windows)."""
+        boot_cmd = self._build_bootstrap_command()
+        if not self._is_windows_remote():
+            return f"stty -echo 2>/dev/null || true; exec {boot_cmd}\n"
+
+        shell_opt = str(self._conn.config.options.get("shell") or "").strip().lower()
+        if boot_cmd.startswith("& ") and shell_opt not in ("powershell", "pwsh"):
+            from ._shell_quoting import ps_encoded_command
+
+            return f"{ps_encoded_command(boot_cmd)}\n"
+        return f"{boot_cmd}\n"
+
+    async def _read_shell_line(
+        self,
+        proc: ShellProcessProtocol,
+        *,
+        deadline: float,
+        read_size: int = 65536,
+        timeout_msg: str,
+        eof_msg: str,
+        raise_on_eof: bool = True,
+    ) -> str | None:
+        """Прочитать LF-разделённую строку из ``proc.stdout`` через ``bytearray``-буфер."""
+        while True:
+            nl_idx = self._shell_rx_buf.find(b"\n")
+            limit_bytes = nl_idx if nl_idx != -1 else len(self._shell_rx_buf)
+            if limit_bytes > self._max_response_bytes:
+                await self._reset_worker()
+                raise ExecutionError(
+                    f"Remote Python worker response exceeded {self._max_response_bytes} bytes",
+                    host=self._conn.config.host,
+                )
+            if nl_idx != -1:
+                raw_line = bytes(self._shell_rx_buf[:nl_idx])
+                del self._shell_rx_buf[: nl_idx + 1]
+                return raw_line.decode("utf-8", errors="replace")
+
+            if not self._shell_eof:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    if not raise_on_eof:
+                        return None
+                    await self._reset_worker()
+                    raise TimeoutError(timeout_msg, host=self._conn.config.host)
+
+                try:
+                    chunk_raw = await asyncio.wait_for(proc.stdout.read(read_size), timeout=rem)
+                except builtins.TimeoutError as exc:
+                    if not raise_on_eof:
+                        return None
+                    await self._reset_worker()
+                    raise TimeoutError(timeout_msg, host=self._conn.config.host) from exc
+
+                if chunk_raw:
+                    if isinstance(chunk_raw, bytes | bytearray | memoryview):
+                        self._shell_rx_buf.extend(chunk_raw)
+                    else:
+                        self._shell_rx_buf.extend(str(chunk_raw).encode("utf-8", errors="replace"))
+                    continue
+                self._shell_eof = True
+
+            if self._shell_rx_buf:
+                tail = bytes(self._shell_rx_buf)
+                self._shell_rx_buf.clear()
+                return tail.decode("utf-8", errors="replace")
+            if raise_on_eof:
+                await self._reset_worker()
+                raise ExecutionError(eof_msg, host=self._conn.config.host)
+            return None
+
     async def _start_remote_shell_worker(self, timeout: float = 10.0) -> bool:
         """Запустить постоянный удалённый процесс воркера через поток ShellCapableTransport."""
         if self._active and self._shell_proc is not None:
@@ -233,33 +322,37 @@ class RemotePythonWorker:
 
         try:
             proc = await tr.open_shell(term_type="dumb", term_size=(200, 24))
-            boot_cmd = self._build_bootstrap_command()
-            launch_line = f"stty -echo 2>/dev/null || true; exec {boot_cmd}\n"
+            self._shell_rx_buf.clear()
+            self._shell_eof = False
+            launch_line = self._build_remote_shell_launch_command()
             proc.stdin.write(launch_line)
             await proc.stdin.drain()
 
             deadline = time.monotonic() + timeout
-            buf = ""
             while time.monotonic() < deadline:
-                rem = max(0.1, deadline - time.monotonic())
-                chunk_raw = await asyncio.wait_for(proc.stdout.read(4096), timeout=rem)
-                if not chunk_raw:
-                    break
-                chunk = (
-                    chunk_raw.decode("utf-8", errors="replace")
-                    if isinstance(chunk_raw, bytes)
-                    else str(chunk_raw)
+                line = await self._read_shell_line(
+                    proc,
+                    deadline=deadline,
+                    read_size=4096,
+                    timeout_msg=f"Remote Python worker timed out starting after {timeout}s",
+                    eof_msg="Remote Python worker closed shell stream during startup",
+                    raise_on_eof=False,
                 )
-                buf += chunk
-                if WORKER_READY_MARKER in buf:
+                if line is None:
+                    break
+                if WORKER_READY_MARKER in line:
                     self._shell_proc = proc
                     self._active = True
                     return True
+            self._shell_rx_buf.clear()
+            self._shell_eof = False
             with contextlib.suppress(OSError, RuntimeError, builtins.TimeoutError, ConnectionError):
                 proc.close()
                 await proc.wait_closed()
             return False
         except (OSError, builtins.TimeoutError, ExecutionError, ConnectionError, RuntimeError) as exc:
+            self._shell_rx_buf.clear()
+            self._shell_eof = False
             logger.debug("Failed to start remote shell Python worker: %s", exc)
             return False
 
@@ -284,6 +377,34 @@ class RemotePythonWorker:
                 return True
 
         return False
+
+    async def _parse_rpc_line(
+        self,
+        line: str,
+        *,
+        source_label: str,
+        reset_on_error: bool,
+        cmd: str | None = None,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> dict[str, Any] | None:
+        """Извлечь и распарсить JSON-RPC кадр из строки с маркером ``WORKER_RPC_PREFIX``."""
+        stripped = line.strip()
+        if WORKER_RPC_PREFIX not in stripped:
+            return None
+        json_part = stripped.split(WORKER_RPC_PREFIX, 1)[1]
+        try:
+            return json.loads(json_part)
+        except json.JSONDecodeError as exc:
+            if reset_on_error:
+                await self._reset_worker()
+            raise ExecutionError(
+                f"Malformed JSON-RPC frame from {source_label}: {exc}",
+                command=cmd,
+                stdout=stdout,
+                stderr=stderr,
+                host=self._conn.config.host,
+            ) from exc
 
     async def _send_over_pipe(
         self,
@@ -310,7 +431,13 @@ class RemotePythonWorker:
 
             deadline = time.monotonic() + eff_timeout
             while True:
-                rem = max(0.05, deadline - time.monotonic())
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    await self._reset_worker()
+                    raise TimeoutError(
+                        f"Python worker timed out after {eff_timeout}s",
+                        host=self._conn.config.host,
+                    )
                 try:
                     raw = await asyncio.wait_for(
                         self._local_proc.stdout.readline(), timeout=rem
@@ -321,67 +448,49 @@ class RemotePythonWorker:
                         f"Python worker timed out after {eff_timeout}s",
                         host=self._conn.config.host,
                     ) from exc
+                except (ValueError, asyncio.LimitOverrunError) as exc:
+                    await self._reset_worker()
+                    raise ExecutionError(
+                        f"Python worker response exceeded {self._max_response_bytes} bytes: {exc}",
+                        host=self._conn.config.host,
+                    ) from exc
                 if not raw:
                     await self._reset_worker()
                     raise ExecutionError(
                         "Python worker process closed stdout unexpectedly",
                         host=self._conn.config.host,
                     )
-                text = raw.decode("utf-8", errors="replace").strip()
-                if WORKER_RPC_PREFIX in text:
-                    json_part = text.split(WORKER_RPC_PREFIX, 1)[1]
-                    try:
-                        return json.loads(json_part)
-                    except json.JSONDecodeError as exc:
-                        await self._reset_worker()
-                        raise ExecutionError(
-                            f"Malformed JSON-RPC frame from Python worker: {exc}",
-                            host=self._conn.config.host,
-                        ) from exc
+                parsed = await self._parse_rpc_line(
+                    raw.decode("utf-8", errors="replace"),
+                    source_label="Python worker",
+                    reset_on_error=True,
+                )
+                if parsed is not None:
+                    return parsed
 
         if self._shell_proc is not None:
             self._shell_proc.stdin.write(req_line)
             await self._shell_proc.stdin.drain()
 
             deadline = time.monotonic() + eff_timeout
-            buf = ""
             while True:
-                rem = max(0.05, deadline - time.monotonic())
-                try:
-                    chunk_raw = await asyncio.wait_for(
-                        self._shell_proc.stdout.read(65536), timeout=rem
-                    )
-                except builtins.TimeoutError as exc:
-                    await self._reset_worker()
-                    raise TimeoutError(
-                        f"Remote Python worker timed out after {eff_timeout}s",
-                        host=self._conn.config.host,
-                    ) from exc
-                if not chunk_raw:
-                    await self._reset_worker()
-                    raise ExecutionError(
-                        "Remote Python worker closed shell stream unexpectedly",
-                        host=self._conn.config.host,
-                    )
-                chunk = (
-                    chunk_raw.decode("utf-8", errors="replace")
-                    if isinstance(chunk_raw, bytes)
-                    else str(chunk_raw)
+                line = await self._read_shell_line(
+                    self._shell_proc,
+                    deadline=deadline,
+                    read_size=65536,
+                    timeout_msg=f"Remote Python worker timed out after {eff_timeout}s",
+                    eof_msg="Remote Python worker closed shell stream unexpectedly",
+                    raise_on_eof=True,
                 )
-                buf += chunk
-                while "\n" in buf:
-                    line, buf = buf.split("\n", 1)
-                    line = line.strip()
-                    if WORKER_RPC_PREFIX in line:
-                        json_part = line.split(WORKER_RPC_PREFIX, 1)[1]
-                        try:
-                            return json.loads(json_part)
-                        except json.JSONDecodeError as exc:
-                            await self._reset_worker()
-                            raise ExecutionError(
-                                f"Malformed JSON-RPC frame from remote Python worker: {exc}",
-                                host=self._conn.config.host,
-                            ) from exc
+                if line is None:
+                    continue
+                parsed = await self._parse_rpc_line(
+                    line,
+                    source_label="remote Python worker",
+                    reset_on_error=True,
+                )
+                if parsed is not None:
+                    return parsed
 
         raise ExecutionError("Python worker pipe is not connected", host=self._conn.config.host)
 
@@ -432,19 +541,16 @@ class RemotePythonWorker:
                 dry_run=False,
             )
         for line in res.stdout.splitlines():
-            stripped = line.strip()
-            if WORKER_RPC_PREFIX in stripped:
-                json_part = stripped.split(WORKER_RPC_PREFIX, 1)[1]
-                try:
-                    return json.loads(json_part)
-                except json.JSONDecodeError as exc:
-                    raise ExecutionError(
-                        f"Malformed JSON-RPC frame from oneshot Python worker: {exc}",
-                        command=cmd,
-                        stdout=res.stdout,
-                        stderr=res.stderr,
-                        host=self._conn.config.host,
-                    ) from exc
+            parsed = await self._parse_rpc_line(
+                line,
+                source_label="oneshot Python worker",
+                reset_on_error=False,
+                cmd=cmd,
+                stdout=res.stdout,
+                stderr=res.stderr,
+            )
+            if parsed is not None:
+                return parsed
 
         if not sudo:
             self._unavailable = True
@@ -654,6 +760,8 @@ class RemotePythonWorker:
     async def _reset_worker(self) -> None:
         """Сбросить аварийно завершённый процесс воркера и закрыть пайп-транспорты (Windows Proactor)."""
         self._active = False
+        self._shell_rx_buf.clear()
+        self._shell_eof = False
         if self._local_proc is not None:
             proc = self._local_proc
             self._local_proc = None

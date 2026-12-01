@@ -183,6 +183,29 @@ class SSHSessionPool:
             "scale_down_events": self._scale_down_events,
         }
 
+    @staticmethod
+    async def _close_conns_safely(
+        conns: Sequence[Connection],
+        *,
+        timeout: float = 5.0,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        """Безопасно закрыть соединения параллельно с таймаутом и перехватом ошибок."""
+        if not conns:
+            return
+
+        async def _close_one(conn: Connection) -> None:
+            await asyncio.wait_for(conn.close(), timeout=timeout)
+
+        results = await asyncio.gather(
+            *(_close_one(conn) for conn in conns),
+            return_exceptions=True,
+        )
+        if logger is not None:
+            for res in results:
+                if isinstance(res, Exception):
+                    logger.debug(f"SSHSessionPool close error ignored: {res}")
+
     async def resize(
         self,
         *,
@@ -223,24 +246,28 @@ class SSHSessionPool:
 
             self._condition.notify_all()
 
-        for conn in idle_to_close:
-            await conn.close()
+        await self._close_conns_safely(idle_to_close, logger=self._logger)
 
         return self.stats()
 
     async def _acquire_slot(self) -> tuple[_PooledConnectionSlot, bool]:
-        """Получить доступный слот соединения или создать новое соединение при наличии квоты."""
+        """Получить наименее загруженный слот соединения или создать новое при наличии квоты."""
         async with self._condition:
             while True:
-                for slot in self._slots:
+                eligible = [
+                    slot
+                    for slot in self._slots
                     if (
                         not slot.connecting
                         and not slot.draining
                         and not slot.closed
                         and slot.in_flight < self._max_sessions
-                    ):
-                        slot.in_flight += 1
-                        return slot, False
+                    )
+                ]
+                if eligible:
+                    best_slot = min(eligible, key=lambda s: s.in_flight)
+                    best_slot.in_flight += 1
+                    return best_slot, False
 
                 # Если есть инициализирующийся слот со свободной ёмкостью каналов,
                 # ждём завершения его handshake вместо открытия дублирующего соединения.
@@ -297,7 +324,7 @@ class SSHSessionPool:
             self._condition.notify_all()
 
         if conn_to_close is not None:
-            await conn_to_close.close()
+            await self._close_conns_safely([conn_to_close], logger=self._logger)
 
     @staticmethod
     async def _is_conn_alive_safe(conn: Connection) -> bool:
@@ -415,6 +442,32 @@ class SSHSessionPool:
                 slot.connecting = False
                 self._condition.notify_all()
 
+    async def _handle_unhealthy_slot(self, slot: _PooledConnectionSlot) -> bool:
+        """Обработать нездоровый слот: дренировать при ``in_flight > 1`` или закрыть для реконнекта."""
+        should_drain = False
+        async with self._condition:
+            if slot.in_flight > 1:
+                slot.draining = True
+                should_drain = True
+                self._condition.notify_all()
+            else:
+                slot.connecting = True
+        if should_drain:
+            self._logger.debug(
+                f"Unhealthy connection detected in SSHSessionPool for {self._uri_safe}; draining slot"
+            )
+            return True
+        self._logger.debug(
+            f"Unhealthy connection detected in SSHSessionPool for {self._uri_safe}; reconnecting"
+        )
+        try:
+            await self._close_conns_safely([slot.conn], logger=self._logger)
+        finally:
+            async with self._condition:
+                slot.connecting = False
+                self._condition.notify_all()
+        return False
+
     async def _run_on_slot(
         self,
         slot: _PooledConnectionSlot,
@@ -437,12 +490,10 @@ class SSHSessionPool:
             if (
                 self._health_check
                 and self._is_slot_connected(slot.conn)
-                and not await slot.conn.is_alive()
+                and not await self._is_conn_alive_safe(slot.conn)
+                and await self._handle_unhealthy_slot(slot)
             ):
-                self._logger.debug(
-                    f"Unhealthy connection detected in SSHSessionPool for {self._uri_safe}; reconnecting"
-                )
-                await slot.conn.close()
+                return None, True
             res = await slot.conn.run(command, **kwargs)
         except (ConnectionError, TimeoutError, OSError) as exc:
             recovered = await self._try_adaptive_recovery(slot, exc, channel_idx)
@@ -468,8 +519,11 @@ class SSHSessionPool:
         async with self._condition:
             candidates = [s for s in self._slots if not s.closed and not s.connecting]
 
+        async def _probe_one(slot: _PooledConnectionSlot) -> bool:
+            return bool(await slot.conn.is_alive(timeout=timeout))
+
         probe_results = await asyncio.gather(
-            *(slot.conn.is_alive(timeout=timeout) for slot in candidates),
+            *(_probe_one(slot) for slot in candidates),
             return_exceptions=True,
         )
         dead_slot_ids = {
@@ -490,13 +544,12 @@ class SSHSessionPool:
                             dead_conns.append(slot.conn)
                 self._condition.notify_all()
 
-        for conn in dead_conns:
-            await conn.close()
+        await self._close_conns_safely(dead_conns, logger=self._logger)
         return self.active_connections
 
     async def _execute(self, command: str, **kwargs: Any) -> Result:
         """Выполнить команду через доступный слот с поддержкой адаптивного повтора."""
-        max_adaptive_attempts = 8
+        max_adaptive_attempts = max(8, self._max_connections + 2)
         for _ in range(max_adaptive_attempts):
             slot, is_creator = await self._acquire_slot()
             try:
@@ -557,8 +610,7 @@ class SSHSessionPool:
             self._slots.clear()
             self._condition.notify_all()
 
-        for s in slots_to_close:
-            await s.conn.close()
+        await self._close_conns_safely([s.conn for s in slots_to_close], logger=self._logger)
 
     async def __aenter__(self) -> Self:
         """Войти в контекстный менеджер пула."""

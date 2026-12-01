@@ -152,6 +152,25 @@ def _flush_h2_sync(h2_conn: Any, writer: asyncio.StreamWriter) -> bool:
     return False
 
 
+async def _flush_h2(h2_conn: Any, writer: asyncio.StreamWriter) -> None:
+    """Записать и сбросить буфер ``h2`` в ``writer`` (вызывать только под ``write_lock``)."""
+    if _flush_h2_sync(h2_conn, writer):
+        await writer.drain()
+
+
+async def _flush_h2_locked(
+    h2_conn: Any,
+    writer: asyncio.StreamWriter | None,
+    lock: asyncio.Lock,
+    is_closed: Callable[[], bool],
+) -> None:
+    """Потокобезопасно (под ``lock``) сбросить накопленные кадры ``h2`` в ``StreamWriter``."""
+    async with lock:
+        if is_closed() or h2_conn is None or writer is None:
+            return
+        await _flush_h2(h2_conn, writer)
+
+
 async def _wait_stream_window(
     streams: Mapping[int, Any],
     stream_id: int,
@@ -189,6 +208,7 @@ async def _send_h2_data_chunks(
     *,
     h2_conn: Any,
     writer: asyncio.StreamWriter,
+    write_lock: asyncio.Lock,
     is_closed: Callable[[], bool],
     stream_id: int,
     data: bytes,
@@ -200,35 +220,35 @@ async def _send_h2_data_chunks(
     offset = 0
     total = len(data)
     while offset < total or (total == 0 and end_stream):
-        if is_closed():
-            err = on_closed()
-            if err is not None:
-                raise err
-            return
+        need_wait = False
+        async with write_lock:
+            if is_closed():
+                err = on_closed()
+                if err is not None:
+                    raise err
+                return
 
-        if total == 0:
-            h2_conn.send_data(stream_id, b"", end_stream=end_stream)
-            wrote = _flush_h2_sync(h2_conn, writer)
-            if wrote:
-                await writer.drain()
-            return
+            if total == 0:
+                h2_conn.send_data(stream_id, b"", end_stream=end_stream)
+                await _flush_h2(h2_conn, writer)
+                return
 
-        window = int(h2_conn.local_flow_control_window(stream_id))
-        if window <= 0:
+            window = int(h2_conn.local_flow_control_window(stream_id))
+            if window <= 0:
+                need_wait = True
+            else:
+                max_frame = int(getattr(h2_conn, "max_outbound_frame_size", 16384) or 16384)
+                chunk_end = min(total, offset + min(window, max_frame))
+                chunk = data[offset:chunk_end]
+                is_last = end_stream and chunk_end == total
+                h2_conn.send_data(stream_id, chunk, end_stream=is_last)
+                await _flush_h2(h2_conn, writer)
+                offset = chunk_end
+                if chunk_end == total:
+                    return
+
+        if need_wait:
             await wait_window()
-            continue
-
-        max_frame = int(getattr(h2_conn, "max_outbound_frame_size", 16384) or 16384)
-        chunk_end = min(total, offset + min(window, max_frame))
-        chunk = data[offset:chunk_end]
-        is_last = end_stream and chunk_end == total
-        h2_conn.send_data(stream_id, chunk, end_stream=is_last)
-        wrote = _flush_h2_sync(h2_conn, writer)
-        if wrote:
-            await writer.drain()
-        offset = chunk_end
-        if chunk_end == total:
-            return
 
 
 class _ClientStreamChannel:
@@ -392,6 +412,8 @@ class AsyncGrpcHttp2Client:
         self._streams: dict[int, _ClientStreamChannel] = {}
         self._conn_window_event = asyncio.Event()
         self._conn_window_event.set()
+        self._connect_lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
         self._recv_task: asyncio.Task[None] | None = None
         self._closed = False
 
@@ -413,41 +435,53 @@ class AsyncGrpcHttp2Client:
 
     async def connect(self) -> None:
         """Открыть TCP/TLS соединение и выполнить HTTP/2 handshake."""
-        if self.is_connected:
-            return
-        self._config_mod, self._conn_mod, self._events_mod = _resolve_h2_modules()
-        self._closed = False
+        async with self._connect_lock:
+            if self.is_connected:
+                return
+            self._config_mod, self._conn_mod, self._events_mod = _resolve_h2_modules()
+            self._closed = False
 
-        try:
-            self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_connection(self.host, self.port, ssl=self.ssl_context),
-                timeout=self.timeout,
-            )
-        except TimeoutError as exc:
-            raise UniconnTimeoutError(
-                f"gNMI HTTP/2 connection to {self.host}:{self.port} timed out after {self.timeout}s",
-                host=self.host,
-            ) from exc
-        except Exception as exc:
-            raise UniconnConnectionError(
-                f"Failed to connect HTTP/2 gNMI endpoint {self.host}:{self.port}: {exc}",
-                host=self.host,
-            ) from exc
+            try:
+                self._reader, self._writer = await asyncio.wait_for(
+                    asyncio.open_connection(self.host, self.port, ssl=self.ssl_context),
+                    timeout=self.timeout,
+                )
+            except TimeoutError as exc:
+                raise UniconnTimeoutError(
+                    f"gNMI HTTP/2 connection to {self.host}:{self.port} timed out after {self.timeout}s",
+                    host=self.host,
+                ) from exc
+            except Exception as exc:
+                raise UniconnConnectionError(
+                    f"Failed to connect HTTP/2 gNMI endpoint {self.host}:{self.port}: {exc}",
+                    host=self.host,
+                ) from exc
 
-        cfg = self._config_mod.H2Configuration(client_side=True, header_encoding="utf-8")
-        self._h2 = self._conn_mod.H2Connection(config=cfg)
-        self._h2.initiate_connection()
-        await self._flush_pending()
-        self._recv_task = asyncio.create_task(
-            self._recv_loop(),
-            name=f"uniconn-gnmi-h2-{self.host}:{self.port}",
-        )
+            try:
+                cfg = self._config_mod.H2Configuration(client_side=True, header_encoding="utf-8")
+                self._h2 = self._conn_mod.H2Connection(config=cfg)
+                self._h2.initiate_connection()
+                await self._flush_pending()
+                self._recv_task = asyncio.create_task(
+                    self._recv_loop(),
+                    name=f"uniconn-gnmi-h2-{self.host}:{self.port}",
+                )
+            except BaseException:
+                if self._writer is not None:
+                    with contextlib.suppress(Exception):
+                        self._writer.close()
+                self._h2 = None
+                self._reader = None
+                self._writer = None
+                raise
 
     async def _flush_pending(self) -> None:
-        if self._h2 is None or self._writer is None or self._closed:
-            return
-        if _flush_h2_sync(self._h2, self._writer):
-            await self._writer.drain()
+        await _flush_h2_locked(
+            self._h2,
+            self._writer,
+            self._write_lock,
+            lambda: self._closed or self._h2 is None or self._writer is None,
+        )
 
     async def _send_stream_bytes(
         self,
@@ -477,6 +511,7 @@ class AsyncGrpcHttp2Client:
             await _send_h2_data_chunks(
                 h2_conn=self._h2,
                 writer=self._writer,
+                write_lock=self._write_lock,
                 is_closed=_is_stream_unavailable,
                 stream_id=stream_id,
                 data=data,
@@ -506,27 +541,21 @@ class AsyncGrpcHttp2Client:
             ) from exc
 
     async def _end_stream(self, stream_id: int) -> None:
-        if self._closed or self._h2 is None or self._writer is None:
-            return
-        wrote = False
-        with contextlib.suppress(Exception):
-            self._h2.end_stream(stream_id)
-            wrote = _flush_h2_sync(self._h2, self._writer)
-        if wrote and self._writer is not None:
+        async with self._write_lock:
+            if self._closed or self._h2 is None or self._writer is None:
+                return
             with contextlib.suppress(Exception):
-                await self._writer.drain()
+                self._h2.end_stream(stream_id)
+                await _flush_h2(self._h2, self._writer)
 
     async def _reset_stream(self, stream_id: int) -> None:
-        if self._closed or self._h2 is None or self._writer is None:
-            return
         self._streams.pop(stream_id, None)
-        wrote = False
-        with contextlib.suppress(Exception):
-            self._h2.reset_stream(stream_id)
-            wrote = _flush_h2_sync(self._h2, self._writer)
-        if wrote and self._writer is not None:
+        async with self._write_lock:
+            if self._closed or self._h2 is None or self._writer is None:
+                return
             with contextlib.suppress(Exception):
-                await self._writer.drain()
+                self._h2.reset_stream(stream_id)
+                await _flush_h2(self._h2, self._writer)
 
     async def _recv_loop(self) -> None:
         ev_mod = self._events_mod
@@ -654,17 +683,22 @@ class AsyncGrpcHttp2Client:
         if not self.is_connected:
             await self.connect()
 
-        if self._h2 is None or self._writer is None or self._closed:
-            raise UniconnConnectionError("HTTP/2 gRPC connection is closed", host=self.host)
-
         hdrs = self._build_grpc_headers(path, metadata=metadata)
-        stream_id = int(self._h2.get_next_available_stream_id())
-        stream = _ClientStreamChannel(stream_id, self)
-        self._streams[stream_id] = stream
         headers_only_end = end_stream and initial_payload is None
-        self._h2.send_headers(stream_id, hdrs, end_stream=headers_only_end)
-        if _flush_h2_sync(self._h2, self._writer):
-            await self._writer.drain()
+        stream_id: int | None = None
+        try:
+            async with self._write_lock:
+                if self._h2 is None or self._writer is None or self._closed:
+                    raise UniconnConnectionError("HTTP/2 gRPC connection is closed", host=self.host)
+                stream_id = int(self._h2.get_next_available_stream_id())
+                stream = _ClientStreamChannel(stream_id, self)
+                self._streams[stream_id] = stream
+                self._h2.send_headers(stream_id, hdrs, end_stream=headers_only_end)
+                await _flush_h2(self._h2, self._writer)
+        except BaseException:
+            if stream_id is not None:
+                self._streams.pop(stream_id, None)
+            raise
 
         if initial_payload is not None:
             await stream.send_message(initial_payload, end_stream=end_stream)
@@ -704,25 +738,27 @@ class AsyncGrpcHttp2Client:
                 await self._recv_task
         self._recv_task = None
 
-        if self._h2 is not None and self._writer is not None:
-            with contextlib.suppress(Exception):
-                self._h2.close_connection()
-                out = self._h2.data_to_send()
-                if out:
-                    self._writer.write(out)
-                    await self._writer.drain()
+        try:
+            async with self._write_lock:
+                if self._h2 is not None and self._writer is not None:
+                    with contextlib.suppress(Exception):
+                        self._h2.close_connection()
+                        await _flush_h2(self._h2, self._writer)
 
-        if self._writer is not None:
-            with contextlib.suppress(Exception):
-                self._writer.close()
-                await self._writer.wait_closed()
-
-        self._h2 = None
-        self._reader = None
-        self._writer = None
-        self._fail_all_streams(
-            UniconnConnectionError("HTTP/2 gRPC client closed", host=self.host)
-        )
+                if self._writer is not None:
+                    with contextlib.suppress(Exception):
+                        self._writer.close()
+                        await self._writer.wait_closed()
+        finally:
+            if self._writer is not None:
+                with contextlib.suppress(Exception):
+                    self._writer.close()
+            self._h2 = None
+            self._reader = None
+            self._writer = None
+            self._fail_all_streams(
+                UniconnConnectionError("HTTP/2 gRPC client closed", host=self.host)
+            )
 
 
 class GrpcServerStream:
@@ -826,15 +862,13 @@ class _GrpcServerSession:
         self._h2 = conn_mod.H2Connection(config=cfg)
         self._conn_window_event = asyncio.Event()
         self._conn_window_event.set()
+        self._write_lock = asyncio.Lock()
         self._streams: dict[int, GrpcServerStream] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
     async def _flush(self) -> None:
-        if self._closed:
-            return
-        if _flush_h2_sync(self._h2, self._writer):
-            await self._writer.drain()
+        await _flush_h2_locked(self._h2, self._writer, self._write_lock, lambda: self._closed)
 
     async def _send_headers(
         self,
@@ -843,15 +877,12 @@ class _GrpcServerSession:
         *,
         end_stream: bool = False,
     ) -> None:
-        if self._closed:
-            return
-        wrote = False
-        with contextlib.suppress(Exception):
-            self._h2.send_headers(stream_id, headers, end_stream=end_stream)
-            wrote = _flush_h2_sync(self._h2, self._writer)
-        if wrote:
+        async with self._write_lock:
+            if self._closed:
+                return
             with contextlib.suppress(Exception):
-                await self._writer.drain()
+                self._h2.send_headers(stream_id, headers, end_stream=end_stream)
+                await _flush_h2(self._h2, self._writer)
 
     async def _send_response_headers(self, stream_id: int) -> None:
         await self._send_headers(
@@ -868,6 +899,7 @@ class _GrpcServerSession:
             await _send_h2_data_chunks(
                 h2_conn=self._h2,
                 writer=self._writer,
+                write_lock=self._write_lock,
                 is_closed=lambda: self._closed or stream_id not in self._streams,
                 stream_id=stream_id,
                 data=data,
@@ -934,11 +966,23 @@ class _GrpcServerSession:
             self._conn_window_event.set()
             for stream in self._streams.values():
                 stream.window_event.set()
-            for task in list(self._tasks):
+            tasks = list(self._tasks)
+            for task in tasks:
                 task.cancel()
-            with contextlib.suppress(Exception):
-                self._writer.close()
-                await self._writer.wait_closed()
+            try:
+                if tasks:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(
+                            asyncio.gather(*tasks, return_exceptions=True),
+                            timeout=1.0,
+                        )
+                async with self._write_lock:
+                    with contextlib.suppress(Exception):
+                        self._writer.close()
+                        await self._writer.wait_closed()
+            finally:
+                with contextlib.suppress(Exception):
+                    self._writer.close()
 
     async def _run_stream_handler(self, stream: GrpcServerStream) -> None:
         try:

@@ -943,3 +943,220 @@ async def test_restconf_polling_timeout_mid_request_vs_first_poll(
                 ):
                     pass
 
+
+async def test_h2_grpc_client_and_server_serialize_concurrent_drains() -> None:
+    """B-02: AsyncGrpcHttp2Client и _GrpcServerSession не вызывают writer.drain() конкурентно."""
+    from uniconn.transports.network._h2_grpc import (
+        AsyncGrpcHttp2Client,
+        GrpcServerStream,
+        _flush_h2_locked,
+        _send_h2_data_chunks,
+        serve_grpc_http2_client,
+    )
+    from uniconn.transports.network.gnmi import GnmiTransport
+
+    # 1. Клиент: параллельные get + большой edit + subscribe с искусственным backpressure на drain()
+    async with MockGnmiServer() as server:
+        async with Connection.from_uri(server.uri) as conn:
+            transport = conn.transport
+            assert isinstance(transport, GnmiTransport)
+            client = await transport._ensure_client()
+            assert client._writer is not None
+
+            orig_drain = client._writer.drain
+            in_flight_drains = 0
+            max_in_flight_drains = 0
+
+            async def tracked_drain() -> None:
+                nonlocal in_flight_drains, max_in_flight_drains
+                in_flight_drains += 1
+                max_in_flight_drains = max(max_in_flight_drains, in_flight_drains)
+                assert in_flight_drains == 1, f"Concurrent writer.drain() detected: {in_flight_drains}"
+                try:
+                    await asyncio.sleep(0.005)
+                    await orig_drain()
+                finally:
+                    in_flight_drains -= 1
+
+            client._writer.drain = tracked_drain  # type: ignore[method-assign]
+
+            async def _sub_once() -> int:
+                count = 0
+                async for _ in conn.net.subscribe(["/interfaces"], sample_interval=0.02, once=True, timeout=2.0):
+                    count += 1
+                return count
+
+            res_get, res_edit, sub_cnt = await asyncio.gather(
+                conn.net.get("/system/config"),
+                conn.net.edit({"banner": "Z" * 40_000}, path="/system/config", operation="merge"),
+                _sub_once(),
+            )
+            assert res_get.ok is True
+            assert res_edit.ok is True
+            assert sub_cnt >= 1
+            assert max_in_flight_drains == 1
+
+    # 2. Серверная сессия: два одновременных потока отправляют многофреймовые ответы под медленным drain()
+    server_in_flight = 0
+    server_max_in_flight = 0
+
+    async def multi_frame_handler(stream: GrpcServerStream) -> None:
+        _ = await stream.read_frame(timeout=2.0)
+        await stream.send_frame(b"S" * 4096)
+        await stream.finish(grpc_status=0)
+
+    async def tracked_server_cb(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        orig_srv_drain = writer.drain
+
+        async def srv_drain() -> None:
+            nonlocal server_in_flight, server_max_in_flight
+            server_in_flight += 1
+            server_max_in_flight = max(server_max_in_flight, server_in_flight)
+            assert server_in_flight == 1, f"Concurrent server drain() detected: {server_in_flight}"
+            try:
+                await asyncio.sleep(0.005)
+                await orig_srv_drain()
+            finally:
+                server_in_flight -= 1
+
+        writer.drain = srv_drain  # type: ignore[method-assign]
+        await serve_grpc_http2_client(reader, writer, multi_frame_handler)
+
+    tcp_srv = await asyncio.start_server(tracked_server_cb, "127.0.0.1", 0)
+    srv_port = int(tcp_srv.sockets[0].getsockname()[1])
+    h2_client = AsyncGrpcHttp2Client(host="127.0.0.1", port=srv_port, timeout=5.0)
+    try:
+        await h2_client.connect()
+        assert h2_client._h2 is not None
+        h2_client._h2.max_outbound_frame_size = 512
+        r1, r2 = await asyncio.gather(
+            h2_client.unary_call("/gnmi.gNMI/Get", b"req1", timeout=5.0),
+            h2_client.unary_call("/gnmi.gNMI/Get", b"req2", timeout=5.0),
+        )
+        assert r1 == b"S" * 4096
+        assert r2 == b"S" * 4096
+        assert server_max_in_flight == 1
+    finally:
+        await h2_client.close()
+        tcp_srv.close()
+        await tcp_srv.wait_closed()
+
+    # 3. Нулевое окно flow-control не вызывает deadlock между _send_h2_data_chunks и _flush_h2_locked
+    window_event = asyncio.Event()
+    write_lock = asyncio.Lock()
+    window_open = False
+
+    class FakeH2:
+        max_outbound_frame_size = 1024
+
+        def local_flow_control_window(self, _sid: int) -> int:
+            return 1024 if window_open else 0
+
+        def send_data(self, _sid: int, _chunk: bytes, *, end_stream: bool = False) -> None:
+            _ = end_stream
+
+        def data_to_send(self) -> bytes:
+            return b"frame"
+
+    class FakeWriter:
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            await asyncio.sleep(0)
+
+    fake_h2 = FakeH2()
+    fake_writer = FakeWriter()
+
+    async def _unblock_window() -> None:
+        nonlocal window_open
+        await asyncio.sleep(0.02)
+        await _flush_h2_locked(fake_h2, fake_writer, write_lock, lambda: False)  # type: ignore[arg-type]
+        window_open = True
+        window_event.set()
+
+    unblock_task = asyncio.create_task(_unblock_window())
+    await asyncio.wait_for(
+        _send_h2_data_chunks(
+            h2_conn=fake_h2,
+            writer=fake_writer,  # type: ignore[arg-type]
+            write_lock=write_lock,
+            is_closed=lambda: False,
+            stream_id=1,
+            data=b"hello",
+            end_stream=True,
+            wait_window=window_event.wait,
+            on_closed=lambda: None,
+        ),
+        timeout=1.0,
+    )
+    await unblock_task
+
+
+async def test_h2_grpc_concurrent_connect_and_cancelled_close_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Конкурентный connect() открывает ровно одно соединение, а отмена close() закрывает writer."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn.transports.network._h2_grpc import AsyncGrpcHttp2Client
+
+    open_calls = 0
+
+    class FakeReader:
+        async def read(self, _n: int) -> bytes:
+            await asyncio.sleep(5)
+            return b""
+
+    async def fake_open_connection(_host: str, _port: int, **_kw: Any) -> tuple[Any, Any]:
+        nonlocal open_calls
+        open_calls += 1
+        await asyncio.sleep(0.02)
+        writer = MagicMock()
+        writer.write = MagicMock()
+        writer.drain = AsyncMock()
+        writer.close = MagicMock()
+        writer.wait_closed = AsyncMock()
+        return FakeReader(), writer
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
+
+    client = AsyncGrpcHttp2Client(host="127.0.0.1", port=9339, timeout=2.0)
+    await asyncio.gather(client.connect(), client.connect(), client.connect())
+    assert open_calls == 1
+    writer_ref = client._writer
+    assert writer_ref is not None
+
+    # Имитируем удержание _write_lock и отмену close() во время ожидания
+    await client._write_lock.acquire()
+    close_task = asyncio.create_task(client.close())
+    await asyncio.sleep(0.01)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+    client._write_lock.release()
+
+    writer_ref.close.assert_called_once()
+    assert client._writer is None
+    assert client._h2 is None
+
+    # 2. Если _flush_pending() падает во время connect(), открытый writer закрывается (без утечки сокета)
+    bad_writer_holder: list[Any] = []
+
+    async def failing_drain_open(_host: str, _port: int, **_kw: Any) -> tuple[Any, Any]:
+        w = MagicMock()
+        w.write = MagicMock()
+        w.drain = AsyncMock(side_effect=BrokenPipeError("handshake failed"))
+        w.close = MagicMock()
+        w.wait_closed = AsyncMock()
+        bad_writer_holder.append(w)
+        return FakeReader(), w
+
+    monkeypatch.setattr(asyncio, "open_connection", failing_drain_open)
+    bad_client = AsyncGrpcHttp2Client(host="127.0.0.1", port=9339, timeout=2.0)
+    with pytest.raises(BrokenPipeError):
+        await bad_client.connect()
+    assert len(bad_writer_holder) == 1
+    bad_writer_holder[0].close.assert_called_once()
+    assert bad_client._writer is None
+    assert bad_client._h2 is None
