@@ -90,6 +90,8 @@ class ActionContext(BaseModel):
     ast: dict[str, Any] = Field(default_factory=dict)
     flow_name: str | None = None
     flow_tasks: tuple[str, ...] = ()
+    python_source: str | None = None
+    callable_name: str | None = None
 
     @property
     def command(self) -> str:
@@ -376,6 +378,8 @@ def build_auth_context(
     path: str | None = None,
     flow_name: str | None = None,
     flow_tasks: Sequence[str] = (),
+    python_source: str | None = None,
+    callable_name: str | None = None,
     agent_id: str | None = None,
     role: str | None = None,
     session_id: str | None = None,
@@ -494,6 +498,8 @@ def build_auth_context(
             ast=ast_dict,
             flow_name=flow_name,
             flow_tasks=tuple(str(t) for t in flow_tasks),
+            python_source=python_source,
+            callable_name=callable_name,
         ),
         environment=EnvironmentContext(
             time_utc=ref_time.strftime("%Y-%m-%dT%H:%M:%SZ"),

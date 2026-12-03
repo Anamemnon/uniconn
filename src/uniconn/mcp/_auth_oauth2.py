@@ -300,6 +300,11 @@ class OAuth2JWTValidator:
                 error_code="missing_tenant",
             )
 
+        raw_exp = claims.get("exp")
+        token_expires_at: float | None = None
+        if self.config.verify_exp and isinstance(raw_exp, int | float) and not isinstance(raw_exp, bool):
+            token_expires_at = float(raw_exp) + float(self.config.leeway_seconds)
+
         return CallerIdentity(
             agent_id=agent_id,
             role=role,
@@ -307,5 +312,7 @@ class OAuth2JWTValidator:
             auth_method="oauth2",
             scopes=scopes,
             verified=True,
+            token_expires_at=token_expires_at,
+            enforce_token_expiry=self.config.verify_exp,
             claims=dict(claims),
         )

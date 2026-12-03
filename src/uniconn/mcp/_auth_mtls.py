@@ -50,32 +50,43 @@ def _parse_spiffe_uri(uri: str) -> tuple[str | None, str | None, str | None]:
     return domain, None, None
 
 
-def _normalize_pem_from_header(raw_value: str) -> str | None:
-    """Извлечь PEM-блок сертификата из сырого или URL-кодированного прокси-заголовка."""
+def _extract_pem_blocks_from_header(raw_value: str) -> list[str]:
+    """Извлечь один или несколько PEM-блоков X.509 из сырого/URL-кодированного прокси-заголовка."""
     candidate = unquote(raw_value.strip())
-    if "-----BEGIN CERTIFICATE-----" not in candidate:
-        return None
-    start = candidate.index("-----BEGIN CERTIFICATE-----")
+    begin_marker = "-----BEGIN CERTIFICATE-----"
     end_marker = "-----END CERTIFICATE-----"
-    if end_marker not in candidate[start:]:
-        return None
-    end = candidate.index(end_marker, start) + len(end_marker)
-    pem_block = candidate[start:end]
-    if "\n" not in pem_block:
-        body = (
-            pem_block.replace("-----BEGIN CERTIFICATE-----", "")
-            .replace("-----END CERTIFICATE-----", "")
-            .strip()
-        )
-        body = re.sub(r"\s+", "\n", body)
-        pem_block = f"-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n"
-    return pem_block
+    blocks: list[str] = []
+    pos = 0
+    while True:
+        start = candidate.find(begin_marker, pos)
+        if start == -1:
+            break
+        end_idx = candidate.find(end_marker, start + len(begin_marker))
+        if end_idx == -1:
+            break
+        end = end_idx + len(end_marker)
+        pem_block = candidate[start:end]
+        if "\n" not in pem_block:
+            body = (
+                pem_block.replace(begin_marker, "")
+                .replace(end_marker, "")
+                .strip()
+            )
+            body = re.sub(r"\s+", "\n", body)
+            pem_block = f"{begin_marker}\n{body}\n{end_marker}\n"
+        elif not pem_block.endswith("\n"):
+            pem_block += "\n"
+        blocks.append(pem_block)
+        pos = end
+    return blocks
 
 
-def _split_first_xfcc_element(header_val: str) -> str:
-    """Извлечь первый элемент XFCC до первой запятой вне двойных кавычек."""
+def _split_xfcc_elements(header_val: str) -> list[str]:
+    """Разбить заголовок ``X-Forwarded-Client-Cert`` на элементы по запятой вне двойных кавычек."""
+    elements: list[str] = []
     in_quotes = False
     escaped = False
+    start = 0
     for idx, ch in enumerate(header_val):
         if escaped:
             escaped = False
@@ -87,19 +98,34 @@ def _split_first_xfcc_element(header_val: str) -> str:
             in_quotes = not in_quotes
             continue
         if ch == "," and not in_quotes:
-            return header_val[:idx]
-    return header_val
+            elem = header_val[start:idx].strip()
+            if elem:
+                elements.append(elem)
+            start = idx + 1
+    tail = header_val[start:].strip()
+    if tail:
+        elements.append(tail)
+    return elements
+
+
+def _parse_xfcc_elements(header_val: str) -> list[dict[str, str]]:
+    """Разобрать все элементы заголовка Envoy ``X-Forwarded-Client-Cert``."""
+    parsed_list: list[dict[str, str]] = []
+    for elem in _split_xfcc_elements(header_val):
+        parsed: dict[str, str] = {}
+        for match in _XFCC_PAIR_RE.finditer(elem):
+            key = match.group(1).strip()
+            val = match.group(2) if match.group(2) is not None else (match.group(3) or "")
+            parsed[key] = val.replace('\\"', '"').strip()
+        if parsed:
+            parsed_list.append(parsed)
+    return parsed_list
 
 
 def _parse_xfcc_header(header_val: str) -> dict[str, str]:
     """Разобрать первый элемент заголовка Envoy ``X-Forwarded-Client-Cert``."""
-    first_elem = _split_first_xfcc_element(header_val)
-    parsed: dict[str, str] = {}
-    for match in _XFCC_PAIR_RE.finditer(first_elem):
-        key = match.group(1).strip()
-        val = match.group(2) if match.group(2) is not None else (match.group(3) or "")
-        parsed[key] = val.replace('\\"', '"').strip()
-    return parsed
+    elements = _parse_xfcc_elements(header_val)
+    return elements[0] if elements else {}
 
 
 class MTLSClientCertValidator:
@@ -146,18 +172,151 @@ class MTLSClientCertValidator:
             return False
         return any(ip_obj in net for net in self._trusted_networks)
 
+    @staticmethod
+    def _cert_validity_window(cert: Any) -> tuple[datetime, datetime]:
+        not_before = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before.replace(tzinfo=UTC)
+        not_after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=UTC)
+        return not_before, not_after
+
+    @staticmethod
+    def _validate_leaf_extensions(cert: Any, x509_mod: Any) -> None:
+        """Проверить X.509 расширения клиентского (leaf) сертификата по RFC 5280."""
+        from cryptography.x509.oid import ExtendedKeyUsageOID, ExtensionOID
+
+        with contextlib.suppress(x509_mod.ExtensionNotFound):
+            bc_ext = cert.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+            if bc_ext.ca:
+                raise MCPAuthError(
+                    "CA certificate cannot be used as client leaf mTLS certificate",
+                    status_code=401,
+                )
+
+        with contextlib.suppress(x509_mod.ExtensionNotFound):
+            ku_ext = cert.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+            if not ku_ext.digital_signature:
+                raise MCPAuthError(
+                    "Client X.509 certificate KeyUsage does not permit digitalSignature",
+                    status_code=401,
+                )
+
+        try:
+            eku_ext = cert.extensions.get_extension_for_oid(ExtensionOID.EXTENDED_KEY_USAGE).value
+        except x509_mod.ExtensionNotFound as exc:
+            raise MCPAuthError(
+                "Client X.509 certificate missing required ExtendedKeyUsage (clientAuth)",
+                status_code=401,
+            ) from exc
+
+        if ExtendedKeyUsageOID.CLIENT_AUTH not in eku_ext:
+            raise MCPAuthError(
+                "Client X.509 certificate ExtendedKeyUsage does not permit clientAuth",
+                status_code=401,
+            )
+
+    @classmethod
+    def _is_valid_ca_cert(
+        cls,
+        ca: Any,
+        *,
+        depth: int,
+        now: datetime,
+        x509_mod: Any,
+    ) -> bool:
+        """Fail-closed проверка сертификата CA/Intermediate (срок, BasicConstraints ca=True, KeyUsage)."""
+        from cryptography.x509.oid import ExtensionOID
+
+        ca_nb, ca_na = cls._cert_validity_window(ca)
+        if now < ca_nb or now > ca_na:
+            return False
+
+        try:
+            bc_ext = ca.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+        except x509_mod.ExtensionNotFound:
+            return False
+        if not bc_ext.ca:
+            return False
+        if bc_ext.path_length is not None and depth > bc_ext.path_length:
+            return False
+
+        try:
+            ku_ext = ca.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+        except x509_mod.ExtensionNotFound:
+            return False
+        return bool(ku_ext.key_cert_sign)
+
+    @classmethod
+    def _verify_chain_to_roots(
+        cls,
+        leaf: Any,
+        intermediates: Sequence[Any],
+        ca_certs: Sequence[Any],
+        *,
+        now: datetime,
+        x509_mod: Any,
+        hashes_mod: Any,
+    ) -> bool:
+        """Проверить полную цепочку X.509 ``Leaf -> Intermediate(s) -> Trusted Root CA``."""
+        root_fps = {ca.fingerprint(hashes_mod.SHA256()) for ca in ca_certs}
+        unique_intermediates: list[Any] = []
+        seen_inter_fps: set[bytes] = set()
+        for inter in intermediates:
+            fp = inter.fingerprint(hashes_mod.SHA256())
+            if fp not in root_fps and fp not in seen_inter_fps:
+                seen_inter_fps.add(fp)
+                unique_intermediates.append(inter)
+
+        max_chain_depth = 8
+
+        def _walk(current: Any, intermediate_depth: int, visited: frozenset[bytes]) -> bool:
+            if intermediate_depth > max_chain_depth:
+                return False
+
+            for ca in ca_certs:
+                if not cls._is_valid_ca_cert(
+                    ca, depth=intermediate_depth, now=now, x509_mod=x509_mod
+                ):
+                    continue
+                try:
+                    current.verify_directly_issued_by(ca)
+                    return True
+                except Exception:
+                    continue
+
+            for inter in unique_intermediates:
+                inter_fp = inter.fingerprint(hashes_mod.SHA256())
+                if inter_fp in visited:
+                    continue
+                if not cls._is_valid_ca_cert(
+                    inter, depth=intermediate_depth, now=now, x509_mod=x509_mod
+                ):
+                    continue
+                try:
+                    current.verify_directly_issued_by(inter)
+                except Exception:
+                    continue
+                if _walk(inter, intermediate_depth + 1, visited | {inter_fp}):
+                    return True
+
+            return False
+
+        leaf_fp = leaf.fingerprint(hashes_mod.SHA256())
+        return _walk(leaf, 0, frozenset({leaf_fp}))
+
     def _verify_cert_chain_and_validity(
         self,
         cert: Any,
+        intermediates: Sequence[Any],
         x509_mod: Any,
+        hashes_mod: Any,
         *,
         from_proxy: bool,
     ) -> None:
         now = datetime.now(UTC)
-        not_before = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before.replace(tzinfo=UTC)
-        not_after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=UTC)
+        not_before, not_after = self._cert_validity_window(cert)
         if now < not_before or now > not_after:
             raise MCPAuthError("Client X.509 certificate is expired or not yet valid", status_code=401)
+
+        self._validate_leaf_extensions(cert, x509_mod)
 
         ca_certs = self._ensure_ca_loaded(x509_mod)
         must_verify_ca = bool(ca_certs) or (from_proxy and self.config.verify_proxy_cert_chain)
@@ -174,39 +333,39 @@ class MTLSClientCertValidator:
                 status_code=401,
             )
 
-        from cryptography.x509.oid import ExtensionOID
-
-        verified = False
-        for ca in ca_certs:
-            ca_nb = getattr(ca, "not_valid_before_utc", None) or ca.not_valid_before.replace(tzinfo=UTC)
-            ca_na = getattr(ca, "not_valid_after_utc", None) or ca.not_valid_after.replace(tzinfo=UTC)
-            if now < ca_nb or now > ca_na:
-                continue
-            try:
-                bc_ext = ca.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
-                if not bc_ext.ca:
-                    continue
-            except Exception:
-                pass
-            try:
-                cert.verify_directly_issued_by(ca)
-                verified = True
-                break
-            except Exception:
-                continue
-        if not verified:
+        if not self._verify_chain_to_roots(
+            cert,
+            intermediates,
+            ca_certs,
+            now=now,
+            x509_mod=x509_mod,
+            hashes_mod=hashes_mod,
+        ):
             raise MCPAuthError(
-                "Client X.509 certificate failed CA signature verification",
+                "Client X.509 certificate failed CA chain verification",
                 status_code=401,
             )
+
+    @staticmethod
+    def _load_certs_from_raw(raw_item: Any, x509_mod: Any) -> list[Any]:
+        if isinstance(raw_item, bytes) and raw_item:
+            if b"-----BEGIN CERTIFICATE-----" in raw_item:
+                return list(x509_mod.load_pem_x509_certificates(raw_item))
+            return [x509_mod.load_der_x509_certificate(raw_item)]
+        if isinstance(raw_item, str) and raw_item.strip():
+            blocks = _extract_pem_blocks_from_header(raw_item)
+            if blocks:
+                return list(x509_mod.load_pem_x509_certificates("".join(blocks).encode("utf-8")))
+            return list(x509_mod.load_pem_x509_certificates(raw_item.encode("utf-8")))
+        return []
 
     def _extract_cert_from_scope(
         self,
         scope: Mapping[str, Any],
         headers: Mapping[str, str],
         x509_mod: Any,
-    ) -> tuple[Any, bool]:
-        """Извлечь сертификат X.509 и признак ``from_proxy`` из ASGI scope или заголовков прокси."""
+    ) -> tuple[Any, list[Any], bool]:
+        """Извлечь клиентский X.509 сертификат, список intermediate CA и ``from_proxy``."""
         # 1. Прямое извлечение из ASGI TLS extension / peer DER/PEM
         extensions = scope.get("extensions")
         if isinstance(extensions, Mapping):
@@ -214,45 +373,53 @@ class MTLSClientCertValidator:
             if isinstance(tls_ext, Mapping):
                 chain = tls_ext.get("client_cert_chain")
                 if isinstance(chain, Sequence) and not isinstance(chain, str | bytes) and chain:
-                    leaf = chain[0]
-                    if isinstance(leaf, bytes):
-                        try:
-                            return x509_mod.load_pem_x509_certificate(leaf), False
-                        except ValueError:
-                            return x509_mod.load_der_x509_certificate(leaf), False
-                    if isinstance(leaf, str):
-                        return x509_mod.load_pem_x509_certificate(leaf.encode("utf-8")), False
+                    parsed_chain: list[Any] = []
+                    for item in chain:
+                        parsed_chain.extend(self._load_certs_from_raw(item, x509_mod))
+                    if parsed_chain:
+                        return parsed_chain[0], parsed_chain[1:], False
 
         raw_der = scope.get("client_cert_der")
         if isinstance(raw_der, bytes) and raw_der:
-            return x509_mod.load_der_x509_certificate(raw_der), False
+            parsed = self._load_certs_from_raw(raw_der, x509_mod)
+            if parsed:
+                return parsed[0], parsed[1:], False
 
         raw_pem = scope.get("client_cert_pem")
         if isinstance(raw_pem, str) and raw_pem.strip():
-            return x509_mod.load_pem_x509_certificate(raw_pem.encode("utf-8")), False
+            parsed = self._load_certs_from_raw(raw_pem, x509_mod)
+            if parsed:
+                return parsed[0], parsed[1:], False
 
         # 2. Извлечение из заголовков только если запрос пришёл от доверенного прокси
         client_tuple = scope.get("client")
         client_ip = str(client_tuple[0]) if isinstance(client_tuple, tuple | list) and client_tuple else None
         if not self._is_trusted_proxy(client_ip):
-            return None, False
+            return None, [], False
 
         lower_headers = {k.lower(): v for k, v in headers.items()}
         for hdr_name in self.config.client_cert_pem_headers:
             hdr_val = lower_headers.get(hdr_name.lower())
             if not hdr_val:
                 continue
+            pem_blocks: list[str] = []
             if hdr_name.lower() == "x-forwarded-client-cert":
                 xfcc = _parse_xfcc_header(hdr_val)
-                cert_field = xfcc.get("Cert")
-                if cert_field:
-                    pem = _normalize_pem_from_header(cert_field)
-                    if pem:
-                        return x509_mod.load_pem_x509_certificate(pem.encode("utf-8")), True
-            pem = _normalize_pem_from_header(hdr_val)
-            if pem:
-                return x509_mod.load_pem_x509_certificate(pem.encode("utf-8")), True
-        return None, True
+                leaf_blocks = _extract_pem_blocks_from_header(xfcc.get("Cert", ""))
+                if leaf_blocks:
+                    pem_blocks.extend(leaf_blocks)
+                    chain_raw = xfcc.get("Chain", "")
+                    if chain_raw:
+                        pem_blocks.extend(_extract_pem_blocks_from_header(chain_raw))
+            else:
+                pem_blocks = _extract_pem_blocks_from_header(hdr_val)
+            if pem_blocks:
+                parsed = list(
+                    x509_mod.load_pem_x509_certificates("".join(pem_blocks).encode("utf-8"))
+                )
+                if parsed:
+                    return parsed[0], parsed[1:], True
+        return None, [], True
 
     def validate_scope(
         self,
@@ -265,14 +432,20 @@ class MTLSClientCertValidator:
         """Проверить клиентский X.509 сертификат из TLS/доверенного прокси и вернуть ``CallerIdentity``."""
         _, x509_mod, hashes_mod = _require_jwt_crypto()
         try:
-            cert, from_proxy = self._extract_cert_from_scope(scope, headers, x509_mod)
+            cert, intermediates, from_proxy = self._extract_cert_from_scope(scope, headers, x509_mod)
         except Exception as exc:
             raise MCPAuthError(f"Invalid client X.509 certificate payload: {exc}", status_code=401) from exc
 
         if cert is None:
             raise MCPAuthError("Client mTLS certificate is required", status_code=401)
 
-        self._verify_cert_chain_and_validity(cert, x509_mod, from_proxy=from_proxy)
+        self._verify_cert_chain_and_validity(
+            cert,
+            intermediates,
+            x509_mod,
+            hashes_mod,
+            from_proxy=from_proxy,
+        )
 
         from cryptography.x509.oid import ExtensionOID, NameOID
 

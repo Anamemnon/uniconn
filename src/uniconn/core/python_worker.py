@@ -741,6 +741,12 @@ class RemotePythonWorker:
                 "args": args,
                 "kwargs": kwargs,
             },
+            metadata={
+                "action_type": "python_execution",
+                "python_source": source,
+                "callable_name": func_name,
+                "is_expr": is_expr,
+            },
         )
         ret_holder: list[Any] = [None]
 

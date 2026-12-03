@@ -1224,7 +1224,10 @@ def register_mcp_commands(app: Any, console: Any, renderer: CLIOutputRenderer) -
             str | None,
             Parameter(
                 name=["--trusted-proxy-cidrs"],
-                help="Comma-separated CIDRs of reverse proxies trusted to pass client certificate headers",
+                help=(
+                    "Comma-separated CIDRs of trusted TLS-terminating reverse proxies "
+                    "passing client cert headers (required for Uvicorn mTLS)"
+                ),
             ),
         ] = None,
         tenant_inventory: Annotated[

@@ -55,9 +55,38 @@ _FORBIDDEN_DYNAMIC_URI_OPTIONS: frozenset[str] = frozenset(
         "cassette",
         "socket",
         "socks_proxy",
+        "use_agent",
+        "agent_path",
+        "pipe",
+        "libvirt_uri",
+        "backend",
+        "client_cert",
+        "client_key",
+        "client_keys",
+        "ca_cert",
+        "proxy",
+        "agent_forwarding",
+        "forward_agent",
     }
 )
-_FORBIDDEN_DYNAMIC_URI_TRANSPORTS: frozenset[str] = frozenset({"local", "replay", "serial", "uart"})
+_DYNAMIC_URI_BOOL_VALUES: frozenset[str] = frozenset({"true", "false", "1", "0", "yes", "no", "on", "off"})
+ALLOWED_DYNAMIC_URI_TRANSPORTS: frozenset[str] = frozenset(
+    {
+        "ssh",
+        "winrm",
+        "wsman",
+        "telnet",
+        "netconf",
+        "restconf",
+        "gnmi",
+        "ipmi",
+        "redfish",
+        "pve",
+    }
+)
+_FORBIDDEN_DYNAMIC_URI_TRANSPORTS: frozenset[str] = frozenset(
+    {"local", "replay", "serial", "uart", "qga", "qemu-ga"}
+)
 _SCHEME_REF_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*)://")
 
 
@@ -431,13 +460,27 @@ class MCPHostRegistry:
                 raise PermissionError(
                     "Dynamic MCP URIs cannot reference controller secrets via env:// or file://"
                 )
-            if cfg.transport in _FORBIDDEN_DYNAMIC_URI_TRANSPORTS:
+            if (
+                cfg.transport in _FORBIDDEN_DYNAMIC_URI_TRANSPORTS
+                or cfg.transport not in ALLOWED_DYNAMIC_URI_TRANSPORTS
+            ):
                 raise PermissionError(
                     f"Dynamic MCP URI transport {cfg.transport!r} is forbidden by security policy"
                 )
-            bad_opts = sorted(
-                k for k in cfg.options if str(k).strip().lower() in _FORBIDDEN_DYNAMIC_URI_OPTIONS
-            )
+            bad_opts: list[str] = []
+            for raw_k, raw_v in cfg.options.items():
+                key_norm = str(raw_k).strip().lower()
+                if (
+                    key_norm in _FORBIDDEN_DYNAMIC_URI_OPTIONS
+                    or key_norm.startswith("_")
+                    or (
+                        key_norm in ("verify_ssl", "verify_tls", "verify")
+                        and not isinstance(raw_v, bool)
+                        and str(raw_v).strip().lower() not in _DYNAMIC_URI_BOOL_VALUES
+                    )
+                ):
+                    bad_opts.append(str(raw_k))
+            bad_opts.sort()
             if cfg.ssh_config is not None and "ssh_config" not in bad_opts:
                 bad_opts.append("ssh_config")
             if cfg.key_file is not None and "key_file" not in bad_opts:
@@ -517,6 +560,17 @@ class MCPHostRegistry:
         is_dynamic = bool(raw.pop("_dynamic_uri", False))
         if is_dynamic and isinstance(raw.get("uri"), str):
             cfg = URIParser.parse(str(raw["uri"]), resolve_secrets=False)
+            if cfg.transport in ("ssh", "netconf"):
+                cfg = cfg.model_copy(
+                    update={
+                        "ssh_config": False,
+                        "options": {
+                            **cfg.options,
+                            "use_agent": False,
+                            "ssh_config": False,
+                        },
+                    }
+                )
             conn = Connection.from_config(
                 cfg,
                 dry_run=eff_dry_run,
@@ -580,6 +634,7 @@ class MCPHostRegistry:
 
 
 __all__ = [
+    "ALLOWED_DYNAMIC_URI_TRANSPORTS",
     "MCPHostRegistry",
     "mask_uri_secrets",
 ]

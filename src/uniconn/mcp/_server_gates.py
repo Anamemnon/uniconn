@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from .._logging import SecretMaskingFilter
@@ -291,6 +291,73 @@ class MCPServerGatesMixin:
                 remediation_hint=eval_res.remediation_hint,
             )
         return auth_ctx, eval_res
+
+    async def _enforce_read_inspection_policy(
+        self,
+        entries: Sequence[MCPHostEntry],
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        action_type: str = "read",
+        risk_tier: ActionRiskTier = ActionRiskTier.TIER_0_SAFE,
+        risk_reasons: Sequence[str] | None = None,
+        path: str | None = None,
+        parameters: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Проверить политики для read/inspection-операций по каждому хосту (и HITL при необходимости)."""
+        raw_agent_id = arguments.get("agent_id")
+        raw_role = arguments.get("role")
+        agent_id = str(raw_agent_id) if raw_agent_id else None
+        role = str(raw_role) if raw_role else None
+        base_reasons = (
+            tuple(risk_reasons)
+            if risk_reasons is not None
+            else (f"Read-only host inspection ({tool_name})",)
+        )
+
+        approval_entry: MCPHostEntry | None = None
+        approval_reasons: list[str] = []
+        for entry in entries:
+            _, policy_eval = await self._evaluate_policy_gate(
+                entry=entry,
+                tool_name=tool_name,
+                action_type=action_type,
+                risk_tier=risk_tier,
+                risk_reasons=base_reasons,
+                path=path,
+                agent_id=agent_id,
+                role=role,
+                enforce_deny=True,
+            )
+            if policy_eval.decision == PolicyDecision.REQUIRE_APPROVAL:
+                if approval_entry is None:
+                    approval_entry = entry
+                approval_reasons = self._merge_reasons(approval_reasons, policy_eval.reasons)
+
+        if approval_entry is not None:
+            approval_id = arguments.get("approval_id")
+            wait_for_appr = bool(
+                arguments.get("wait_for_approval", self.policy.hitl.wait_for_approval)
+            )
+            target_label = (
+                entries[0].name if len(entries) == 1 else ",".join(e.name for e in entries)
+            )
+            merged_reasons = self._merge_reasons(base_reasons, approval_reasons)
+            _, pending_payload = await self._resolve_hitl_gate(
+                entry=approval_entry,
+                target_host=target_label,
+                tool_name=tool_name,
+                risk_tier=risk_tier,
+                risk_reasons=tuple(merged_reasons),
+                requires_approval=True,
+                approval_id=str(approval_id) if approval_id is not None else None,
+                wait_for_approval=wait_for_appr,
+                parameters=dict(parameters or {}),
+                agent_id=agent_id,
+            )
+            if pending_payload is not None:
+                return pending_payload
+        return None
 
     async def _resolve_hitl_gate(
         self,

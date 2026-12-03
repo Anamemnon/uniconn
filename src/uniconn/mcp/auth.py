@@ -162,6 +162,8 @@ class MCPAuthenticator:
             scopes=jwt_identity.scopes,
             cert_thumbprint_sha256=cert_identity.cert_thumbprint_sha256,
             verified=True,
+            token_expires_at=jwt_identity.token_expires_at,
+            enforce_token_expiry=jwt_identity.enforce_token_expiry,
             claims=jwt_identity.claims,
         )
 

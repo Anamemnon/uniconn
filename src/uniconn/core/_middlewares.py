@@ -1003,7 +1003,7 @@ class RetryMiddleware:
                         attempt=attempt_num,
                         max_attempts=max_attempts,
                         error_type=type(retry_exc).__name__,
-                        error=str(retry_exc),
+                        error="***REDACTED***" if request.sensitive else str(retry_exc),
                         sensitive=request.sensitive,
                     )
                     otel_span = request.metadata.get("otel_span")
@@ -1029,12 +1029,16 @@ class RetryMiddleware:
                             builtins.TimeoutError,
                             RuntimeError,
                         ) as disc_exc:
+                            redacted_disc = (
+                                "***REDACTED***" if request.sensitive else str(disc_exc)
+                            )
                             log_event(
                                 self._conn.logger,
                                 logging.DEBUG,
                                 "command.retry_disconnect_failed",
-                                f"Disconnect before retry failed: {disc_exc}",
-                                error=str(disc_exc),
+                                f"Disconnect before retry failed: {redacted_disc}",
+                                error=redacted_disc,
+                                sensitive=request.sensitive,
                             )
                     raise
 

@@ -151,6 +151,15 @@ class NetconfTransport(BaseTransport):
                         raw_kh,
                         host=self.config.host,
                     )
+                if "agent_path" in opts and opts["agent_path"] is not None:
+                    connect_kwargs["agent_path"] = str(opts["agent_path"])
+                elif "use_agent" in opts:
+                    use_agent_opt = opts["use_agent"]
+                    if use_agent_opt is False or (
+                        use_agent_opt is not None
+                        and str(use_agent_opt).strip().lower() in ("false", "no", "0", "off")
+                    ):
+                        connect_kwargs["agent_path"] = None
 
                 self._ssh_conn = await asyncio.wait_for(
                     asyncssh.connect(**connect_kwargs),

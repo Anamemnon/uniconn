@@ -87,7 +87,11 @@ def _build_test_server_and_app(
         ),
         require_tenant=True,
     )
-    server = MCPServer(registry=reg, auth_config=auth_cfg, http_config=http_config)
+    server = MCPServer(
+        registry=reg,
+        auth_config=auth_cfg,
+        http_config=http_config or MCPHttpConfig(allowed_hosts=("testserver",)),
+    )
     app = server.build_http_app()
     return server, app
 
@@ -208,7 +212,7 @@ async def test_streamable_http_get_sse_push_and_keepalive() -> None:
     token = _sign_token(priv)
     _, app = _build_test_server_and_app(
         pub_pem=pub_pem,
-        http_config=MCPHttpConfig(sse_keepalive_seconds=0.2),
+        http_config=MCPHttpConfig(sse_keepalive_seconds=0.2, allowed_hosts=("testserver",)),
     )
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -268,6 +272,7 @@ async def test_streamable_http_dns_rebinding_size_limit_stateless_and_quotas() -
         pub_pem=pub_pem,
         http_config=MCPHttpConfig(
             host="127.0.0.1",
+            allowed_hosts=("testserver",),
             allowed_origins=("https://trusted.corp.internal",),
             max_request_bytes=1024,
             max_sessions_per_tenant=1,
@@ -337,7 +342,7 @@ async def test_streamable_http_dns_rebinding_size_limit_stateless_and_quotas() -
     # 2. Stateless mode works without Mcp-Session-Id; GET/DELETE return 405
     _, stateless_app = _build_test_server_and_app(
         pub_pem=pub_pem,
-        http_config=MCPHttpConfig(stateless_mode=True),
+        http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)),
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=stateless_app),
@@ -399,7 +404,10 @@ async def test_session_cert_thumbprint_binding_global_cap_full_queue_close_and_p
     # Unsupported client protocolVersion negotiates to latest supported version ("2025-03-26")
     priv, pub_pem = _generate_rsa_pair()
     token = _sign_token(priv)
-    _, app = _build_test_server_and_app(pub_pem=pub_pem, http_config=MCPHttpConfig(sse_keepalive_seconds=0.15))
+    _, app = _build_test_server_and_app(
+        pub_pem=pub_pem,
+        http_config=MCPHttpConfig(sse_keepalive_seconds=0.15, allowed_hosts=("testserver",)),
+    )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
         init_resp = await client.post(
             "/mcp",
@@ -450,43 +458,41 @@ async def test_session_cert_thumbprint_binding_global_cap_full_queue_close_and_p
 
 
 @pytest.mark.asyncio
-async def test_uvicorn_peer_cert_h11_protocol_injects_scope_and_chunked_body_limit() -> None:
-    """Проверка _PeerCertH11Protocol (инжекция peer DER в ASGI scope) и лимита chunked-тела (413)."""
-    from unittest.mock import MagicMock
+async def test_mtls_fail_closed_without_trusted_proxy_and_chunked_body_limit() -> None:
+    """S-05: mTLS в serve_mcp_http без trusted_proxy_cidrs падает fail-closed, без сертификата 401, chunked > max -> 413."""
+    from uniconn.exceptions import ConfigurationError
+    from uniconn.mcp import MTLSConfig, serve_mcp_http
 
-    import uvicorn
-    from uvicorn.server import ServerState
+    # 1. serve_mcp_http() fail-closed when mode is 'mtls'/'both' without trusted_proxy_cidrs
+    reg = MCPHostRegistry.from_dict({"hosts": {"h1": {"transport": "local", "tenant": "acme"}}})
+    mtls_cfg = MTLSConfig(ca_cert_pem="placeholder")
+    srv_mtls = MCPServer(registry=reg, auth_config=MCPAuthConfig(mode="mtls", mtls=mtls_cfg))
+    with pytest.raises(ConfigurationError, match="trusted_proxy_cidrs"):
+        await serve_mcp_http(
+            srv_mtls,
+            auth_config=MCPAuthConfig(mode="mtls", mtls=mtls_cfg),
+            http_config=MCPHttpConfig(),
+        )
 
-    from uniconn.mcp.http_transport import _build_peer_cert_h11_protocol
+    # 2. HTTP app in mTLS mode rejects request without certificate with 401
+    mtls_app = srv_mtls.build_http_app()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=mtls_app),
+        base_url="http://127.0.0.1",
+    ) as client:
+        unauth = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        assert unauth.status_code == 401
 
-    # 1. Verify _PeerCertH11Protocol captures peer DER on connection_made and injects into scope setter
-    proto_cls = _build_peer_cert_h11_protocol()
-    uv_cfg = uvicorn.Config(app=lambda scope, receive, send: None, host="127.0.0.1", port=0)
-    proto = proto_cls(config=uv_cfg, server_state=ServerState(), app_state={})
-
-    fake_der = b"\x30\x82\x01\x0aFAKE-DER-BYTES"
-    fake_ssl = MagicMock()
-    fake_ssl.getpeercert.return_value = fake_der
-    extra_map: dict[str, Any] = {
-        "ssl_object": fake_ssl,
-        "peername": ("127.0.0.1", 54321),
-        "sockname": ("127.0.0.1", 8443),
-        "socket": None,
-    }
-    fake_transport = MagicMock()
-    fake_transport.get_extra_info.side_effect = lambda key, default=None: extra_map.get(key, default)
-    proto.connection_made(fake_transport)
-    sample_scope: dict[str, Any] = {"type": "http", "path": "/mcp"}
-    proto.scope = sample_scope
-    assert sample_scope["client_cert_der"] == fake_der
-    assert sample_scope["extensions"]["tls"]["client_cert_chain"] == (fake_der,)
-
-    # 2. Chunked request body without Content-Length exceeding max_request_bytes -> 413
+    # 3. Chunked request body without Content-Length exceeding max_request_bytes -> 413
     priv, pub_pem = _generate_rsa_pair()
     token = _sign_token(priv)
     _, app = _build_test_server_and_app(
         pub_pem=pub_pem,
-        http_config=MCPHttpConfig(max_request_bytes=1024, stateless_mode=True),
+        http_config=MCPHttpConfig(
+            max_request_bytes=1024,
+            stateless_mode=True,
+            allowed_hosts=("testserver",),
+        ),
     )
 
     async def _chunked_body() -> Any:
@@ -501,5 +507,178 @@ async def test_uvicorn_peer_cert_h11_protocol_injects_scope_and_chunked_body_lim
         )
         assert resp.status_code == 413
         assert resp.json()["error"] == "payload_too_large"
+
+
+@pytest.mark.asyncio
+async def test_loopback_rejects_testserver_and_test_hosts_by_default() -> None:
+    """S-05: _LOOPBACK_HOSTS не разрешает Host: testserver / test без явного allowed_hosts."""
+    priv, pub_pem = _generate_rsa_pair()
+    token = _sign_token(priv)
+    reg = MCPHostRegistry.from_dict(
+        {"hosts": {"acme-web-01": {"transport": "local", "tenant": "acme"}}}
+    )
+    auth_cfg = MCPAuthConfig(
+        mode="oauth2",
+        oauth2=OAuth2OIDCConfig(
+            issuer="https://idp.example.com",
+            audience="https://mcp.example.com/mcp",
+            static_public_key_pem=pub_pem,
+        ),
+    )
+    # Явный дефолтный MCPHttpConfig() без allowed_hosts
+    server = MCPServer(registry=reg, auth_config=auth_cfg, http_config=MCPHttpConfig(stateless_mode=True))
+    app = server.build_http_app()
+
+    for bad_host in ("testserver", "test", "testserver:8080"):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=f"http://{bad_host}",
+        ) as client:
+            resp = await client.post(
+                "/mcp",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert resp.status_code == 403
+            assert resp.json()["error"] == "forbidden_origin"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1:8080",
+    ) as client:
+        ok = await client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        )
+        assert ok.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_closes_when_jwt_expires_and_updates_on_refresh() -> None:
+    """S-05: SSE-поток закрывается при истечении token_expires_at, а новый JWT в POST продлевает его."""
+    priv, pub_pem = _generate_rsa_pair()
+    short_tok = _sign_token(priv, exp_delta_seconds=1)
+    reg = MCPHostRegistry.from_dict(
+        {"hosts": {"acme-web-01": {"transport": "local", "tenant": "acme"}}}
+    )
+    auth_cfg = MCPAuthConfig(
+        mode="oauth2",
+        oauth2=OAuth2OIDCConfig(
+            issuer="https://idp.example.com",
+            audience="https://mcp.example.com/mcp",
+            static_public_key_pem=pub_pem,
+            leeway_seconds=0.0,
+        ),
+        require_tenant=True,
+    )
+    server = MCPServer(
+        registry=reg,
+        auth_config=auth_cfg,
+        http_config=MCPHttpConfig(
+            sse_keepalive_seconds=0.15,
+            allowed_hosts=("testserver",),
+        ),
+    )
+    app = server.build_http_app()
+
+    # 1. Истечение реального JWT во время активного SSE-стрима закрывает поток автоматически
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        init_resp = await client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {short_tok}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+        )
+        assert init_resp.status_code == 200
+        sid = init_resp.headers["Mcp-Session-Id"]
+        sess = app.state.session_manager._sessions[sid]
+        assert sess.token_expires_at is not None
+
+        sse_lines: list[str] = []
+        async with client.stream(
+            "GET",
+            "/mcp",
+            headers={
+                "Authorization": f"Bearer {short_tok}",
+                "Accept": "text/event-stream",
+                "Mcp-Session-Id": sid,
+            },
+        ) as sse_resp:
+            assert sse_resp.status_code == 200
+            async for line in sse_resp.aiter_lines():
+                sse_lines.append(line)
+        assert ": connected" in sse_lines
+        assert sid not in app.state.session_manager._sessions
+
+        # 2. Обновлённый JWT через POST /mcp обновляет session.token_expires_at
+        fresh_tok = _sign_token(priv, exp_delta_seconds=10)
+        init2 = await client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {fresh_tok}"},
+            json={"jsonrpc": "2.0", "id": 2, "method": "initialize"},
+        )
+        assert init2.status_code == 200
+        sid2 = init2.headers["Mcp-Session-Id"]
+        old_exp = app.state.session_manager._sessions[sid2].token_expires_at
+        assert old_exp is not None
+        longer_tok = _sign_token(priv, exp_delta_seconds=600)
+        refresh_resp = await client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {longer_tok}", "Mcp-Session-Id": sid2},
+            json={"jsonrpc": "2.0", "id": 3, "method": "ping"},
+        )
+        assert refresh_resp.status_code == 200
+        new_exp = app.state.session_manager._sessions[sid2].token_expires_at
+        assert new_exp is not None and new_exp > old_exp + 100.0
+
+        # 3. publish_event отказывает в доставке и закрывает сессию при истёкшем JWT
+        delivered = app.state.session_manager.publish_event(
+            sid2,
+            {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"},
+            now_epoch=new_exp + 10.0,
+        )
+        assert delivered == 0
+        assert sid2 not in app.state.session_manager._sessions
+
+    # 4. При verify_exp=False старый claim 'exp' не закрывает сессию преждевременно
+    noexp_srv = MCPServer(
+        registry=reg,
+        auth_config=MCPAuthConfig(
+            mode="oauth2",
+            oauth2=OAuth2OIDCConfig(
+                issuer="https://idp.example.com",
+                audience="https://mcp.example.com/mcp",
+                static_public_key_pem=pub_pem,
+                verify_exp=False,
+            ),
+            require_tenant=True,
+        ),
+        http_config=MCPHttpConfig(allowed_hosts=("testserver",)),
+    )
+    noexp_app = noexp_srv.build_http_app()
+    expired_tok = _sign_token(priv, exp_delta_seconds=-3600)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=noexp_app),
+        base_url="http://testserver",
+    ) as client:
+        init_noexp = await client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {expired_tok}"},
+            json={"jsonrpc": "2.0", "id": 10, "method": "initialize"},
+        )
+        assert init_noexp.status_code == 200
+        sid_noexp = init_noexp.headers["Mcp-Session-Id"]
+        assert noexp_app.state.session_manager._sessions[sid_noexp].token_expires_at is None
+        ping_noexp = await client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {expired_tok}", "Mcp-Session-Id": sid_noexp},
+            json={"jsonrpc": "2.0", "id": 11, "method": "ping"},
+        )
+        assert ping_noexp.status_code == 200
+
+
 
 

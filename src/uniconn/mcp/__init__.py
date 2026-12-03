@@ -56,7 +56,7 @@ from .models import (
     MCPToolDefinition,
     RiskAssessment,
 )
-from .registry import MCPHostRegistry, mask_uri_secrets
+from .registry import ALLOWED_DYNAMIC_URI_TRANSPORTS, MCPHostRegistry, mask_uri_secrets
 from .server import SUPPORTED_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, MCPServer
 from .sessions import (
     MCPSession,
@@ -77,6 +77,7 @@ from .storage import (
 )
 
 __all__ = [
+    "ALLOWED_DYNAMIC_URI_TRANSPORTS",
     "CHECKPOINT_TOKEN_PREFIX",
     "DEFAULT_APPROVAL_STORE_PATH",
     "DEFAULT_STATE_DB_PATH",

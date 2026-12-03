@@ -63,6 +63,8 @@ class CallerIdentity(BaseModel):
     session_id: str | None = None
     cert_thumbprint_sha256: str | None = None
     verified: bool = False
+    token_expires_at: float | None = Field(default=None, repr=False, exclude=True)
+    enforce_token_expiry: bool = Field(default=True, repr=False, exclude=True)
     claims: dict[str, Any] = Field(default_factory=dict, repr=False, exclude=True)
 
     def to_public_dict(self) -> dict[str, Any]:

@@ -49,27 +49,39 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
         reg = self._active_registry()
         entries = reg.resolve_targets(raw_targets)
 
+        pending_payload = await self._enforce_read_inspection_policy(
+            entries,
+            tool_name="uniconn_ping",
+            arguments=arguments,
+            parameters={"targets": [e.name for e in entries]},
+        )
+        if pending_payload is not None:
+            return pending_payload
+
+        sem = asyncio.Semaphore(self.policy.max_concurrent_hosts)
+
         async def _ping_one(entry: MCPHostEntry) -> tuple[str, dict[str, Any]]:
-            try:
-                async with reg.create_connection(entry) as conn:
-                    ping_res = await conn.ping(timeout=timeout)
+            async with sem:
+                try:
+                    async with reg.create_connection(entry) as conn:
+                        ping_res = await conn.ping(timeout=timeout)
+                        return entry.name, {
+                            "alive": ping_res.alive,
+                            "reachable": ping_res.alive,
+                            "latency_ms": round(ping_res.latency_ms, 3),
+                            "transport": ping_res.transport,
+                            "error": SecretMaskingFilter._mask_string(ping_res.error)
+                            if ping_res.error
+                            else None,
+                        }
+                except Exception as exc:
                     return entry.name, {
-                        "alive": ping_res.alive,
-                        "reachable": ping_res.alive,
-                        "latency_ms": round(ping_res.latency_ms, 3),
-                        "transport": ping_res.transport,
-                        "error": SecretMaskingFilter._mask_string(ping_res.error)
-                        if ping_res.error
-                        else None,
+                        "alive": False,
+                        "reachable": False,
+                        "latency_ms": 0.0,
+                        "transport": entry.transport,
+                        "error": SecretMaskingFilter._mask_string(str(exc)),
                     }
-            except Exception as exc:
-                return entry.name, {
-                    "alive": False,
-                    "reachable": False,
-                    "latency_ms": 0.0,
-                    "transport": entry.transport,
-                    "error": SecretMaskingFilter._mask_string(str(exc)),
-                }
 
         pairs = await asyncio.gather(*(_ping_one(e) for e in entries))
         return {"results": dict(pairs)}
@@ -212,7 +224,17 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
         timeout = float(arguments.get("timeout", 15.0))
 
         reg = self._active_registry()
-        async with reg.create_connection(target) as conn:
+        entry = reg.get_entry(target)
+        pending_payload = await self._enforce_read_inspection_policy(
+            [entry],
+            tool_name="uniconn_gather_facts",
+            arguments=arguments,
+            parameters={"target": entry.name},
+        )
+        if pending_payload is not None:
+            return pending_payload
+
+        async with reg.create_connection(entry) as conn:
             facts = await conn.gather_facts(refresh=True, timeout=timeout)
             return {
                 "target": target,
@@ -230,8 +252,19 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
         if len(entries) < 2:
             raise ValueError("uniconn_diff_facts requires at least 2 target hosts to compare")
 
+        pending_payload = await self._enforce_read_inspection_policy(
+            entries,
+            tool_name="uniconn_diff_facts",
+            arguments=arguments,
+            parameters={"targets": [e.name for e in entries]},
+        )
+        if pending_payload is not None:
+            return pending_payload
+
+        sem = asyncio.Semaphore(self.policy.max_concurrent_hosts)
+
         async def _gather_one(entry: MCPHostEntry) -> tuple[str, HostFacts]:
-            async with reg.create_connection(entry) as conn:
+            async with sem, reg.create_connection(entry) as conn:
                 return entry.name, await conn.gather_facts(refresh=True)
 
         gathered_pairs = await asyncio.gather(*(_gather_one(e) for e in entries))

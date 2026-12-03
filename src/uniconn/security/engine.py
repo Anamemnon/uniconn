@@ -20,16 +20,18 @@ from ._policy_rules import (
     PolicyRuleCallable,
     PolicyRuleResult,
     _PolicyTTLCache,
+    classify_python_execution,
     load_declarative_rules,
     rule_least_privilege_system_paths,
     rule_no_forbidden_risk_tier,
     rule_no_obfuscation,
     rule_opaque_complexity_guard,
     rule_prod_maintenance_window_guard,
+    rule_python_execution_guard,
     rule_readonly_role_guard,
     rule_strict_prod_deny_junior,
 )
-from .ast_parser import CommandASTParser
+from .ast_parser import CommandASTParser, ParsedCommandAST
 from .models import (
     AuthContext,
     PolicyDecision,
@@ -60,6 +62,22 @@ class PolicyEngineProtocol(Protocol):
 PolicyEngine = PolicyEngineProtocol
 
 
+_PYTHON_ALLOW_CONDITION_KEYS: frozenset[str] = frozenset(
+    {
+        "action_type",
+        "action.type",
+        "tool_name",
+        "tool_names",
+        "action.tool_name",
+        "callable_name",
+        "callable_names",
+        "action.callable_name",
+        "python_source_regex",
+        "action.python_source_regex",
+    }
+)
+
+
 class EmbeddedPolicyEngine:
     """Встроенный высокопроизводительный движок Policy-as-Code на чистом Python (< 0.1 мс)."""
 
@@ -79,8 +97,10 @@ class EmbeddedPolicyEngine:
             valid = ", ".join(sorted(BUILTIN_POLICY_PRESETS))
             raise ConfigurationError(f"Unknown policy preset {preset!r}. Available presets: {valid}")
         self.preset = preset_key
+        preset_rules = BUILTIN_POLICY_PRESETS[preset_key]
+        self._builtin_rule_count: int = len(preset_rules)
         self._callable_rules: list[PolicyRuleCallable] = [
-            *BUILTIN_POLICY_PRESETS[preset_key],
+            *preset_rules,
             *rules,
         ]
         self._declarative_rules: list[DeclarativePolicyRule] = list(declarative_rules)
@@ -109,13 +129,37 @@ class EmbeddedPolicyEngine:
         reasons: list[str] = []
         final_decision = PolicyDecision.ALLOW
 
-        all_results: list[PolicyRuleResult] = []
-        for fn in self._callable_rules:
+        builtin_results: list[PolicyRuleResult] = []
+        for fn in self._callable_rules[: self._builtin_rule_count]:
             if res := fn(context):
-                all_results.append(res)
+                builtin_results.append(res)
+
+        custom_results: list[PolicyRuleResult] = []
+        python_explicitly_allowed = False
+        is_python_exec = context.action.type == "python_execution"
+
+        for fn in self._callable_rules[self._builtin_rule_count :]:
+            if res := fn(context):
+                custom_results.append(res)
+                if is_python_exec and res.decision == PolicyDecision.ALLOW:
+                    python_explicitly_allowed = True
+
         for dec_rule in self._declarative_rules:
             if res := dec_rule.evaluate(context):
-                all_results.append(res)
+                custom_results.append(res)
+                if (
+                    is_python_exec
+                    and res.decision == PolicyDecision.ALLOW
+                    and bool(dec_rule.when and (dec_rule.when.keys() & _PYTHON_ALLOW_CONDITION_KEYS))
+                ):
+                    python_explicitly_allowed = True
+
+        if python_explicitly_allowed:
+            builtin_results = [
+                r for r in builtin_results if r.rule_id != "python_execution_guard"
+            ]
+
+        all_results = [*builtin_results, *custom_results]
 
         explicit_allow = False
         for r in all_results:
@@ -287,6 +331,7 @@ class PolicyGuardrailMiddleware:
             return await call_next(request)
 
         from ..mcp.hitl import ActionRiskClassifier
+        from ..mcp.models import ActionRiskTier
 
         opts: Mapping[str, Any] = self._conn.config.options if self._conn is not None else {}
         host = (
@@ -312,18 +357,42 @@ class PolicyGuardrailMiddleware:
             or opt_is_prod
         )
 
-        ast = CommandASTParser.parse(
-            request.command,
-            sudo=request.sudo,
-            max_depth=self._config.max_ast_depth,
-            max_pipeline_length=self._config.max_pipeline_length,
-        )
-        assessment = ActionRiskClassifier.classify_command(
-            request.command,
-            sudo=request.sudo,
-            is_production=is_prod,
-            _preparsed_ast=ast,
-        )
+        action_type = str(request.metadata.get("action_type") or "command_execution")
+        py_source_raw = request.metadata.get("python_source")
+        py_source = str(py_source_raw) if py_source_raw is not None else None
+        py_name_raw = request.metadata.get("callable_name")
+        py_name = str(py_name_raw) if py_name_raw is not None else None
+
+        if action_type == "python_execution":
+            ast = ParsedCommandAST(
+                raw_command=request.command,
+                executables=("run_python",),
+                parser_backend="python-ast",
+            )
+            risk_tier_val, risk_reasons = classify_python_execution(
+                py_source,
+                py_name,
+                is_production=is_prod,
+            )
+            risk_tier_enum = ActionRiskTier(risk_tier_val)
+            eff_tool_name = "conn.run_python"
+        else:
+            ast = CommandASTParser.parse(
+                request.command,
+                sudo=request.sudo,
+                max_depth=self._config.max_ast_depth,
+                max_pipeline_length=self._config.max_pipeline_length,
+            )
+            assessment = ActionRiskClassifier.classify_command(
+                request.command,
+                sudo=request.sudo,
+                is_production=is_prod,
+                _preparsed_ast=ast,
+            )
+            risk_tier_enum = assessment.risk_tier
+            risk_tier_val = risk_tier_enum.value
+            risk_reasons = assessment.reasons
+            eff_tool_name = "conn.run"
 
         req_role = str(request.metadata.get("role") or opts.get("role") or self.role)
         req_agent = str(request.metadata.get("agent_id") or opts.get("agent_id") or self.agent_id or "uniconn-agent")
@@ -335,12 +404,14 @@ class PolicyGuardrailMiddleware:
         auth_ctx = build_auth_context(
             command=request.command,
             ast=ast,
-            action_type="command_execution",
-            tool_name="conn.run",
+            action_type=action_type,
+            tool_name=eff_tool_name,
             sudo=request.sudo,
             dry_run=request.dry_run,
-            risk_tier=assessment.risk_tier.value,
-            risk_reasons=assessment.reasons,
+            risk_tier=risk_tier_val,
+            risk_reasons=risk_reasons,
+            python_source=py_source,
+            callable_name=py_name,
             host=host,
             transport=transport_name,
             environment="production" if is_prod and not eff_env else (str(eff_env) if eff_env else None),
@@ -378,7 +449,7 @@ class PolicyGuardrailMiddleware:
             if self._conn is not None
             else request.transport_kwargs.get("cwd")
         )
-        combined_reasons = tuple(dict.fromkeys([*assessment.reasons, *eval_res.reasons]))
+        combined_reasons = tuple(dict.fromkeys([*risk_reasons, *eval_res.reasons]))
         return await enforce_pipeline_hitl(
             request,
             call_next,
@@ -386,7 +457,7 @@ class PolicyGuardrailMiddleware:
             host=host,
             cwd=cwd,
             requires_approval=True,
-            risk_tier=assessment.risk_tier,
+            risk_tier=risk_tier_enum,
             risk_reasons=combined_reasons,
             agent_id=req_agent,
             reason_suffix=f"reasons={'; '.join(eval_res.reasons)}",
@@ -405,6 +476,7 @@ __all__ = [
     "PolicyRule",
     "PolicyRuleCallable",
     "PolicyRuleResult",
+    "classify_python_execution",
     "create_policy_engine",
     "load_declarative_rules",
     "rule_least_privilege_system_paths",
@@ -412,6 +484,7 @@ __all__ = [
     "rule_no_obfuscation",
     "rule_opaque_complexity_guard",
     "rule_prod_maintenance_window_guard",
+    "rule_python_execution_guard",
     "rule_readonly_role_guard",
     "rule_strict_prod_deny_junior",
 ]

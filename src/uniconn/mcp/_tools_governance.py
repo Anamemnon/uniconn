@@ -43,6 +43,19 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             self, entry: MCPHostEntry, path: str, new_content: str
         ) -> tuple[bool, str]: ...
 
+        async def _prepare_write_gates(
+            self,
+            *,
+            entry: MCPHostEntry,
+            path: str,
+            content: str,
+            is_prod: bool,
+            agent_id: str | None,
+            role: str | None,
+            forbidden_context: str,
+            always_inspect_diff: bool = False,
+        ) -> tuple[Any, Any, str | None]: ...
+
     def _cache_fleet_plan(self, plan: FleetChangePlan) -> None:
         """Сохранить ``FleetChangePlan`` в ограниченном tenant-изолированном кэше по ``plan_hash``."""
         cache: dict[tuple[str | None, str], FleetChangePlan] | None = getattr(
@@ -266,24 +279,15 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             if not path or not isinstance(content, str):
                 raise ValueError("Parameters 'path' and 'content' are required when proposing 'uniconn_write_file'")
             atomic = bool(arguments.get("atomic", True))
-            file_exists, diff_str = await self._inspect_remote_file_for_diff(entry, path, content)
-            assessment = ActionRiskClassifier.classify_file_write(
-                path,
-                file_exists=file_exists,
-                is_production=is_prod,
-                policy=self.policy.hitl,
-            )
-            self._assert_not_forbidden(assessment, f"Proposed file write to {path!r}")
-            _, policy_eval = await self._evaluate_policy_gate(
+            assessment, policy_eval, diff_str = await self._prepare_write_gates(
                 entry=entry,
-                tool_name="uniconn_write_file",
-                action_type="file_write",
-                risk_tier=assessment.risk_tier,
-                risk_reasons=assessment.reasons,
                 path=path,
+                content=content,
+                is_prod=is_prod,
                 agent_id=str(agent_id) if agent_id else None,
                 role=str(raw_role) if raw_role else None,
-                enforce_deny=True,
+                forbidden_context=f"Proposed file write to {path!r}",
+                always_inspect_diff=True,
             )
             merged_reasons = self._merge_reasons(assessment.reasons, policy_eval.reasons)
             req = await self.approval_manager.create_request(

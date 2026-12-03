@@ -7,6 +7,7 @@ import asyncio
 import base64
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -189,7 +190,22 @@ class TestSecretScopingAndControllerRCE:
             "local://",
             "replay:///tmp/cassette.json",
             "serial:///dev/ttyUSB0",
+            "uart://COM3",
+            "qga:///var/run/qemu-ga.sock",
+            "qemu-ga://hypervisor/vm1?backend=virsh",
+            "qga://?backend=pipe&pipe=\\\\.\\pipe\\qga-vm1",
             "ssh://ops@10.0.0.1?proxy_command=id",
+            "ssh://ops@10.0.0.1?proxy=bastion.internal",
+            "ssh://ops@10.0.0.1?use_agent=true",
+            "ssh://ops@10.0.0.1?agent_path=/tmp/agent.sock",
+            "ssh://ops@10.0.0.1?client_cert=/root/.ssh/id.cert",
+            "ssh://ops@10.0.0.1?client_key=/root/.ssh/id_rsa",
+            "winrm://ops@10.0.0.1?ca_cert=/etc/ca.pem",
+            "pve://ops@10.0.0.1?verify_ssl=/etc/ca.pem",
+            "gnmi://10.0.0.1?verify_tls=/etc/ca.pem",
+            "ssh://ops@10.0.0.1?client_keys=id_rsa",
+            "ssh://ops@10.0.0.1?agent_forwarding=true",
+            "ssh://ops@10.0.0.1?_adaptive_session_pool=true",
             "ssh://ops@10.0.0.1?password=file:///etc/passwd",
             "ssh://ops:file%3A%2F%2F%2Fetc%2Fpasswd@10.0.0.1",
             "ssh://ops@10.0.0.1?key_file=/root/.ssh/id_rsa",
@@ -199,6 +215,20 @@ class TestSecretScopingAndControllerRCE:
         ):
             with pytest.raises(PermissionError):
                 registry.get_entry(bad_uri)
+
+        # Безопасные сетевые транспорты из whitelist + принудительное отключение use_agent для динамического SSH
+        wsman_entry = registry.get_entry("wsman://admin:pw@10.0.0.2")
+        assert wsman_entry.transport == "wsman"
+        pve_entry = registry.get_entry("pve://ops@10.0.0.3?verify_ssl=false")
+        assert pve_entry.transport == "pve"
+        ssh_conn = registry.create_connection("ssh://ops@10.0.0.1")
+        assert ssh_conn.config.options.get("use_agent") is False
+        assert ssh_conn.config.ssh_config is False
+        assert ssh_conn.config.options.get("ssh_config") is False
+
+        netconf_conn = registry.create_connection("netconf://ops@10.0.0.1")
+        assert netconf_conn.config.options.get("use_agent") is False
+        assert netconf_conn.config.ssh_config is False
 
 
 class TestMCPRBACAndClassifierHardening:
@@ -681,3 +711,152 @@ class TestReliabilityAndBugFixes:
                 create_home=True,
                 system=False,
             )
+
+    @pytest.mark.asyncio
+    async def test_python_worker_policy_guardrails_least_privilege_and_allow_override(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """S-04: RemotePythonWorker.call() передаёт python_source в метаданных и блокируется в strict/least-privilege."""
+        from uniconn import Connection
+        from uniconn.security import EmbeddedPolicyEngine, PolicyGuardrailConfig, PolicyGuardrailMiddleware
+
+        # 1. Без явного allow-правила least-privilege и strict запрещают run_python()
+        for preset in ("least-privilege", "strict"):
+            conn = Connection.local()
+            PolicyGuardrailMiddleware(
+                conn,
+                config=PolicyGuardrailConfig(enabled=True, preset=preset, default_role="operator"),
+            ).attach()
+            async with conn:
+                with pytest.raises(PolicyViolationError, match=r"python_execution_guard|remote Python"):
+                    await conn.run_python(lambda x: x + 1, 41)
+
+        # 2. Декларативное ALLOW-правило разрешает безопасный Python-вызов, а DENY по python_source_regex блокирует os.system
+        rules_file = tmp_path / "py_rules.yaml"
+        rules_file.write_text(
+            "rules:\n"
+            "  - id: allow_operator_python\n"
+            "    decision: ALLOW\n"
+            "    action_type: python_execution\n"
+            "    role: operator\n"
+            "    message: 'Allow audited run_python for operators'\n"
+            "  - id: deny_os_system_in_python\n"
+            "    decision: DENY\n"
+            "    action_type: python_execution\n"
+            "    python_source_regex: 'os\\.system'\n"
+            "    message: 'os.system in run_python is forbidden'\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        cfg = PolicyGuardrailConfig(
+            enabled=True,
+            preset="strict",
+            default_role="operator",
+            rules_path=str(rules_file),
+        )
+        engine = EmbeddedPolicyEngine(preset=cfg.preset, rules_path=cfg.rules_path)
+        conn_allow = Connection.local()
+        captured_meta: list[dict[str, Any]] = []
+
+        class _MetaSpyMiddleware:
+            async def __call__(self, req: CommandRequest, call_next: Any) -> Any:
+                captured_meta.append(dict(req.metadata))
+                return await call_next(req)
+
+        conn_allow.pipeline.insert_middleware(0, _MetaSpyMiddleware())
+        PolicyGuardrailMiddleware(conn_allow, engine=engine, config=cfg).attach()
+
+        async with conn_allow:
+            res = await conn_allow.run_python(lambda x: x * 2, 21)
+            assert res == 42
+            assert captured_meta
+            assert captured_meta[0]["action_type"] == "python_execution"
+            assert "python_source" in captured_meta[0]
+            assert captured_meta[0]["callable_name"] == "<lambda>"
+
+            with pytest.raises(PolicyViolationError, match=r"os\.system"):
+                await conn_allow.run_python("os.system('id')")
+
+    @pytest.mark.asyncio
+    async def test_retry_middleware_redacts_sensitive_error_in_logs(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """S-07: RetryMiddleware маскирует error при request.sensitive=True в логах ретраев."""
+        import logging
+
+        from uniconn import Connection
+        from uniconn.exceptions import ConnectionError as UniconnConnectionError
+
+        conn = Connection.local(retry_attempts=2)
+        conn.transport.run = AsyncMock(  # type: ignore[method-assign]
+            side_effect=UniconnConnectionError("SUPER_SECRET_RETRY_TOKEN_999")
+        )
+        conn.transport.disconnect = AsyncMock(  # type: ignore[method-assign]
+            side_effect=OSError("DISCONNECT_SECRET_TOKEN_888")
+        )
+        conn.transport._connected = True
+
+        with (
+            patch("uniconn.core._middlewares.wait_exponential_jitter", return_value=lambda _rs: 0.0),
+            caplog.at_level(logging.DEBUG, logger="uniconn"),
+            pytest.raises(UniconnConnectionError),
+        ):
+            await conn.run("echo secret_cmd", sensitive=True)
+
+        joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "SUPER_SECRET_RETRY_TOKEN_999" not in joined_logs
+        assert "DISCONNECT_SECRET_TOKEN_888" not in joined_logs
+        retry_fields = [
+            getattr(rec, "_uniconn_fields", {})
+            for rec in caplog.records
+            if getattr(rec, "_uniconn_event", None) in ("command.retry", "command.retry_disconnect_failed")
+        ]
+        assert len(retry_fields) >= 2
+        assert all(f.get("error") == "***REDACTED***" for f in retry_fields)
+
+    def test_classify_python_dedent_dedup_and_broad_allow_does_not_bypass_guard(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Ревью S-04: indented python snippets, dedup imports и отсутствие обхода broad ALLOW."""
+        from uniconn.security._policy_rules import classify_python_execution
+        from uniconn.security.engine import EmbeddedPolicyEngine
+        from uniconn.security.models import PolicyDecision, build_auth_context
+
+        tier, reasons = classify_python_execution("\n    x = 1\n    y = x + 2\n", "indented_fn")
+        assert tier == "MUTATING"
+        assert "failed AST parsing" not in reasons[0]
+
+        bad_tier, bad_reasons = classify_python_execution(
+            "import os\nimport os.path\nos.system('id')\n", "dup_os"
+        )
+        assert bad_tier == "DESTRUCTIVE"
+        assert bad_reasons[0].count("import os") == 1
+
+        broad_rules = tmp_path / "broad_allow.yaml"
+        broad_rules.write_text(
+            "rules:\n"
+            "  - id: broad_dev_allow\n"
+            "    decision: ALLOW\n"
+            "    environment: development\n"
+            "    message: 'General dev command allow'\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        strict_engine = EmbeddedPolicyEngine(preset="strict", rules_path=str(broad_rules))
+        ctx = build_auth_context(
+            command="run_python:safe_fn",
+            action_type="python_execution",
+            tool_name="conn.run_python",
+            python_source="def safe_fn(): return 1",
+            callable_name="safe_fn",
+            environment="development",
+            risk_tier="MUTATING",
+            role="operator",
+        )
+        res = strict_engine.evaluate_sync(ctx)
+        assert res.decision == PolicyDecision.DENY
+        assert any(v.rule_id == "python_execution_guard" for v in res.violations)
+

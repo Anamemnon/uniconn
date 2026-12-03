@@ -17,7 +17,7 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from uniconn.mcp import (
     HITLPolicy,
@@ -42,13 +42,15 @@ def _make_ca_and_client_cert(
     expired: bool = False,
     ca_key: Any | None = None,
     ca_cert: Any | None = None,
+    include_ca_key_usage: bool = True,
+    include_leaf_eku: bool = True,
 ) -> tuple[Any, Any, str, bytes, str, str]:
     """Сгенерировать корневой CA и клиентский X.509-сертификат (PEM + DER + RFC 8705 x5t#S256)."""
     now = datetime.now(UTC)
     if ca_key is None or ca_cert is None:
         ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         ca_subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Uniconn Test CA")])
-        ca_cert = (
+        ca_builder = (
             x509.CertificateBuilder()
             .subject_name(ca_subject)
             .issuer_name(ca_subject)
@@ -57,8 +59,23 @@ def _make_ca_and_client_cert(
             .not_valid_before(now - timedelta(days=1))
             .not_valid_after(now + timedelta(days=30))
             .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-            .sign(ca_key, hashes.SHA256())
         )
+        if include_ca_key_usage:
+            ca_builder = ca_builder.add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+        ca_cert = ca_builder.sign(ca_key, hashes.SHA256())
     ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM).decode("utf-8")
 
     client_key = ec.generate_private_key(ec.SECP256R1())
@@ -79,7 +96,27 @@ def _make_ca_and_client_cert(
         .serial_number(x509.random_serial_number())
         .not_valid_before(not_before)
         .not_valid_after(not_after)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
     )
+    if include_leaf_eku:
+        builder = builder.add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]),
+            critical=False,
+        )
     if spiffe_uri:
         builder = builder.add_extension(
             x509.SubjectAlternativeName([x509.UniformResourceIdentifier(spiffe_uri)]),
@@ -179,7 +216,7 @@ async def test_oauth2_oidc_jwks_rotation_scopes_and_rejection_cases() -> None:
         ),
         require_tenant=True,
     )
-    server = MCPServer(registry=reg, auth_config=auth_cfg, http_config=MCPHttpConfig(stateless_mode=True))
+    server = MCPServer(registry=reg, auth_config=auth_cfg, http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)))
     app = server.build_http_app(jwks_fetcher=_mock_fetcher)
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
@@ -348,7 +385,7 @@ async def test_mtls_direct_proxy_spiffe_and_rfc8705_both_mode() -> None:
         ),
         require_tenant=True,
     )
-    server = MCPServer(registry=reg, auth_config=mtls_auth, http_config=MCPHttpConfig(stateless_mode=True))
+    server = MCPServer(registry=reg, auth_config=mtls_auth, http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)))
     app = server.build_http_app()
 
     # 1a. Trusted proxy IP (10.1.2.3) passing URL-encoded X-SSL-Client-Cert succeeds
@@ -444,7 +481,7 @@ async def test_mtls_direct_proxy_spiffe_and_rfc8705_both_mode() -> None:
         ),
         require_tenant=True,
     )
-    both_server = MCPServer(registry=reg, auth_config=both_auth, http_config=MCPHttpConfig(stateless_mode=True))
+    both_server = MCPServer(registry=reg, auth_config=both_auth, http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)))
     both_app = both_server.build_http_app()
 
     async with httpx.AsyncClient(
@@ -560,7 +597,7 @@ async def test_strict_rbac_anti_spoofing_and_declarative_tenant_policy_rules(tmp
         registry=reg,
         policy_engine=engine,
         auth_config=auth_cfg,
-        http_config=MCPHttpConfig(stateless_mode=True),
+        http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)),
     )
     app = server.build_http_app()
 
@@ -678,7 +715,7 @@ async def test_multitenant_full_isolation_hosts_sessions_hitl_and_checkpoints(tm
         registry=shared_reg,
         allow_shared_hosts=False,
         auth_config=auth_cfg,
-        http_config=MCPHttpConfig(stateless_mode=False),
+        http_config=MCPHttpConfig(stateless_mode=False, allowed_hosts=("testserver",)),
         flows=[sample_flow],
     )
     server.register_tenant("globex", globex_reg)
@@ -844,7 +881,7 @@ async def test_mtls_xfcc_quoted_commas_and_fail_closed_proxy_without_ca() -> Non
             ),
             require_tenant=True,
         ),
-        http_config=MCPHttpConfig(stateless_mode=True),
+        http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)),
     )
     app_ok = server_ok.build_http_app()
     async with httpx.AsyncClient(
@@ -873,7 +910,7 @@ async def test_mtls_xfcc_quoted_commas_and_fail_closed_proxy_without_ca() -> Non
             ),
             require_tenant=True,
         ),
-        http_config=MCPHttpConfig(stateless_mode=True),
+        http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)),
     )
     app_no_ca = server_no_ca.build_http_app()
     async with httpx.AsyncClient(
@@ -913,7 +950,7 @@ async def test_oidc_discovery_ssrf_jwks_returns_401_and_untagged_caller_cannot_s
                 allow_private_network=False,
             ),
         ),
-        http_config=MCPHttpConfig(stateless_mode=True),
+        http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)),
     )
     ssrf_app = ssrf_server.build_http_app(jwks_fetcher=_evil_oidc_fetcher)
     tok = _make_jwt(priv, claims={"sub": "bot", "role": "operator", "tenant_id": "acme"}, kid="k1")
@@ -951,7 +988,7 @@ async def test_oidc_discovery_ssrf_jwks_returns_401_and_untagged_caller_cannot_s
         registry=mixed_reg,
         allow_shared_hosts=False,
         auth_config=no_tenant_auth,
-        http_config=MCPHttpConfig(stateless_mode=True),
+        http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)),
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=srv_strict.build_http_app()),
@@ -971,7 +1008,7 @@ async def test_oidc_discovery_ssrf_jwks_returns_401_and_untagged_caller_cannot_s
         registry=mixed_reg,
         allow_shared_hosts=True,
         auth_config=no_tenant_auth,
-        http_config=MCPHttpConfig(stateless_mode=True),
+        http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)),
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=srv_shared.build_http_app()),
@@ -1034,7 +1071,7 @@ async def test_untagged_verified_caller_cannot_access_tenant_approvals_or_checkp
             ),
             require_tenant=False,
         ),
-        http_config=MCPHttpConfig(stateless_mode=True),
+        http_config=MCPHttpConfig(stateless_mode=True, allowed_hosts=("testserver",)),
     )
     app = server.build_http_app()
 
@@ -1120,5 +1157,221 @@ async def test_untagged_verified_caller_cannot_access_tenant_approvals_or_checkp
             headers=hdr_u,
         )
         assert hijack_err and hijack_u["error"] == "KeyError"
+
+
+@pytest.mark.asyncio
+async def test_mtls_intermediate_chain_and_strict_x509_extensions() -> None:
+    """S-06: Проверка цепочки Leaf->Intermediate->Root, BasicConstraints(ca=True), KeyUsage и EKU(CLIENT_AUTH)."""
+    from uniconn.mcp import MCPAuthError, MTLSClientCertValidator
+
+    now = datetime.now(UTC)
+
+    def _build_ca(
+        cn: str,
+        *,
+        signer_key: Any | None = None,
+        signer_cert: Any | None = None,
+        add_bc: bool = True,
+        bc_ca: bool = True,
+        path_length: int | None = None,
+        add_ku: bool = True,
+        ku_cert_sign: bool = True,
+    ) -> tuple[Any, Any]:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+        issuer_subj = signer_cert.subject if signer_cert is not None else subj
+        sign_key = signer_key if signer_key is not None else key
+        b = (
+            x509.CertificateBuilder()
+            .subject_name(subj)
+            .issuer_name(issuer_subj)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=30))
+        )
+        if add_bc:
+            b = b.add_extension(
+                x509.BasicConstraints(ca=bc_ca, path_length=path_length),
+                critical=True,
+            )
+        if add_ku:
+            b = b.add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=ku_cert_sign,
+                    crl_sign=ku_cert_sign,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+        return key, b.sign(sign_key, hashes.SHA256())
+
+    def _build_leaf(
+        cn: str,
+        issuer_key: Any,
+        issuer_cert: Any,
+        *,
+        eku_oids: list[Any] | None = None,
+        add_eku: bool = True,
+        bc_ca: bool = False,
+        add_bc: bool = True,
+    ) -> tuple[bytes, str]:
+        leaf_key = ec.generate_private_key(ec.SECP256R1())
+        subj = x509.Name(
+            [
+                x509.NameAttribute(NameOID.COMMON_NAME, cn),
+                x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "operator"),
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "acme"),
+            ]
+        )
+        b = (
+            x509.CertificateBuilder()
+            .subject_name(subj)
+            .issuer_name(issuer_cert.subject)
+            .public_key(leaf_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(hours=1))
+            .not_valid_after(now + timedelta(days=7))
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [x509.UniformResourceIdentifier("spiffe://corp.local/ns/acme/sa/bot")]
+                ),
+                critical=False,
+            )
+        )
+        if add_bc:
+            b = b.add_extension(x509.BasicConstraints(ca=bc_ca, path_length=None), critical=True)
+        if add_eku:
+            b = b.add_extension(
+                x509.ExtendedKeyUsage(eku_oids or [ExtendedKeyUsageOID.CLIENT_AUTH]),
+                critical=False,
+            )
+        cert = b.sign(issuer_key, hashes.SHA256())
+        return (
+            cert.public_bytes(serialization.Encoding.DER),
+            cert.public_bytes(serialization.Encoding.PEM).decode("utf-8"),
+        )
+
+    # 1. Valid 3-tier chain: Root CA -> Intermediate CA -> Leaf (CLIENT_AUTH)
+    root_key, root_cert = _build_ca("Root CA", path_length=1)
+    root_pem = root_cert.public_bytes(serialization.Encoding.PEM).decode("utf-8")
+    inter_key, inter_cert = _build_ca("Intermediate CA", signer_key=root_key, signer_cert=root_cert, path_length=0)
+    inter_der = inter_cert.public_bytes(serialization.Encoding.DER)
+    inter_pem = inter_cert.public_bytes(serialization.Encoding.PEM).decode("utf-8")
+    leaf_der, leaf_pem = _build_leaf("chain-leaf", inter_key, inter_cert)
+
+    validator = MTLSClientCertValidator(
+        MTLSConfig(
+            ca_cert_pem=root_pem,
+            trusted_proxy_cidrs=("10.0.0.0/8",),
+        )
+    )
+
+    # 1a. ASGI client_cert_chain with Intermediate
+    ident = validator.validate_scope(
+        {"extensions": {"tls": {"client_cert_chain": (leaf_der, inter_der)}}},
+        {},
+    )
+    assert ident.agent_id == "chain-leaf"
+    assert ident.tenant_id == "acme"
+
+    # 1b. Trusted proxy multi-PEM chain in X-SSL-Client-Cert & XFCC
+    ident_proxy = validator.validate_scope(
+        {"client": ("10.1.2.3", 12345)},
+        {"X-SSL-Client-Cert": quote(leaf_pem + inter_pem)},
+    )
+    assert ident_proxy.agent_id == "chain-leaf"
+
+    ident_xfcc = validator.validate_scope(
+        {"client": ("10.1.2.3", 12345)},
+        {"X-Forwarded-Client-Cert": f'Cert="{quote(leaf_pem)}";Chain="{quote(inter_pem)}"'},
+    )
+    assert ident_xfcc.agent_id == "chain-leaf"
+
+    # 1b-sec. Второй элемент XFCC не может подсунуть leaf или недостающий Chain первому элементу
+    with pytest.raises(MCPAuthError):
+        validator.validate_scope(
+            {"client": ("10.1.2.3", 12345)},
+            {
+                "X-Forwarded-Client-Cert": (
+                    f'By=spiffe://cluster.local/ns/hop0/sa/edge;Chain="{quote(inter_pem)}",'
+                    f'By=spiffe://cluster.local/ns/hop1/sa/app;Cert="{quote(leaf_pem)}"'
+                )
+            },
+        )
+    with pytest.raises(MCPAuthError, match="CA chain"):
+        validator.validate_scope(
+            {"client": ("10.1.2.3", 12345)},
+            {
+                "X-Forwarded-Client-Cert": (
+                    f'By=spiffe://cluster.local/ns/hop0/sa/edge;Cert="{quote(leaf_pem)}",'
+                    f'By=spiffe://cluster.local/ns/hop1/sa/app;Chain="{quote(inter_pem)}"'
+                )
+            },
+        )
+
+    # 1c. Missing Intermediate from chain -> 401
+    with pytest.raises(MCPAuthError, match="CA chain"):
+        validator.validate_scope({"client_cert_der": leaf_der}, {})
+
+    # 2. path_length=0 on Root rejects signing through an Intermediate CA
+    tight_root_key, tight_root_cert = _build_ca("Tight Root", path_length=0)
+    tight_inter_key, tight_inter_cert = _build_ca(
+        "Disallowed Inter", signer_key=tight_root_key, signer_cert=tight_root_cert
+    )
+    tight_leaf_der, _ = _build_leaf("tight-leaf", tight_inter_key, tight_inter_cert)
+    tight_val = MTLSClientCertValidator(
+        MTLSConfig(ca_cert_pem=tight_root_cert.public_bytes(serialization.Encoding.PEM).decode("utf-8"))
+    )
+    with pytest.raises(MCPAuthError, match="CA chain"):
+        tight_val.validate_scope(
+            {
+                "extensions": {
+                    "tls": {
+                        "client_cert_chain": (
+                            tight_leaf_der,
+                            tight_inter_cert.public_bytes(serialization.Encoding.DER),
+                        )
+                    }
+                }
+            },
+            {},
+        )
+
+    # 3. Fail-closed CA checks: missing BasicConstraints, ca=False, or missing KeyUsage(key_cert_sign)
+    for ca_kw in (
+        {"add_bc": False, "add_ku": True},
+        {"add_bc": True, "bc_ca": False, "add_ku": True},
+        {"add_bc": True, "bc_ca": True, "add_ku": False},
+        {"add_bc": True, "bc_ca": True, "add_ku": True, "ku_cert_sign": False},
+    ):
+        bad_ca_key, bad_ca_cert = _build_ca("Bad CA", **ca_kw)
+        bad_leaf_der, _ = _build_leaf("bad-ca-leaf", bad_ca_key, bad_ca_cert)
+        bad_val = MTLSClientCertValidator(
+            MTLSConfig(ca_cert_pem=bad_ca_cert.public_bytes(serialization.Encoding.PEM).decode("utf-8"))
+        )
+        with pytest.raises(MCPAuthError, match="CA chain"):
+            bad_val.validate_scope({"client_cert_der": bad_leaf_der}, {})
+
+    # 4. Strict leaf checks: missing EKU, SERVER_AUTH EKU, and leaf with BasicConstraints(ca=True)
+    no_eku_der, _ = _build_leaf("no-eku", root_key, root_cert, add_eku=False)
+    with pytest.raises(MCPAuthError, match="ExtendedKeyUsage"):
+        validator.validate_scope({"client_cert_der": no_eku_der}, {})
+
+    srv_eku_der, _ = _build_leaf(
+        "srv-eku", root_key, root_cert, eku_oids=[ExtendedKeyUsageOID.SERVER_AUTH]
+    )
+    with pytest.raises(MCPAuthError, match="clientAuth"):
+        validator.validate_scope({"client_cert_der": srv_eku_der}, {})
+
+    ca_as_leaf_der, _ = _build_leaf("ca-as-leaf", root_key, root_cert, bc_ca=True)
+    with pytest.raises(MCPAuthError, match="CA certificate cannot be used as client leaf"):
+        validator.validate_scope({"client_cert_der": ca_as_leaf_der}, {})
 
 

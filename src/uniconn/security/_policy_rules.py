@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import ast
 import posixpath
 import re
+import textwrap
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -35,6 +37,85 @@ _SYSTEM_PROTECTED_PREFIXES: tuple[str, ...] = (
 )
 _PRIVILEGED_ROLES: frozenset[str] = frozenset({"lead_sre", "senior_sre", "admin", "root", "platform_admin", "sre"})
 _READONLY_ROLES: frozenset[str] = frozenset({"triage_bot", "readonly", "observer", "auditor"})
+_PYTHON_DANGEROUS_MODULES: frozenset[str] = frozenset(
+    {"os", "subprocess", "shutil", "socket", "ctypes", "importlib", "builtins", "pty"}
+)
+_PYTHON_DANGEROUS_CALLS: frozenset[str] = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "open",
+        "system",
+        "popen",
+        "rmtree",
+        "unlink",
+        "remove",
+        "create_subprocess_exec",
+        "create_subprocess_shell",
+        "execve",
+        "fork",
+    }
+)
+
+
+def classify_python_execution(
+    python_source: str | None,
+    callable_name: str | None = None,
+    *,
+    is_production: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    """Статически оценить уровень риска Python-вызова ``RemotePythonWorker`` по AST исходного кода."""
+    _ = is_production
+    name_label = callable_name or "<callable>"
+    src = textwrap.dedent(python_source or "").strip()
+    if not src:
+        return (
+            "DESTRUCTIVE",
+            (f"Remote Python callable {name_label!r} provided without inspectable source",),
+        )
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        return (
+            "DESTRUCTIVE",
+            (f"Remote Python source {name_label!r} failed AST parsing: {exc.msg}",),
+        )
+
+    dangerous_hits: list[str] = []
+
+    def _add_hit(label: str) -> None:
+        if label not in dangerous_hits:
+            dangerous_hits.append(label)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".", 1)[0]
+                if root_mod in _PYTHON_DANGEROUS_MODULES:
+                    _add_hit(f"import {root_mod}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root_mod = node.module.split(".", 1)[0]
+            if root_mod in _PYTHON_DANGEROUS_MODULES:
+                _add_hit(f"from {root_mod} import ...")
+        elif isinstance(node, ast.Name) and node.id in _PYTHON_DANGEROUS_CALLS:
+            _add_hit(node.id)
+        elif isinstance(node, ast.Attribute) and node.attr in _PYTHON_DANGEROUS_CALLS:
+            _add_hit(f".{node.attr}")
+
+    if dangerous_hits:
+        return (
+            "DESTRUCTIVE",
+            (
+                f"Remote Python callable {name_label!r} references privileged APIs: "
+                f"{', '.join(dangerous_hits[:6])}",
+            ),
+        )
+    return (
+        "MUTATING",
+        (f"Arbitrary remote Python execution ({name_label})",),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +289,26 @@ def rule_strict_prod_deny_junior(ctx: AuthContext) -> PolicyRuleResult | None:
     return None
 
 
+def rule_python_execution_guard(ctx: AuthContext) -> PolicyRuleResult | None:
+    """Правило 8 (least-privilege/strict): Запрет произвольного ``run_python`` без явного разрешения политики."""
+    if ctx.action.type != "python_execution":
+        return None
+    name_label = ctx.action.callable_name or ctx.action.raw_command or "run_python"
+    return PolicyRuleResult(
+        decision=PolicyDecision.DENY,
+        rule_id="python_execution_guard",
+        rule_name="Remote Python Execution Guard",
+        message=(
+            f"Arbitrary remote Python execution ({name_label!r}) is denied in least-privilege/strict "
+            "preset unless explicitly permitted by policy rules"
+        ),
+        remediation_hint=(
+            "Use declarative Shell/State primitives or add an explicit ALLOW policy rule for "
+            "action_type='python_execution'."
+        ),
+    )
+
+
 BUILTIN_POLICY_PRESETS: dict[str, tuple[PolicyRuleCallable, ...]] = {
     "default": (
         rule_no_obfuscation,
@@ -228,6 +329,7 @@ BUILTIN_POLICY_PRESETS: dict[str, tuple[PolicyRuleCallable, ...]] = {
         rule_opaque_complexity_guard,
         rule_readonly_role_guard,
         rule_least_privilege_system_paths,
+        rule_python_execution_guard,
         rule_prod_maintenance_window_guard,
     ),
     "strict": (
@@ -236,6 +338,7 @@ BUILTIN_POLICY_PRESETS: dict[str, tuple[PolicyRuleCallable, ...]] = {
         rule_opaque_complexity_guard,
         rule_readonly_role_guard,
         rule_least_privilege_system_paths,
+        rule_python_execution_guard,
         rule_strict_prod_deny_junior,
         rule_prod_maintenance_window_guard,
     ),
@@ -273,6 +376,9 @@ _TOP_LEVEL_CONDITION_KEYS: frozenset[str] = frozenset(
         "tool_names",
         "flow_name",
         "flow_names",
+        "callable_name",
+        "callable_names",
+        "python_source_regex",
         "dialect",
         "has_syntax_errors",
         "tenant",
@@ -299,6 +405,8 @@ _VALID_CONDITION_KEYS: frozenset[str] = _TOP_LEVEL_CONDITION_KEYS | frozenset(
         "action.type",
         "action.tool_name",
         "action.flow_name",
+        "action.callable_name",
+        "action.python_source_regex",
         "action.risk_tier",
         "action.sudo",
         "ast.executables",
@@ -384,6 +492,7 @@ class DeclarativePolicyRule:
     when: dict[str, Any] | None = None
     _compiled_command_re: re.Pattern[str] | None = None
     _compiled_path_re: re.Pattern[str] | None = None
+    _compiled_python_re: re.Pattern[str] | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], index: int = 0) -> DeclarativePolicyRule:
@@ -419,6 +528,13 @@ class DeclarativePolicyRule:
             if "path_regex" in merged_when and merged_when["path_regex"] is not None
             else None
         )
+        if "python_source_regex" in merged_when and merged_when["python_source_regex"] is not None:
+            raw_py_re = merged_when["python_source_regex"]
+        elif "action.python_source_regex" in merged_when and merged_when["action.python_source_regex"] is not None:
+            raw_py_re = merged_when["action.python_source_regex"]
+        else:
+            raw_py_re = None
+        py_re = validate_safe_regex(str(raw_py_re)) if raw_py_re is not None else None
         return cls(
             id=rule_id,
             name=name,
@@ -428,6 +544,7 @@ class DeclarativePolicyRule:
             when=merged_when,
             _compiled_command_re=cmd_re,
             _compiled_path_re=path_re,
+            _compiled_python_re=py_re,
         )
 
     def evaluate(self, ctx: AuthContext) -> PolicyRuleResult | None:
@@ -442,6 +559,13 @@ class DeclarativePolicyRule:
                 continue
             if cond_key == "path_regex" and self._compiled_path_re is not None:
                 if not _match_path_regex(self._compiled_path_re, ctx, ast_data):
+                    return None
+                continue
+            if (
+                cond_key in ("python_source_regex", "action.python_source_regex")
+                and self._compiled_python_re is not None
+            ):
+                if not self._compiled_python_re.search(ctx.action.python_source or ""):
                     return None
                 continue
             if not self._match_condition(cond_key, expected, ctx, ast_data):
@@ -485,6 +609,16 @@ class DeclarativePolicyRule:
             return ctx.action.tool_name.lower() in _to_norm_set(expected)
         if key in ("flow_name", "flow_names", "action.flow_name"):
             return bool(ctx.action.flow_name and ctx.action.flow_name.lower() in _to_norm_set(expected))
+        if key in ("callable_name", "callable_names", "action.callable_name"):
+            return bool(
+                ctx.action.callable_name
+                and ctx.action.callable_name.lower() in _to_norm_set(expected)
+            )
+        if key in ("python_source_regex", "action.python_source_regex"):
+            return bool(
+                ctx.action.python_source
+                and validate_safe_regex(str(expected)).search(ctx.action.python_source)
+            )
         if key in ("risk_tier", "risk_tiers", "action.risk_tier"):
             return ctx.action.risk_tier.upper() in _to_norm_set(expected, upper=True)
         if key in ("executables", "executable", "denied_verbs", "ast.executables"):

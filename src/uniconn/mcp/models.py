@@ -199,6 +199,8 @@ class MCPSecurityPolicy(BaseModel):
     blocklist: tuple[str, ...] | None = None
     audit_log_path: str | None = None
     max_read_bytes: int = Field(default=65536, ge=1024, le=10_485_760)
+    max_diff_preview_bytes: int = Field(default=65536, ge=1024, le=10_485_760)
+    max_concurrent_hosts: int = Field(default=16, ge=1, le=256)
     hitl: HITLPolicy = Field(default_factory=HITLPolicy)
     guardrails: PolicyGuardrailConfig = Field(default_factory=PolicyGuardrailConfig)
 
@@ -213,6 +215,8 @@ class MCPSecurityPolicy(BaseModel):
             "custom_blocklist": list(self.blocklist) if self.blocklist is not None else None,
             "audit_log_enabled": self.audit_log_path is not None,
             "max_read_bytes": self.max_read_bytes,
+            "max_diff_preview_bytes": self.max_diff_preview_bytes,
+            "max_concurrent_hosts": self.max_concurrent_hosts,
             "hitl": self.hitl.to_summary_dict(),
             "guardrails": self.guardrails.to_summary_dict(),
         }

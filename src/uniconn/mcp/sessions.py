@@ -55,10 +55,18 @@ class MCPSession:
     auth_method: str
     protocol_version: str
     cert_thumbprint_sha256: str | None = None
+    token_expires_at: float | None = None
     created_at: float = field(default_factory=time.monotonic)
     last_seen: float = field(default_factory=time.monotonic)
     event_counter: int = 0
     sse_queues: list[asyncio.Queue[tuple[str, str, str] | None]] = field(default_factory=list)
+
+    def is_token_expired(self, *, now_epoch: float | None = None) -> bool:
+        """Проверить, истёк ли срок действия связанного JWT (если задан)."""
+        if self.token_expires_at is None:
+            return False
+        ref_epoch = time.time() if now_epoch is None else now_epoch
+        return ref_epoch >= self.token_expires_at
 
     def matches_identity(self, identity: CallerIdentity) -> bool:
         """Проверить совпадение владельца сессии с криптографической идентичностью вызывающего."""
@@ -96,19 +104,49 @@ class MCPSessionManager:
         self.max_total_sessions = max(1, int(max_total_sessions))
         self._sessions: dict[str, MCPSession] = {}
 
-    def prune_expired(self, *, now: float | None = None) -> int:
-        """Удалить просроченные по idle-TTL сессии и закрыть их SSE-подписки."""
+    def _is_session_expired(
+        self,
+        sess: MCPSession,
+        *,
+        now_mono: float | None = None,
+        now_epoch: float | None = None,
+    ) -> bool:
+        ref_mono = time.monotonic() if now_mono is None else now_mono
+        ref_epoch = time.time() if now_epoch is None else now_epoch
+        return (ref_mono - sess.last_seen) >= self.ttl_seconds or sess.is_token_expired(
+            now_epoch=ref_epoch
+        )
+
+    def prune_expired(
+        self,
+        *,
+        now: float | None = None,
+        now_epoch: float | None = None,
+    ) -> int:
+        """Удалить просроченные по idle-TTL или JWT ``token_expires_at`` сессии и закрыть их SSE."""
         ref = time.monotonic() if now is None else now
+        ref_epoch = time.time() if now_epoch is None else now_epoch
         expired_ids = [
             sid
             for sid, sess in self._sessions.items()
-            if (ref - sess.last_seen) >= self.ttl_seconds
+            if self._is_session_expired(sess, now_mono=ref, now_epoch=ref_epoch)
         ]
         for sid in expired_ids:
             sess = self._sessions.pop(sid, None)
             if sess is not None:
                 self._close_queues(sess)
         return len(expired_ids)
+
+    @staticmethod
+    def _extract_token_expires_at(identity: CallerIdentity) -> float | None:
+        if not identity.enforce_token_expiry:
+            return None
+        if identity.token_expires_at is not None:
+            return float(identity.token_expires_at)
+        raw_exp = identity.claims.get("exp") if identity.claims else None
+        if isinstance(raw_exp, int | float) and not isinstance(raw_exp, bool):
+            return float(raw_exp)
+        return None
 
     def create_session(
         self,
@@ -139,6 +177,7 @@ class MCPSessionManager:
             auth_method=identity.auth_method,
             protocol_version=protocol_version,
             cert_thumbprint_sha256=identity.cert_thumbprint_sha256,
+            token_expires_at=self._extract_token_expires_at(identity),
             created_at=now,
             last_seen=now,
         )
@@ -157,6 +196,9 @@ class MCPSessionManager:
             raise MCPSessionNotFoundError()
         if not sess.matches_identity(identity):
             raise MCPSessionForbiddenError()
+        fresh_exp = self._extract_token_expires_at(identity)
+        if fresh_exp is not None and (sess.token_expires_at is None or fresh_exp > sess.token_expires_at):
+            sess.token_expires_at = fresh_exp
         sess.last_seen = time.monotonic()
         return sess
 
@@ -196,10 +238,15 @@ class MCPSessionManager:
         payload: dict[str, Any],
         *,
         event_type: str = "message",
+        now_epoch: float | None = None,
     ) -> int:
         """Опубликовать JSON-RPC событие всем активным SSE-подписчикам указанной сессии."""
         sess = self._sessions.get(session_id)
         if sess is None:
+            return 0
+        if self._is_session_expired(sess, now_epoch=now_epoch):
+            self._sessions.pop(session_id, None)
+            self._close_queues(sess)
             return 0
         event_id = sess.next_event_id()
         serialized = json.dumps(payload, ensure_ascii=False)
@@ -218,12 +265,17 @@ class MCPSessionManager:
             return len(self._sessions)
         return sum(1 for sess in self._sessions.values() if sess.tenant_id == tenant_id)
 
-    def touch_session(self, session_id: str) -> bool:
-        """Продлить ``last_seen`` активной сессии (например, на keepalive/событии SSE)."""
+    def touch_session(self, session_id: str, *, now_epoch: float | None = None) -> bool:
+        """Продлить ``last_seen`` активной сессии, если она ещё жива и JWT не истёк."""
         sess = self._sessions.get(session_id)
         if sess is None:
             return False
-        sess.last_seen = time.monotonic()
+        now_mono = time.monotonic()
+        if self._is_session_expired(sess, now_mono=now_mono, now_epoch=now_epoch):
+            self._sessions.pop(session_id, None)
+            self._close_queues(sess)
+            return False
+        sess.last_seen = now_mono
         return True
 
     @staticmethod

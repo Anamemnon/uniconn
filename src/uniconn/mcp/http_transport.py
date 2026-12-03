@@ -7,12 +7,13 @@ import asyncio
 import json
 import logging
 import ssl
+import time
 from collections.abc import AsyncIterator, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from .._logging import SecretMaskingFilter
-from ..exceptions import OptionalDependencyError
+from ..exceptions import ConfigurationError, OptionalDependencyError
 from .auth import (
     CallerIdentity,
     JsonFetcher,
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
     from .server import MCPServer
 
 _LOGGER = logging.getLogger("uniconn.mcp.http")
-_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "testserver", "test"})
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _LOOPBACK_BIND_ADDRS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -175,44 +176,6 @@ async def _read_bounded_body(request: Any, max_bytes: int) -> bytes | None:
         if len(buf) > max_bytes:
             return None
     return bytes(buf)
-
-
-def _build_peer_cert_h11_protocol() -> type[Any]:
-    """Создать подкласс Uvicorn ``H11Protocol``, инжектирующий peer X.509 DER в ASGI ``scope``."""
-    from uvicorn.protocols.http.h11_impl import H11Protocol
-
-    base_h11_cls: Any = H11Protocol
-
-    class _PeerCertH11Protocol(base_h11_cls):
-        def connection_made(self, transport: Any) -> None:
-            super().connection_made(transport)
-            ssl_obj = transport.get_extra_info("ssl_object")
-            self._peer_cert_der: bytes | None = None
-            if ssl_obj is not None:
-                try:
-                    cert_der = ssl_obj.getpeercert(binary_form=True)
-                    if isinstance(cert_der, bytes) and cert_der:
-                        self._peer_cert_der = cert_der
-                except Exception:
-                    self._peer_cert_der = None
-
-        @property
-        def scope(self) -> Any:
-            return getattr(self, "_uniconn_scope", None)
-
-        @scope.setter
-        def scope(self, value: Any) -> None:
-            peer_der = getattr(self, "_peer_cert_der", None)
-            if peer_der and isinstance(value, dict):
-                value["client_cert_der"] = peer_der
-                exts = value.setdefault("extensions", {})
-                if isinstance(exts, dict):
-                    tls_ext = exts.setdefault("tls", {})
-                    if isinstance(tls_ext, dict):
-                        tls_ext["client_cert_chain"] = (peer_der,)
-            self._uniconn_scope = value
-
-    return _PeerCertH11Protocol
 
 
 def build_mcp_http_app(
@@ -426,8 +389,15 @@ def build_mcp_http_app(
                 while True:
                     if await request.is_disconnected():
                         break
+                    step_timeout = cfg.sse_keepalive_seconds
+                    if session.token_expires_at is not None:
+                        remaining = session.token_expires_at - time.time()
+                        if remaining <= 0:
+                            session_manager.touch_session(session.session_id)
+                            break
+                        step_timeout = min(step_timeout, max(0.01, remaining))
                     try:
-                        item = await asyncio.wait_for(queue.get(), timeout=cfg.sse_keepalive_seconds)
+                        item = await asyncio.wait_for(queue.get(), timeout=step_timeout)
                     except TimeoutError:
                         if not session_manager.touch_session(session.session_id):
                             break
@@ -435,7 +405,8 @@ def build_mcp_http_app(
                         continue
                     if item is None:
                         break
-                    session_manager.touch_session(session.session_id)
+                    if not session_manager.touch_session(session.session_id):
+                        break
                     ev_id, ev_type, data_str = item
                     yield _format_sse_event(data_str, event_type=ev_type, event_id=ev_id)
             except asyncio.CancelledError:
@@ -514,9 +485,32 @@ async def serve_mcp_http(
     http_config: MCPHttpConfig | None = None,
     jwks_fetcher: JsonFetcher | None = None,
 ) -> None:
-    """Запустить сетевой MCP Streamable HTTP / SSE сервер через Uvicorn (с поддержкой TLS/mTLS)."""
+    """Запустить сетевой MCP Streamable HTTP / SSE сервер через Uvicorn (TLS и trusted-proxy mTLS).
+
+    Примечание по развёртыванию mTLS в production:
+    Uvicorn не экспортирует клиентский X.509 сертификат прямого TLS handshake в ASGI ``scope``.
+    Для аутентификации mTLS рекомендуется терминировать TLS на доверенном обратном прокси
+    (nginx, Envoy, Traefik, Caddy), передающем проверенный клиентский сертификат в заголовках
+    (``X-SSL-Client-Cert`` / ``X-Client-Cert`` / ``X-Forwarded-Client-Cert``) с настроенным
+    ``MTLSConfig(trusted_proxy_cidrs=...)``, либо запускать приложение ``build_mcp_http_app()``
+    под ASGI-сервером с поддержкой расширения ``scope["extensions"]["tls"]["client_cert_chain"]``.
+    """
     _, _, _, _, _, (_, uvicorn) = _require_http_transport_deps()
     cfg = http_config or MCPHttpConfig()
+
+    has_trusted_proxies = bool(auth_config.mtls and auth_config.mtls.trusted_proxy_cidrs)
+    if auth_config.mode in ("mtls", "both") and not has_trusted_proxies:
+        raise ConfigurationError(
+            "Direct mTLS in serve_mcp_http() requires TLS termination behind a trusted reverse proxy "
+            "(configure MTLSConfig.trusted_proxy_cidrs with validated client cert headers) or serving "
+            "build_mcp_http_app() behind an ASGI server exposing TLS client_cert_chain in scope."
+        )
+    if auth_config.mode == "either" and auth_config.mtls is not None and not has_trusted_proxies:
+        _LOGGER.warning(
+            "MCP auth mode 'either' configured with mTLS but without trusted_proxy_cidrs; "
+            "Uvicorn will reject mTLS-only requests without a client certificate in ASGI scope."
+        )
+
     app = build_mcp_http_app(
         server,
         auth_config=auth_config,
@@ -526,11 +520,8 @@ async def serve_mcp_http(
 
     ca_certs = cfg.tls_client_ca_path or (auth_config.mtls.ca_cert_path if auth_config.mtls else None)
     ssl_cert_reqs = ssl.CERT_NONE
-    if ca_certs and cfg.tls_cert_path:
-        if auth_config.mode in ("mtls", "both"):
-            ssl_cert_reqs = ssl.CERT_REQUIRED
-        elif auth_config.mode == "either":
-            ssl_cert_reqs = ssl.CERT_OPTIONAL
+    if ca_certs and cfg.tls_cert_path and auth_config.mode == "either":
+        ssl_cert_reqs = ssl.CERT_OPTIONAL
 
     uvicorn_kwargs: dict[str, Any] = {
         "host": cfg.host,
@@ -540,16 +531,9 @@ async def serve_mcp_http(
     if cfg.tls_cert_path and cfg.tls_key_path:
         uvicorn_kwargs["ssl_certfile"] = cfg.tls_cert_path
         uvicorn_kwargs["ssl_keyfile"] = cfg.tls_key_path
-        if ca_certs:
+        if ca_certs and ssl_cert_reqs != ssl.CERT_NONE:
             uvicorn_kwargs["ssl_ca_certs"] = ca_certs
             uvicorn_kwargs["ssl_cert_reqs"] = ssl_cert_reqs
-
-    # Подключаем перехват peer DER-сертификата на уровне h11-протокола при активном mTLS
-    if ssl_cert_reqs != ssl.CERT_NONE:
-        try:
-            uvicorn_kwargs["http"] = _build_peer_cert_h11_protocol()
-        except Exception as exc:
-            _LOGGER.debug("Falling back to default Uvicorn HTTP protocol: %s", exc)
 
     uv_config = uvicorn.Config(app, **uvicorn_kwargs)
     uv_server = uvicorn.Server(uv_config)
