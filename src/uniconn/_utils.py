@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import difflib
 import importlib
 import re
 from typing import Any
@@ -147,7 +148,41 @@ def make_lazy_package_loader(
     return lazy_exports, _lazy_getattr, _lazy_dir
 
 
+def compute_unified_diff(
+    before_text: str | None,
+    after_text: str,
+    *,
+    fromfile: str = "before",
+    tofile: str = "after",
+    lineterm: str = "\n",
+    max_lines: int | None = None,
+) -> str:
+    """Сформировать unified diff между ``before_text`` и ``after_text``."""
+    keep_ends = lineterm != ""
+    before_lines = before_text.splitlines(keepends=keep_ends) if before_text else []
+    after_lines = after_text.splitlines(keepends=keep_ends) if after_text else []
+    diff_lines = list(
+        difflib.unified_diff(
+            before_lines,
+            after_lines,
+            fromfile=fromfile,
+            tofile=tofile,
+            lineterm=lineterm,
+        )
+    )
+    if not diff_lines:
+        return ""
+    if max_lines is not None and len(diff_lines) > max_lines:
+        truncated = diff_lines[:max_lines]
+        truncated.append(f"... [diff truncated: {len(diff_lines) - max_lines} more lines]")
+        diff_lines = truncated
+    if lineterm == "":
+        return "\n".join(line.rstrip("\r\n") for line in diff_lines)
+    return "".join(diff_lines)
+
+
 __all__ = [
+    "compute_unified_diff",
     "has_cmd_metacharacters",
     "make_lazy_package_loader",
     "parse_bool",

@@ -605,7 +605,8 @@ def test_docs_and_metadata_have_no_removed_transports_or_dashboard() -> None:
 
 
 def test_version_synced_across_docs_and_package() -> None:
-    """Текущая версия пакета синхронизирована с AGENTS.md, llms.txt и FEATURES.md."""
+    """Текущая версия пакета синхронизирована с AGENTS.md, llms.txt, FEATURES.md и package.json."""
+    import json
     from pathlib import Path
 
     root_dir = Path(__file__).resolve().parents[3]
@@ -613,6 +614,11 @@ def test_version_synced_across_docs_and_package() -> None:
     for doc_name in ("AGENTS.md", "llms.txt", "FEATURES.md"):
         content = (root_dir / doc_name).read_text(encoding="utf-8")
         assert version_tag in content, f"Expected {version_tag} in {doc_name}"
+
+    pkg_json = root_dir / "package.json"
+    if pkg_json.exists():
+        pkg_meta = json.loads(pkg_json.read_text(encoding="utf-8"))
+        assert pkg_meta.get("version") == uniconn.__version__
 
 
 def test_lazy_module_isolation_p02_hooks_sync_and_pool() -> None:
@@ -664,6 +670,133 @@ def test_lazy_module_isolation_p02_hooks_sync_and_pool() -> None:
             timeout=30,
         )
         assert proc.returncode == 0, f"Isolation snippet failed:\n{code}\nstderr:\n{proc.stderr}"
+
+
+def test_core_and_security_do_not_import_mcp_dag_invariant() -> None:
+    """DAG-инвариант 4.1: core/ не импортирует security/mcp, а security/ не импортирует mcp/."""
+    import ast
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root_dir = Path(__file__).resolve().parents[3]
+    core_dir = root_dir / "src" / "uniconn" / "core"
+    security_dir = root_dir / "src" / "uniconn" / "security"
+
+    def _find_forbidden_imports(pkg_dir: Path, forbidden_roots: tuple[str, ...]) -> list[str]:
+        violations: list[str] = []
+        for py_file in sorted(pkg_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            rel = py_file.relative_to(root_dir).as_posix()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        if any(tok in parts for tok in forbidden_roots):
+                            violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    parts = mod.split(".") if mod else []
+                    if any(tok in parts for tok in forbidden_roots):
+                        violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
+                    elif node.level >= 1 and not mod:
+                        for alias in node.names:
+                            if alias.name in forbidden_roots:
+                                violations.append(f"{rel}:{node.lineno}: from {'.' * node.level} import {alias.name}")
+        return violations
+
+    core_violations = _find_forbidden_imports(core_dir, ("mcp", "security"))
+    assert core_violations == [], f"core/ must not import mcp or security: {core_violations}"
+
+    security_violations = _find_forbidden_imports(security_dir, ("mcp",))
+    assert security_violations == [], f"security/ must not import mcp: {security_violations}"
+
+    runtime_probe = (
+        "import asyncio, sys\n"
+        "from uniconn.exceptions import ConfigurationError\n"
+        "from uniconn.security import (\n"
+        "    ActionRiskClassifier,\n"
+        "    ActionRiskTier,\n"
+        "    ApprovalManager,\n"
+        "    EmbeddedPolicyEngine,\n"
+        "    HITLPolicy,\n"
+        "    PolicyGuardrailConfig,\n"
+        "    build_auth_context,\n"
+        ")\n"
+        "try:\n"
+        "    ApprovalManager(store_path='should_fail_closed.db')\n"
+        "except ConfigurationError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('Expected ConfigurationError for store_path without store resolver')\n"
+        "async def run():\n"
+        "    ass = ActionRiskClassifier.classify_command('rm -rf /tmp/build', is_production=True)\n"
+        "    assert ass.risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE\n"
+        "    ctx = build_auth_context(command='rm -rf /tmp/build', environment='prod', role='operator')\n"
+        "    engine = EmbeddedPolicyEngine(preset='prod-guard')\n"
+        "    res = await engine.evaluate(ctx)\n"
+        "    assert res is not None\n"
+        "    async with ApprovalManager(policy=HITLPolicy(enabled=True)) as mgr:\n"
+        "        req = await mgr.create_request(target_host='prod-1', tool_name='conn.run', risk_tier=ass.risk_tier, command='rm -rf /tmp/build')\n"
+        "        await mgr.approve(req.approval_id, decided_by='sre')\n"
+        "        await mgr.verify_and_consume(req.approval_id, target_host='prod-1', tool_name='conn.run', command='rm -rf /tmp/build')\n"
+        "asyncio.run(run())\n"
+        "assert 'uniconn.mcp' not in sys.modules, 'security runtime imported uniconn.mcp!'\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", runtime_probe], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"Runtime DAG isolation failed:\n{proc.stderr}\n{proc.stdout}"
+
+
+def test_refactored_god_modules_under_900_loc() -> None:
+    """Модули, декомпозированные в этапах 4.1 и 4.4, строго меньше 900 строк."""
+    from pathlib import Path
+
+    root_dir = Path(__file__).resolve().parents[3]
+    refactored = (
+        "src/uniconn/mcp/hitl.py",
+        "src/uniconn/mcp/storage.py",
+        "src/uniconn/core/_hitl_contracts.py",
+        "src/uniconn/core/bridge.py",
+        "src/uniconn/core/_descriptors.py",
+        "src/uniconn/orchestration/scheduler.py",
+        "src/uniconn/orchestration/_step_engine.py",
+        "src/uniconn/orchestration/_fleet_runners.py",
+        "src/uniconn/cli/cmd_mcp.py",
+        "src/uniconn/cli/_mcp_config.py",
+        "src/uniconn/cli/_mcp_serve.py",
+        "src/uniconn/cli/_mcp_approvals.py",
+        "src/uniconn/cli/_mcp_admin.py",
+        "src/uniconn/transports/_winrm.py",
+        "src/uniconn/transports/_winrm_shell.py",
+        "src/uniconn/security/risk.py",
+        "src/uniconn/security/_risk_rules.py",
+        "src/uniconn/security/models.py",
+        "src/uniconn/security/approval.py",
+        "src/uniconn/security/_approval_store.py",
+    )
+    oversized: list[str] = []
+    for rel in refactored:
+        lines = len((root_dir / rel).read_text(encoding="utf-8").splitlines())
+        if lines >= 900:
+            oversized.append(f"{rel}: {lines} LOC")
+    assert oversized == [], f"Modules >= 900 LOC: {oversized}"
+
+
+def test_no_stale_dashboard_references_in_mcp_and_security() -> None:
+    """Код mcp/cli/security не содержит упоминаний удалённого Web Dashboard."""
+    from pathlib import Path
+
+    root_dir = Path(__file__).resolve().parents[3]
+    for rel in (
+        "src/uniconn/mcp/_server_gates.py",
+        "src/uniconn/mcp/hitl.py",
+        "src/uniconn/security/models.py",
+        "src/uniconn/security/approval.py",
+        "src/uniconn/security/url_validation.py",
+        "src/uniconn/cli/_mcp_config.py",
+    ):
+        text = (root_dir / rel).read_text(encoding="utf-8").lower()
+        assert "dashboard" not in text, f"Stale dashboard reference in {rel}"
 
 
 

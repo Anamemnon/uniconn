@@ -306,3 +306,18 @@ class TestCassetteRecordAndReplayModes:
             assert r2.text == "2"
             assert r1.text == "1"
 
+    def test_replay_unified_diff_and_no_removed_container_transports(self) -> None:
+        """Replay-diff использует compute_unified_diff, а прокси очищен от docker/podman/kubectl."""
+        import inspect
+
+        from uniconn._utils import compute_unified_diff
+        from uniconn.transports.replay import _proxy_advanced
+        from uniconn.transports.replay.models import _compute_unified_diff
+
+        assert _compute_unified_diff("x=1\n", "x=2\n", fromfile="a", tofile="b") == compute_unified_diff(
+            "x=1\n", "x=2\n", fromfile="a", tofile="b"
+        )
+        src = inspect.getsource(_proxy_advanced)
+        for dead in ("docker", "podman", "kubectl"):
+            assert dead not in src, f"Removed container transport check {dead!r} still in _proxy_advanced.py"
+

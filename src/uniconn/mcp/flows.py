@@ -15,6 +15,7 @@ from typing import Any
 from ..exceptions import ConfigurationError
 from ..orchestration.flow import Flow, SyncFlow
 from ..orchestration.task import Task
+from ..security.models import HITLPolicy
 from ._flow_checkpoints import (
     CHECKPOINT_TOKEN_PREFIX,
     MAX_CHECKPOINT_DECOMPRESSED_BYTES,
@@ -30,7 +31,7 @@ from ._flow_schema import (
     FlowSchemaGenerator,
     normalize_flow_tool_name,
 )
-from .models import HITLPolicy, MCPToolDefinition
+from .models import MCPToolDefinition
 
 
 class MCPFlowRegistry:

@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..orchestration.flow import Flow
 from ..orchestration.scheduler import coerce_to_flow
+from ..security.approval import ApprovalManager
 from ..security.ast_parser import CommandASTParser
-from ..security.models import PolicyDecision
+from ..security.models import ApprovalStatus, PolicyDecision
+from ..security.risk import ActionRiskClassifier
 from ..services.provisioning._fleet_plan import FleetChangePlan
 from ._server_gates import MCPServerGatesMixin, _parse_tags_list
 from .flows import (
@@ -20,8 +22,7 @@ from .flows import (
     FlowSchemaGenerator,
     MCPFlowRegistry,
 )
-from .hitl import ActionRiskClassifier, ApprovalManager
-from .models import ApprovalStatus, MCPHostEntry, MCPSecurityPolicy
+from .models import MCPHostEntry, MCPSecurityPolicy
 
 if TYPE_CHECKING:
     from .registry import MCPHostRegistry

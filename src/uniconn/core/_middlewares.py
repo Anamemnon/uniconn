@@ -150,6 +150,11 @@ class ContextMiddleware:
         return await call_next(request)
 
 
+def _enum_or_str_upper(value: Any) -> str:
+    """Нормализовать значение Enum или строки в верхний регистр."""
+    return str(getattr(value, "value", value)).upper()
+
+
 class HITLApprovalMiddleware:
     """Промежуточный слой двухфазного согласования Human-in-the-Loop (HITL) для CommandPipeline."""
 
@@ -159,12 +164,14 @@ class HITLApprovalMiddleware:
         *,
         policy: Any = None,
         manager: Any = None,
+        classifier: Any = None,
         is_production: bool = False,
     ) -> None:
         """Инициализировать HITLApprovalMiddleware."""
         self._conn = conn
         self._policy = policy
         self._manager = manager
+        self._classifier = classifier
         self._is_production = is_production
 
     @property
@@ -177,8 +184,20 @@ class HITLApprovalMiddleware:
         self._policy = value
 
     @property
+    def classifier(self) -> Any:
+        """Активный классификатор рисков (соответствующий RiskClassifierProtocol)."""
+        if self._classifier is not None:
+            return self._classifier
+        conn_cls = getattr(self._conn, "_risk_classifier", None)
+        if conn_cls is not None:
+            return conn_cls
+        from ._hitl_contracts import get_default_risk_classifier
+
+        return get_default_risk_classifier()
+
+    @property
     def manager(self) -> Any:
-        """Активный экземпляр ApprovalManager."""
+        """Активный экземпляр ApprovalGateProtocol / ApprovalManager."""
         if self._manager is not None:
             return self._manager
         conn_mgr = getattr(self._conn, "_approval_manager", None)
@@ -186,9 +205,9 @@ class HITLApprovalMiddleware:
             return conn_mgr
         pol = self.policy
         if pol is not None:
-            from ..mcp.hitl import ApprovalManager
+            from ._hitl_contracts import create_default_approval_gate
 
-            self._manager = ApprovalManager(policy=pol)
+            self._manager = create_default_approval_gate(pol)
             return self._manager
         return None
 
@@ -207,21 +226,19 @@ class HITLApprovalMiddleware:
         if pol is None or not getattr(pol, "enabled", False) or request.dry_run or _ACTIVE_DIAGNOSTIC_PROBE.get():
             return await call_next(request)
 
-        from ..mcp.hitl import ActionRiskClassifier
-        from ..mcp.models import ActionRiskTier
         from ._shell_quoting import parse_bool
 
         is_prod = self._is_production or parse_bool(
             self._conn.config.options.get("is_production"), default=False
         )
-        assessment = ActionRiskClassifier.classify_command(
+        assessment = self.classifier.classify_command(
             request.command,
             sudo=request.sudo,
             is_production=is_prod,
             policy=pol,
         )
         host = self._conn.config.host or self._conn.transport_name
-        if assessment.risk_tier == ActionRiskTier.TIER_3_FORBIDDEN:
+        if _enum_or_str_upper(assessment.risk_tier) == "FORBIDDEN":
             raise PermissionError(
                 f"Command {request.command!r} on host {host!r} is forbidden by HITL policy "
                 f"({'; '.join(assessment.reasons)})"
@@ -261,7 +278,6 @@ async def enforce_pipeline_hitl(
         return await call_next(request)
 
     from ..exceptions import ApprovalExpiredError, ApprovalRejectedError, ApprovalRequiredError
-    from ..mcp.models import ApprovalStatus
 
     appr_id = request.approval_id or request.transport_kwargs.pop("approval_id", None)
     hmac_params = {"command": request.command, "sudo": request.sudo, "cwd": cwd or ""}
@@ -301,7 +317,8 @@ async def enforce_pipeline_hitl(
                 req.approval_id,
                 timeout=getattr(eff_pol, "wait_timeout_seconds", 30.0),
             )
-            if decided.status == ApprovalStatus.APPROVED:
+            decided_status = _enum_or_str_upper(decided.status)
+            if decided_status == "APPROVED":
                 await manager.verify_and_consume(
                     req.approval_id,
                     target_host=host,
@@ -315,7 +332,7 @@ async def enforce_pipeline_hitl(
                 request.metadata["hitl_approval_id"] = req.approval_id
                 request.approval_id = None
                 return await call_next(request)
-            if decided.status == ApprovalStatus.REJECTED:
+            if decided_status == "REJECTED":
                 raise ApprovalRejectedError(
                     f"Command {request.command!r} on {host!r} was rejected by operator "
                     f"({decided.decided_by or 'operator'}): {decided.decision_reason or 'Rejected'}",
@@ -326,7 +343,7 @@ async def enforce_pipeline_hitl(
                     command=request.command,
                     host=host,
                 )
-            if decided.status == ApprovalStatus.EXPIRED:
+            if decided_status == "EXPIRED":
                 raise ApprovalExpiredError(
                     f"Approval request {decided.approval_id!r} for {request.command!r} expired",
                     approval_id=decided.approval_id,
@@ -334,7 +351,8 @@ async def enforce_pipeline_hitl(
                     command=request.command,
                     host=host,
                 )
-        detail = reason_suffix or f"tier={req.risk_tier.value}"
+        tier_val = getattr(req.risk_tier, "value", req.risk_tier)
+        detail = reason_suffix or f"tier={tier_val}"
         raise ApprovalRequiredError(
             f"Command {request.command!r} on {host!r} requires human operator approval "
             f"(approval_id={req.approval_id!r}, {detail})",

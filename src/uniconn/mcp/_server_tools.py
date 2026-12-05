@@ -6,10 +6,10 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..security.models import ApprovalStatus
 from ._tools_files import MCPFileToolsMixin
 from ._tools_governance import MCPGovernanceToolsMixin
 from ._tools_hosts import MCPHostToolsMixin
-from .models import ApprovalStatus
 
 
 class MCPServerToolsMixin(MCPHostToolsMixin, MCPFileToolsMixin, MCPGovernanceToolsMixin):

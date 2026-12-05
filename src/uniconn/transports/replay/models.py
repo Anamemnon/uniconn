@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import base64
-import difflib
 import json
 import re
 from collections.abc import Mapping
@@ -17,6 +16,7 @@ from typing import Annotated, Any, Literal, Self
 import yaml
 from pydantic import BaseModel, Field
 
+from ..._utils import compute_unified_diff
 from ...exceptions import (
     AuthenticationError,
     BMCCapabilityError,
@@ -524,10 +524,11 @@ def _compute_unified_diff(
     """Построить unified diff для двух строк или вернуть ``None``, если они идентичны."""
     if left_text == right_text:
         return None
-    left_lines = left_text.splitlines(keepends=True)
-    right_lines = right_text.splitlines(keepends=True)
-    return "".join(
-        difflib.unified_diff(left_lines, right_lines, fromfile=fromfile, tofile=tofile)
+    return compute_unified_diff(
+        left_text,
+        right_text,
+        fromfile=fromfile,
+        tofile=tofile,
     )
 
 

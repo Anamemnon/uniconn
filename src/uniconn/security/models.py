@@ -13,6 +13,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .ast_parser import ParsedCommandAST
+from .risk import ActionRiskClassifier, ActionRiskTier
 
 
 class PolicyDecision(StrEnum):
@@ -445,8 +446,6 @@ def build_auth_context(
 
     if risk_tier is None:
         if cmd_str.strip():
-            from ..mcp.risk_classifier import ActionRiskClassifier
-
             assessment = ActionRiskClassifier.classify_command(
                 cmd_str,
                 sudo=sudo or any(c.is_sudo for c in parsed_ast.atomic_commands),
@@ -509,10 +508,140 @@ def build_auth_context(
     )
 
 
+class ApprovalStatus(StrEnum):
+    """Статус жизненного цикла заявки на двухфазное подтверждение."""
+
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    CONSUMED = "CONSUMED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+
+
+class ApprovalRequest(BaseModel):
+    """Заявка на двухфазное согласование действия ИИ-агента (HITL)."""
+
+    approval_id: str = Field(description="Уникальный ID заявки (например, appr_7f9c2e1b)")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    expires_at: datetime
+    agent_id: str | None = None
+    tenant_id: str | None = None
+    target_host: str
+    tool_name: str
+    command: str | None = None
+    sudo: bool = False
+    cwd: str | None = None
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    risk_tier: ActionRiskTier
+    risk_reasons: list[str] = Field(default_factory=list)
+    diff: str | None = None
+    diff_sha256: str | None = None
+    status: ApprovalStatus = ApprovalStatus.PENDING
+    decided_by: str | None = None
+    decided_at: datetime | None = None
+    decision_reason: str | None = None
+    consumed_at: datetime | None = None
+    hmac_signature: str = Field(
+        description="Криптографическая подпись HMAC-SHA256 канонических параметров вызова"
+    )
+
+    def is_expired(self, now: datetime | None = None) -> bool:
+        """Проверить, истёк ли срок действия заявки."""
+        ref = now or datetime.now(UTC)
+        return ref >= self.expires_at
+
+    def remaining_seconds(self, now: datetime | None = None) -> float:
+        """Вернуть оставшееся время жизни заявки в секундах (не меньше 0.0)."""
+        ref = now or datetime.now(UTC)
+        return max(0.0, round((self.expires_at - ref).total_seconds(), 3))
+
+    def to_public_dict(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Преобразовать заявку в JSON-совместимый словарь для агента и CLI."""
+        return {
+            "approval_id": self.approval_id,
+            "status": self.status.value,
+            "target_host": self.target_host,
+            "tool_name": self.tool_name,
+            "command": self.command,
+            "sudo": self.sudo,
+            "cwd": self.cwd,
+            "parameters": dict(self.parameters),
+            "risk_tier": self.risk_tier.value,
+            "risk_reasons": list(self.risk_reasons),
+            "diff": self.diff,
+            "agent_id": self.agent_id,
+            "tenant_id": self.tenant_id,
+            "created_at": self.created_at.isoformat(),
+            "expires_at": self.expires_at.isoformat(),
+            "remaining_seconds": self.remaining_seconds(now),
+            "decided_by": self.decided_by,
+            "decided_at": self.decided_at.isoformat() if self.decided_at else None,
+            "decision_reason": self.decision_reason,
+            "consumed_at": self.consumed_at.isoformat() if self.consumed_at else None,
+            "hmac_signature": self.hmac_signature,
+        }
+
+
+class HITLPolicy(BaseModel):
+    """Конфигурация политики Human-in-the-Loop (HITL) и двухфазных подтверждений."""
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool = False
+    require_approval_for: tuple[ActionRiskTier, ...] = (ActionRiskTier.TIER_2_DESTRUCTIVE,)
+    prod_require_approval_for: tuple[ActionRiskTier, ...] = (
+        ActionRiskTier.TIER_1_MUTATING,
+        ActionRiskTier.TIER_2_DESTRUCTIVE,
+    )
+    prod_groups: tuple[str, ...] = ("prod", "production", "prd", "critical")
+    timeout_seconds: float = Field(default=300.0, gt=0.0)
+    wait_for_approval: bool = False
+    wait_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    channels: tuple[str, ...] = ("cli",)
+    store_path: str | None = None
+    webhook_url: str | None = None
+    webhook_secret: str | None = None
+    audit_log_path: str | None = None
+    allow_operator_override: bool = True
+
+    def is_production_groups(self, groups: Sequence[str]) -> bool:
+        """Определить, относится ли хост со списком групп к production-контуру."""
+        prod_set = {g.strip().lower() for g in self.prod_groups if g.strip()}
+        return any(str(g).strip().lower() in prod_set for g in groups)
+
+    def requires_approval(self, tier: ActionRiskTier, *, is_production: bool = False) -> bool:
+        """Проверить, требует ли указанный уровень риска подтверждения оператором."""
+        if not self.enabled or tier == ActionRiskTier.TIER_3_FORBIDDEN:
+            return False
+        active_tiers = (
+            self.prod_require_approval_for if is_production else self.require_approval_for
+        )
+        return tier in active_tiers
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Вернуть публичную сводку политики HITL без раскрытия секретов."""
+        return {
+            "enabled": self.enabled,
+            "require_approval_for": [t.value for t in self.require_approval_for],
+            "prod_require_approval_for": [t.value for t in self.prod_require_approval_for],
+            "prod_groups": list(self.prod_groups),
+            "timeout_seconds": self.timeout_seconds,
+            "wait_for_approval": self.wait_for_approval,
+            "wait_timeout_seconds": self.wait_timeout_seconds,
+            "channels": list(self.channels),
+            "store_path": self.store_path,
+            "webhook_configured": bool(self.webhook_url),
+            "allow_operator_override": self.allow_operator_override,
+        }
+
+
 __all__ = [
     "ActionContext",
+    "ApprovalRequest",
+    "ApprovalStatus",
     "AuthContext",
     "EnvironmentContext",
+    "HITLPolicy",
     "PolicyDecision",
     "PolicyEvaluationResult",
     "PolicyGuardrailConfig",

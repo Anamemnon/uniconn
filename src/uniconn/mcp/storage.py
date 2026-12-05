@@ -23,17 +23,28 @@ import threading
 import time
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, Self, runtime_checkable
+from typing import Any, Self
 
-from ..core.resilience import LoopBoundResource
 from ..exceptions import ConcurrencyConflictError
+from ..security._approval_store import (
+    _META_STATE_NAMESPACE,
+    HITL_STATE_NAMESPACE,
+    InMemoryStateStore,
+    StateRecord,
+    StateStore,
+    _clone_json_dict,
+    _compute_expires_at,
+    _normalize_status,
+    _normalize_tenant_id,
+    _tenant_matches,
+    _validate_namespace_and_key,
+    register_approval_store_resolver,
+    sync_meta_secret,
+)
 
 DEFAULT_STATE_DB_PATH: Path = Path.home() / ".uniconn" / "state.db"
-HITL_STATE_NAMESPACE: str = "hitl_approvals"
 FLOW_CHECKPOINT_NAMESPACE: str = "flow_checkpoints"
-_META_STATE_NAMESPACE: str = "_uniconn_meta"
 
 _SQLITE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -59,315 +70,6 @@ _SQLITE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         ON state_entries (namespace, expires_at)
     """,
 )
-
-
-def _normalize_tenant_id(tenant_id: str | None) -> str | None:
-    """Нормализовать идентификатор арендатора (пустые строки приводятся к ``None``)."""
-    return tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else None
-
-
-def _tenant_matches(
-    record_tenant: str | None,
-    query_tenant: str | None,
-    *,
-    strict_tenant: bool,
-) -> bool:
-    """Проверить соответствие арендатора записи с учётом режима ``strict_tenant``."""
-    if strict_tenant or query_tenant is not None:
-        return record_tenant == query_tenant
-    return True
-
-
-def _clone_json_dict(value: Mapping[str, Any]) -> dict[str, Any]:
-    """Сделать глубокую JSON-совместимую копию словаря для защиты от мутаций извне."""
-    raw = json.dumps(dict(value), ensure_ascii=False)
-    loaded = json.loads(raw)
-    if not isinstance(loaded, dict):
-        raise ValueError("StateStore record value must serialize to a JSON object")
-    return loaded
-
-
-def _normalize_status(status: str | None) -> str | None:
-    """Нормализовать строковый статус (пустые строки приводятся к ``None``)."""
-    return status.strip() if isinstance(status, str) and status.strip() else None
-
-
-def _compute_expires_at(now: float, ttl_seconds: float | None) -> float | None:
-    """Проверить конечность ``ttl_seconds`` и вычислить ``expires_at``."""
-    if ttl_seconds is None:
-        return None
-    ttl_val = float(ttl_seconds)
-    if not math.isfinite(ttl_val):
-        raise ValueError("ttl_seconds must be a finite number")
-    return now + max(0.0, ttl_val)
-
-
-def _validate_namespace_and_key(namespace: str, key: str) -> tuple[str, str]:
-    ns = namespace.strip()
-    k = key.strip()
-    if not ns:
-        raise ValueError("StateStore namespace must not be empty")
-    if not k:
-        raise ValueError("StateStore key must not be empty")
-    return ns, k
-
-
-def _clone_record(rec: StateRecord) -> StateRecord:
-    """Создать копию ``StateRecord`` с глубокой копией ``value``."""
-    return StateRecord(
-        namespace=rec.namespace,
-        key=rec.key,
-        value=_clone_json_dict(rec.value),
-        tenant_id=rec.tenant_id,
-        status=rec.status,
-        version=rec.version,
-        created_at=rec.created_at,
-        updated_at=rec.updated_at,
-        expires_at=rec.expires_at,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class StateRecord:
-    """Иммутабельная запись состояния с версией CAS, метаданными арендатора и TTL."""
-
-    namespace: str
-    key: str
-    value: dict[str, Any]
-    tenant_id: str | None = None
-    status: str | None = None
-    version: int = 1
-    created_at: float = 0.0
-    updated_at: float = 0.0
-    expires_at: float | None = None
-
-    def is_expired(self, now: float | None = None) -> bool:
-        """Проверить, истёк ли срок жизни записи ``expires_at``."""
-        if self.expires_at is None:
-            return False
-        ref = time.time() if now is None else float(now)
-        return ref >= self.expires_at
-
-
-@runtime_checkable
-class StateStore(Protocol):
-    """Минимальный асинхронный контракт хранилища состояния с CAS, TTL и изоляцией тенантов."""
-
-    async def get(
-        self,
-        namespace: str,
-        key: str,
-        *,
-        tenant_id: str | None = None,
-        strict_tenant: bool = False,
-    ) -> StateRecord | None:
-        """Получить запись по ``(namespace, key)`` с проверкой ``tenant_id`` (или ``None``)."""
-        ...
-
-    async def put(
-        self,
-        namespace: str,
-        key: str,
-        value: Mapping[str, Any],
-        *,
-        tenant_id: str | None = None,
-        status: str | None = None,
-        ttl_seconds: float | None = None,
-        expected_version: int | None = None,
-    ) -> StateRecord:
-        """Атомарно сохранить запись.
-
-        Семантика ``expected_version``:
-        - ``0``: вставка только новой записи (при существовании — ``ConcurrencyConflictError``);
-        - ``>= 1``: оптимистическое обновление CAS (при расхождении версии — ``ConcurrencyConflictError``);
-        - ``None``: безусловный upsert с инкрементом версии.
-        """
-        ...
-
-    async def list(
-        self,
-        namespace: str,
-        *,
-        tenant_id: str | None = None,
-        strict_tenant: bool = False,
-        status: str | None = None,
-        include_expired: bool = False,
-    ) -> list[StateRecord]:
-        """Вернуть список записей namespace (отсортированных по ``created_at DESC``)."""
-        ...
-
-    async def delete(self, namespace: str, key: str) -> bool:
-        """Удалить запись по ``(namespace, key)``; вернуть ``True``, если запись существовала."""
-        ...
-
-    async def prune_expired(self, namespace: str, *, now: float | None = None) -> int:
-        """Удалить просроченные записи ``expires_at <= now`` и вернуть количество удалённых строк."""
-        ...
-
-    async def close(self) -> None:
-        """Освободить ресурсы подключения хранилища."""
-        ...
-
-
-class InMemoryStateStore:
-    """Zero-disk асинхронное хранилище в памяти (режим по умолчанию для SDK и тестов)."""
-
-    def __init__(self) -> None:
-        """Инициализировать пустое in-memory хранилище."""
-        self._lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
-        self._entries: dict[tuple[str, str], StateRecord] = {}
-
-    @property
-    def _lock(self) -> asyncio.Lock:
-        return self._lock_holder.get()
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *args: object) -> None:
-        await self.close()
-
-    async def get(
-        self,
-        namespace: str,
-        key: str,
-        *,
-        tenant_id: str | None = None,
-        strict_tenant: bool = False,
-    ) -> StateRecord | None:
-        """Получить запись из памяти с проверкой ``tenant_id``."""
-        ns, k = _validate_namespace_and_key(namespace, key)
-        norm_tenant = _normalize_tenant_id(tenant_id)
-        async with self._lock:
-            rec = self._entries.get((ns, k))
-            if rec is None:
-                return None
-            if not _tenant_matches(rec.tenant_id, norm_tenant, strict_tenant=strict_tenant):
-                return None
-            return _clone_record(rec)
-
-    async def put(
-        self,
-        namespace: str,
-        key: str,
-        value: Mapping[str, Any],
-        *,
-        tenant_id: str | None = None,
-        status: str | None = None,
-        ttl_seconds: float | None = None,
-        expected_version: int | None = None,
-    ) -> StateRecord:
-        """Атомарно записать или обновить запись с проверкой ``expected_version``."""
-        ns, k = _validate_namespace_and_key(namespace, key)
-        if expected_version is not None and expected_version < 0:
-            raise ValueError("expected_version must be >= 0 or None")
-        norm_tenant = _normalize_tenant_id(tenant_id)
-        norm_status = _normalize_status(status)
-        cloned_val = _clone_json_dict(value)
-        now = time.time()
-        expires_at = _compute_expires_at(now, ttl_seconds)
-
-        async with self._lock:
-            existing = self._entries.get((ns, k))
-            if expected_version == 0:
-                if existing is not None:
-                    raise ConcurrencyConflictError(
-                        f"State entry ({ns!r}, {k!r}) already exists (version={existing.version})",
-                        namespace=ns,
-                        key=k,
-                        expected_version=0,
-                        actual_version=existing.version,
-                    )
-                new_version = 1
-                created_at = now
-            elif expected_version is not None:
-                if existing is None or existing.version != expected_version:
-                    actual_v = existing.version if existing is not None else None
-                    raise ConcurrencyConflictError(
-                        f"CAS version mismatch for ({ns!r}, {k!r}): "
-                        f"expected={expected_version}, actual={actual_v}",
-                        namespace=ns,
-                        key=k,
-                        expected_version=expected_version,
-                        actual_version=actual_v,
-                    )
-                new_version = existing.version + 1
-                created_at = existing.created_at
-            else:
-                new_version = (existing.version + 1) if existing is not None else 1
-                created_at = existing.created_at if existing is not None else now
-
-            stored = StateRecord(
-                namespace=ns,
-                key=k,
-                value=cloned_val,
-                tenant_id=norm_tenant,
-                status=norm_status,
-                version=new_version,
-                created_at=created_at,
-                updated_at=now,
-                expires_at=expires_at,
-            )
-            self._entries[(ns, k)] = stored
-            return _clone_record(stored)
-
-    async def list(
-        self,
-        namespace: str,
-        *,
-        tenant_id: str | None = None,
-        strict_tenant: bool = False,
-        status: str | None = None,
-        include_expired: bool = False,
-    ) -> list[StateRecord]:
-        """Вернуть список записей namespace с фильтрацией по арендатору, статусу и TTL."""
-        ns = namespace.strip()
-        if not ns:
-            raise ValueError("StateStore namespace must not be empty")
-        norm_tenant = _normalize_tenant_id(tenant_id)
-        norm_status = _normalize_status(status)
-        now = time.time()
-
-        async with self._lock:
-            matched: list[StateRecord] = []
-            for (rec_ns, _), rec in self._entries.items():
-                if rec_ns != ns:
-                    continue
-                if not include_expired and rec.is_expired(now):
-                    continue
-                if not _tenant_matches(rec.tenant_id, norm_tenant, strict_tenant=strict_tenant):
-                    continue
-                if norm_status is not None and rec.status != norm_status:
-                    continue
-                matched.append(_clone_record(rec))
-        matched.sort(key=lambda r: (r.created_at, r.key), reverse=True)
-        return matched
-
-    async def delete(self, namespace: str, key: str) -> bool:
-        """Удалить запись из памяти."""
-        ns, k = _validate_namespace_and_key(namespace, key)
-        async with self._lock:
-            return self._entries.pop((ns, k), None) is not None
-
-    async def prune_expired(self, namespace: str, *, now: float | None = None) -> int:
-        """Удалить просроченные записи ``namespace`` из памяти."""
-        ns = namespace.strip()
-        if not ns:
-            raise ValueError("StateStore namespace must not be empty")
-        ref = time.time() if now is None else float(now)
-        async with self._lock:
-            to_delete = [
-                pair
-                for pair, rec in self._entries.items()
-                if pair[0] == ns and rec.is_expired(ref)
-            ]
-            for pair in to_delete:
-                self._entries.pop(pair, None)
-            return len(to_delete)
-
-    async def close(self) -> None:
-        """No-op закрытие in-memory хранилища."""
-        return None
 
 
 def _close_sqlite_conn(conn: sqlite3.Connection) -> None:
@@ -903,28 +605,7 @@ def resolve_state_store(
     return InMemoryStateStore(), None
 
 
-async def sync_meta_secret(
-    store: StateStore,
-    meta_key: str,
-    candidate: str,
-) -> str:
-    """Атомарно прочитать или зарегистрировать общий системный секрет в ``_uniconn_meta`` через CAS."""
-    existing = await store.get(_META_STATE_NAMESPACE, meta_key)
-    if existing is not None and isinstance(existing.value.get("secret"), str) and existing.value["secret"]:
-        return str(existing.value["secret"])
-    try:
-        await store.put(
-            _META_STATE_NAMESPACE,
-            meta_key,
-            {"secret": candidate},
-            expected_version=0,
-        )
-        return candidate
-    except ConcurrencyConflictError:
-        winner = await store.get(_META_STATE_NAMESPACE, meta_key)
-        if winner is not None and isinstance(winner.value.get("secret"), str) and winner.value["secret"]:
-            return str(winner.value["secret"])
-        return candidate
+register_approval_store_resolver(resolve_state_store)
 
 
 __all__ = [
@@ -935,4 +616,6 @@ __all__ = [
     "SQLiteStateStore",
     "StateRecord",
     "StateStore",
+    "resolve_state_store",
+    "sync_meta_secret",
 ]

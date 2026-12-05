@@ -569,3 +569,20 @@ class TestWindowsProvisioningSyncPoolAndPerformance:
         # Список байт
         assert _normalize_binary_bytes([0x0A, 0x0B]) == b"\x0a\x0b"
 
+    def test_unified_diff_delegates_to_shared_utils(self) -> None:
+        """Windows и security unified diff используют общий хелпер compute_unified_diff."""
+        from uniconn._utils import compute_unified_diff
+        from uniconn.security._risk_rules import build_unified_diff
+        from uniconn.services.provisioning.windows import _compute_unified_diff
+
+        win_diff = _compute_unified_diff("a\nb\n", "a\nc\n", target_label="registry")
+        shared_diff = compute_unified_diff("a\nb\n", "a\nc\n", fromfile="a/registry", tofile="b/registry")
+        assert win_diff == shared_diff
+
+        risk_diff = build_unified_diff("/tmp/cfg.env", "TOKEN=old_secret\n", "TOKEN=supersecret123456\n", max_lines=50)
+        assert "supersecret123456" not in risk_diff
+        assert "--- a/tmp/cfg.env" in risk_diff
+        assert "+++ b/tmp/cfg.env" in risk_diff
+        no_change_diff = build_unified_diff("/tmp/cfg.env", "TOKEN=same", "TOKEN=same\n")
+        assert "@@ (no textual changes) @@" in no_change_diff
+

@@ -28,7 +28,10 @@ from ..orchestration.flow import Flow
 from ..orchestration.models import FlowReport
 from ..orchestration.scheduler import compute_active_tasks_by_tags
 from ..orchestration.task import Task
-from .models import ActionRiskTier, HITLPolicy, MCPHostEntry, RiskAssessment
+from ..security._approval_store import _normalize_tenant_id
+from ..security.models import HITLPolicy
+from ..security.risk import ActionRiskTier, RiskAssessment
+from .models import MCPHostEntry
 from .storage import (
     FLOW_CHECKPOINT_NAMESPACE,
     SQLiteStateStore,
@@ -405,9 +408,7 @@ class FlowCheckpointStore:
             self._secret_synced = True
             return self._signing_key
 
-    @staticmethod
-    def _normalize_tenant_id(tenant_id: str | None) -> str | None:
-        return tenant_id.strip() if isinstance(tenant_id, str) and tenant_id.strip() else None
+    _normalize_tenant_id = staticmethod(_normalize_tenant_id)
 
     def encode_token(
         self,

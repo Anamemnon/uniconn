@@ -558,3 +558,20 @@ class TestStorageAndHITLChannelPlugins:
         finally:
             if hasattr(store, "close_sync"):
                 store.close_sync()  # type: ignore[union-attr]
+
+    def test_hitl_channel_plugin_override_replaces_builtin_terminal(self) -> None:
+        """Программная регистрация плагина 'terminal' перекрывает встроенный канал даже после импорта mcp.hitl."""
+
+        class CustomTerminalChannel:
+            def __init__(self, *, policy: HITLPolicy | None = None) -> None:
+                self.policy = policy
+
+            async def notify(self, request: ApprovalRequest) -> dict[str, Any] | None:
+                del request
+                return None
+
+        PluginLoader.register("hitl_channels", "terminal", CustomTerminalChannel)
+        mgr = ApprovalManager(policy=HITLPolicy(enabled=True, channels=("terminal",)))
+        assert len(mgr._channels) == 1
+        assert isinstance(mgr._channels[0], CustomTerminalChannel)
+        assert mgr._channels[0].policy == mgr.policy

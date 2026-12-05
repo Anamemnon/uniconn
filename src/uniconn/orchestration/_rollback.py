@@ -22,8 +22,8 @@ if TYPE_CHECKING:
     from ..core.connection import Connection
     from ..pool.connection_pool import ConnectionPool
     from ._barrier_window import _BarrierConnectionWindow, _WindowedHostConn
+    from ._step_engine import _TaskExecutionEngine
     from .flow import Flow
-    from .scheduler import _TaskExecutionEngine
 
 _logger = get_logger("uniconn.orchestration.rollback")
 

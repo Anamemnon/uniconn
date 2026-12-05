@@ -325,4 +325,117 @@ class TestReviewRefinements:
             )
         mock_transport.disconnect.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_hitl_approval_middleware_works_with_protocol_only_without_mcp(self) -> None:
+        """HITLApprovalMiddleware работает через абстрактные Protocol-контракты без импорта security/mcp."""
+        from types import SimpleNamespace
+
+        from uniconn.core._hitl_contracts import ApprovalGateProtocol, RiskClassifierProtocol
+        from uniconn.core._middlewares import HITLApprovalMiddleware
+        from uniconn.exceptions import ApprovalRejectedError
+
+        class _StubClassifier:
+            def classify_command(
+                self,
+                command: str,
+                *,
+                sudo: bool = False,
+                is_production: bool = False,
+                policy: object = None,
+            ) -> SimpleNamespace:
+                del sudo, is_production, policy
+                if "mkfs" in command:
+                    return SimpleNamespace(risk_tier="FORBIDDEN", reasons=("forbidden op",), requires_approval=False)
+                if "systemctl" in command:
+                    return SimpleNamespace(risk_tier="DESTRUCTIVE", reasons=("needs review",), requires_approval=True)
+                return SimpleNamespace(risk_tier="SAFE", reasons=("read-only",), requires_approval=False)
+
+        class _StubGate:
+            def __init__(self, decision: str = "APPROVED") -> None:
+                self.policy = SimpleNamespace(enabled=True, wait_for_approval=True, wait_timeout_seconds=1.0)
+                self._decision = decision
+                self.consumed: list[str] = []
+
+            async def create_request(self, **kwargs: object) -> SimpleNamespace:
+                del kwargs
+                return SimpleNamespace(
+                    approval_id="appr_proto_1",
+                    status="PENDING",
+                    decided_by=None,
+                    decision_reason=None,
+                    risk_tier="DESTRUCTIVE",
+                )
+
+            async def wait_for_decision(self, approval_id: str, *, timeout: float | None = None) -> SimpleNamespace:
+                del timeout
+                return SimpleNamespace(
+                    approval_id=approval_id,
+                    status=self._decision,
+                    decided_by="proto-op",
+                    decision_reason="ok" if self._decision == "APPROVED" else "denied",
+                    risk_tier="DESTRUCTIVE",
+                )
+
+            async def verify_and_consume(self, approval_id: str, **kwargs: object) -> SimpleNamespace:
+                del kwargs
+                self.consumed.append(approval_id)
+                return SimpleNamespace(
+                    approval_id=approval_id,
+                    status="CONSUMED",
+                    decided_by="proto-op",
+                    decision_reason="ok",
+                    risk_tier="DESTRUCTIVE",
+                )
+
+        classifier = _StubClassifier()
+        gate_ok = _StubGate(decision="APPROVED")
+        assert isinstance(classifier, RiskClassifierProtocol)
+        assert isinstance(gate_ok, ApprovalGateProtocol)
+
+        conn = Connection.from_uri("local://")
+        mw = HITLApprovalMiddleware(
+            conn,
+            policy=gate_ok.policy,
+            manager=gate_ok,
+            classifier=classifier,
+        ).attach(conn)
+
+        async def _next_ok(r: CommandRequest) -> Result:
+            return Result(exit_code=0, stdout="done", stderr="", duration=0.01, command=r.command, host="localhost")
+
+        with pytest.raises(PermissionError, match="forbidden"):
+            await mw(CommandRequest(raw_command="mkfs.ext4 /dev/sda", command="mkfs.ext4 /dev/sda", exec_command="mkfs.ext4 /dev/sda"), _next_ok)
+
+        res = await mw(CommandRequest(raw_command="systemctl stop nginx", command="systemctl stop nginx", exec_command="systemctl stop nginx"), _next_ok)
+        assert res.ok is True
+        assert gate_ok.consumed == ["appr_proto_1"]
+
+        cloned = conn.copy()
+        cloned_mws = [m for m in cloned.pipeline.middlewares if isinstance(m, HITLApprovalMiddleware)]
+        assert len(cloned_mws) == 1
+        assert cloned_mws[0]._classifier is classifier
+
+        gate_deny = _StubGate(decision="REJECTED")
+        mw_deny = HITLApprovalMiddleware(conn, policy=gate_deny.policy, manager=gate_deny, classifier=classifier)
+        with pytest.raises(ApprovalRejectedError, match="denied"):
+            await mw_deny(CommandRequest(raw_command="systemctl stop nginx", command="systemctl stop nginx", exec_command="systemctl stop nginx"), _next_ok)
+
+    def test_coerce_hitl_policy_preserves_duck_typed_fields(self) -> None:
+        """Провайдер _create_default_gate сохраняет поля duck-typed политики при конвертации в HITLPolicy."""
+        from types import SimpleNamespace
+
+        from uniconn.core._hitl_contracts import create_default_approval_gate
+        from uniconn.security.approval import HITLPolicy, derive_webhook_secret
+
+        duck = SimpleNamespace(enabled=True, wait_for_approval=True, wait_timeout_seconds=12.5)
+        gate = create_default_approval_gate(duck)
+        assert isinstance(gate.policy, HITLPolicy)
+        assert gate.policy.enabled is True
+        assert gate.policy.wait_for_approval is True
+        assert gate.policy.wait_timeout_seconds == 12.5
+
+        sig1 = derive_webhook_secret(HITLPolicy(enabled=True), "master-secret")
+        sig2 = derive_webhook_secret(HITLPolicy(enabled=True), "master-secret")
+        assert sig1 == sig2 and len(sig1) == 64
+
 

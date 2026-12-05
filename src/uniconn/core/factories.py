@@ -442,7 +442,7 @@ def clone_connection(
             conn.auto_diagnostics if auto_diagnostics is None else auto_diagnostics
         ),
     )
-    for attr in ("_hitl_policy", "_approval_manager"):
+    for attr in ("_hitl_policy", "_approval_manager", "_risk_classifier"):
         if hasattr(conn, attr):
             setattr(new_conn, attr, getattr(conn, attr))
 
@@ -460,6 +460,7 @@ def clone_connection(
                 new_conn,
                 policy=mw._policy,
                 manager=mw._manager,
+                classifier=mw._classifier,
                 is_production=mw._is_production,
             ).attach(new_conn)
         elif not isinstance(mw, _DEFAULT_MW_TYPES) and not isinstance(

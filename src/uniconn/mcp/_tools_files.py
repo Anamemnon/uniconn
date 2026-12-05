@@ -19,7 +19,9 @@ from ..exceptions import (
     FileTransferError,
     TimeoutError,
 )
+from ..security._risk_rules import build_unified_diff
 from ..security.models import PolicyDecision
+from ..security.risk import ActionRiskClassifier
 from ..services.files import FileOperationsService
 from ..transports.base import (
     BaseTransport,
@@ -28,7 +30,6 @@ from ..transports.base import (
     supports_capability,
 )
 from ._server_gates import MCPServerGatesMixin, _sanitize_json_value
-from .hitl import ActionRiskClassifier, build_unified_diff
 from .models import MCPHostEntry, MCPSecurityPolicy
 
 if TYPE_CHECKING:

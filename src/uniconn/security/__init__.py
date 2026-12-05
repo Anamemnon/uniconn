@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from ..exceptions import PolicyEngineUnavailableError, PolicyError, PolicyViolationError
+from .approval import ApprovalChannel, ApprovalManager
 from .ast_parser import (
     AtomicCommand,
     CommandASTParser,
@@ -35,8 +36,11 @@ from .engine import (
 )
 from .models import (
     ActionContext,
+    ApprovalRequest,
+    ApprovalStatus,
     AuthContext,
     EnvironmentContext,
+    HITLPolicy,
     PolicyDecision,
     PolicyEvaluationResult,
     PolicyGuardrailConfig,
@@ -47,17 +51,26 @@ from .models import (
     is_within_maintenance_windows,
 )
 from .regex_safety import validate_safe_regex
+from .risk import ActionRiskClassifier, ActionRiskLevel, ActionRiskTier, RiskAssessment
 from .url_validation import build_ssrf_safe_opener, validate_outbound_url
 
 __all__ = [
     "BUILTIN_POLICY_PRESETS",
     "ActionContext",
+    "ActionRiskClassifier",
+    "ActionRiskLevel",
+    "ActionRiskTier",
+    "ApprovalChannel",
+    "ApprovalManager",
+    "ApprovalRequest",
+    "ApprovalStatus",
     "AtomicCommand",
     "AuthContext",
     "CommandASTParser",
     "DeclarativePolicyRule",
     "EmbeddedPolicyEngine",
     "EnvironmentContext",
+    "HITLPolicy",
     "OPAPolicyEngine",
     "ParsedCommandAST",
     "PolicyDecision",
@@ -75,6 +88,7 @@ __all__ = [
     "PolicyViolationError",
     "PowerShellASTParser",
     "ResourceContext",
+    "RiskAssessment",
     "SubjectContext",
     "build_auth_context",
     "build_ssrf_safe_opener",

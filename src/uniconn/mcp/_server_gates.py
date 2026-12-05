@@ -12,23 +12,23 @@ from ..exceptions import ApprovalRejectedError, PolicyViolationError
 from ..result import _serialize_parsed_value
 from ..security.ast_parser import CommandASTParser, ParsedCommandAST
 from ..security.models import (
+    ApprovalRequest,
+    ApprovalStatus,
     AuthContext,
     PolicyDecision,
     PolicyEvaluationResult,
     build_auth_context,
 )
+from ..security.risk import ActionRiskTier
 from .auth import CallerIdentity, get_current_caller
 from .models import (
-    ActionRiskTier,
-    ApprovalRequest,
-    ApprovalStatus,
     MCPHostEntry,
     MCPSecurityPolicy,
 )
 
 if TYPE_CHECKING:
+    from ..security.approval import ApprovalManager
     from ..security.engine import PolicyEngine
-    from .hitl import ApprovalManager
     from .registry import MCPHostRegistry
 
 
@@ -64,7 +64,7 @@ def _build_pending_approval_payload(
         "approval": req.to_public_dict(),
         "next_step": (
             f"Action requires human operator approval (id={req.approval_id}). "
-            f"Operator can run 'uniconn approval approve {req.approval_id}' or approve in the Dashboard. "
+            f"Operator can run 'uniconn approval approve {req.approval_id}'. "
             f"Then call 'uniconn_wait_approval' or re-invoke {req.tool_name!r} with approval_id={req.approval_id!r}."
         ),
     }

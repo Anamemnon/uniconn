@@ -301,8 +301,8 @@ class PolicyGuardrailMiddleware:
         conn_mgr = getattr(self._conn, "_approval_manager", None) if self._conn is not None else None
         if conn_mgr is not None:
             return conn_mgr
-        from ..mcp.hitl import ApprovalManager
-        from ..mcp.models import HITLPolicy
+        from .approval import ApprovalManager
+        from .models import HITLPolicy
 
         hitl_pol = (
             getattr(self._conn, "_hitl_policy", None)
@@ -330,8 +330,7 @@ class PolicyGuardrailMiddleware:
         if not self._config.enabled or request.dry_run or _ACTIVE_DIAGNOSTIC_PROBE.get():
             return await call_next(request)
 
-        from ..mcp.hitl import ActionRiskClassifier
-        from ..mcp.models import ActionRiskTier
+        from .risk import ActionRiskClassifier, ActionRiskTier
 
         opts: Mapping[str, Any] = self._conn.config.options if self._conn is not None else {}
         host = (

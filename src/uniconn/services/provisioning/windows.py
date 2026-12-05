@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import base64
-import difflib
 import json
 import sys
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..._utils import compute_unified_diff
 from ...core._shell_quoting import ps_quote as _hardened_ps_quote
 from ...result import EnsureResult
 from ..facts import _is_windows_remote_connection
@@ -160,17 +160,15 @@ def _compute_unified_diff(
     """Сформировать компактный unified diff для изменённого ресурса Windows."""
     if before_text == after_text:
         return None
-    b_lines = before_text.splitlines(keepends=True) if before_text else []
-    a_lines = after_text.splitlines(keepends=True) if after_text else []
-    diff = "".join(
-        difflib.unified_diff(
-            b_lines,
-            a_lines,
+    return (
+        compute_unified_diff(
+            before_text or None,
+            after_text,
             fromfile=f"a/{target_label}",
             tofile=f"b/{target_label}",
         )
+        or None
     )
-    return diff or None
 
 
 def build_windows_service_ps_script(

@@ -59,7 +59,7 @@ class _CassetteAdvancedMixin(_CassetteMatchingMixin):
                 return True
             if self._wrapped is not None:
                 return supports_capability(self._wrapped, TunnelCapableTransport)
-            return self.name in ("ssh", "kubectl", "docker", "podman")
+            return self.name == "ssh"
         return isinstance(self, protocol)
 
     @contextlib.asynccontextmanager
@@ -104,7 +104,7 @@ class _CassetteAdvancedMixin(_CassetteMatchingMixin):
     ) -> AsyncIterator[int]:
         """Открыть обратный проброс порта через обёрнутый транспорт или эмулировать в кассете."""
         if self._can_replay():
-            if not self._supports_capability(TunnelCapableTransport) or self.name in ("docker", "podman", "kubectl"):
+            if not self._supports_capability(TunnelCapableTransport):
                 raise CapabilityNotSupportedError(
                     f"forward_remote_port not supported for {self.name} transport",
                     host=self.config.host,

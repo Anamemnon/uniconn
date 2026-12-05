@@ -11,9 +11,9 @@ from .._logging import SecretMaskingFilter
 from ..parsing import ParseSpec
 from ..security.ast_parser import CommandASTParser
 from ..security.models import PolicyDecision
+from ..security.risk import ActionRiskClassifier
 from ..services.facts_models import HostFacts, diff_facts
 from ._server_gates import MCPServerGatesMixin, _sanitize_json_value
-from .hitl import ActionRiskClassifier
 from .models import MCPHostEntry, MCPSecurityPolicy
 
 if TYPE_CHECKING:

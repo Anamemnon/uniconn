@@ -1,5 +1,5 @@
 # src/uniconn/security/url_validation.py
-"""Единый валидатор исходящих HTTP/HTTPS URL с защитой от SSRF (OPA, Webhooks, Dashboard)."""
+"""Единый валидатор исходящих HTTP/HTTPS URL с защитой от SSRF (OPA, Webhooks)."""
 
 from __future__ import annotations
 
