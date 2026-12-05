@@ -657,6 +657,42 @@ class TestPatternTriggerAndTimelineAndWatchdog:
         assert await cleaner.cleanup_stale(conn, max_age_seconds=10) == []
         assert len(executed) >= 8
 
+    async def test_direct_stream_collector_stop_propagates_external_cancellation(self) -> None:
+        """Внешняя отмена DirectStreamCollector.stop() не глотается и очищает _task."""
+        import asyncio
+        from typing import Any
+
+        import pytest
+
+        from uniconn.background import DirectStreamCollector, LogPipeline
+
+        stream_started = asyncio.Event()
+
+        async def _blocking_stream(command: str, **_kw: Any):
+            _ = command
+            stream_started.set()
+            yield "boot\n"
+            await asyncio.sleep(5.0)
+
+        conn = make_connection(lambda cmd, **kw: make_result("", command=cmd))
+        conn.stream = _blocking_stream  # type: ignore[method-assign]
+        collector = DirectStreamCollector(
+            connection=conn,
+            name="uart_cancel",
+            command="cat /dev/ttyUSB0",
+            pipeline=LogPipeline([]),
+        )
+        collector.start()
+        await asyncio.wait_for(stream_started.wait(), timeout=2.0)
+
+        stop_task = asyncio.create_task(collector.stop(timeout=5.0))
+        await asyncio.sleep(0)
+        stop_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stop_task, timeout=2.0)
+        assert collector._task is None
+
+
 
 
 

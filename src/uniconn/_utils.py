@@ -7,7 +7,10 @@ import base64
 import difflib
 import importlib
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import asyncio
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CMD_UNSAFE_RE = re.compile(r'["&|<>^%!\r\n\x00;`$()]')
@@ -181,9 +184,32 @@ def compute_unified_diff(
     return "".join(diff_lines)
 
 
+def is_current_task_cancelling() -> bool:
+    """Проверить, была ли отменена текущая ``asyncio``-задача."""
+    import asyncio
+
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0
+
+
+async def await_task_gracefully(task: asyncio.Task[Any]) -> None:
+    """Дождаться завершения фоновой задачи, не глотая внешнюю отмену вызывающего."""
+    import asyncio
+
+    try:
+        await task
+    except asyncio.CancelledError:
+        if is_current_task_cancelling():
+            raise
+    except Exception:
+        pass
+
+
 __all__ = [
+    "await_task_gracefully",
     "compute_unified_diff",
     "has_cmd_metacharacters",
+    "is_current_task_cancelling",
     "make_lazy_package_loader",
     "parse_bool",
     "parse_verify_ssl",

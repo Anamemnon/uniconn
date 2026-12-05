@@ -406,7 +406,10 @@ class TestPathTraversalAndSyncScanFixes:
 
         (tmp_path / "good.txt").write_text("hello", encoding="utf-8")
         broken_link = tmp_path / "stale_link"
-        os.symlink("/nonexistent/uniconn_missing_target", broken_link)
+        try:
+            os.symlink("/nonexistent/uniconn_missing_target", broken_link)
+        except OSError as exc:
+            pytest.skip(f"Symlink creation unavailable on this platform: {exc}")
 
         scan = _op_sync_scan(
             {"path": str(tmp_path), "checksum": True, "scan": True}

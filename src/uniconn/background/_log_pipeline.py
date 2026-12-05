@@ -11,6 +11,7 @@ import time
 from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING
 
+from .._utils import await_task_gracefully, is_current_task_cancelling
 from ..exceptions import ConfigurationError
 from ._log_handlers import (
     ArchiveHandler,
@@ -230,14 +231,21 @@ class DirectStreamCollector:
         """Корректно остановить фоновую задачу чтения потока."""
         self._stop_event.set()
         if self._task is not None:
-            if not self._task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(self._task), timeout=timeout)
-                except (TimeoutError, asyncio.CancelledError, Exception):
-                    self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._task
-            self._task = None
+            task = self._task
+            try:
+                if not task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+                    except asyncio.CancelledError:
+                        task.cancel()
+                        if is_current_task_cancelling():
+                            raise
+                    except Exception:
+                        task.cancel()
+                if not task.done():
+                    await await_task_gracefully(task)
+            finally:
+                self._task = None
 
 
 class LogPipeline:

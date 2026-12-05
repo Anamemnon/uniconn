@@ -1127,18 +1127,60 @@ async def test_h2_grpc_concurrent_connect_and_cancelled_close_cleanup(
     writer_ref = client._writer
     assert writer_ref is not None
 
-    # Имитируем удержание _write_lock и отмену close() во время ожидания
+    # 1a. Отмена close() при удержанном _write_lock гарантированно доходит до закрытия writer без зависания
     await client._write_lock.acquire()
     close_task = asyncio.create_task(client.close())
-    await asyncio.sleep(0.01)
+    for _ in range(50):
+        if client._recv_task is None:
+            break
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
     close_task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await close_task
+        await asyncio.wait_for(close_task, timeout=2.0)
     client._write_lock.release()
 
     writer_ref.close.assert_called_once()
     assert client._writer is None
     assert client._h2 is None
+
+    # 1b. Отмена close() прямо во время ожидания отмены _recv_task не глотается и не вызывает deadlock (Win Py3.11)
+    reader_cancelling = asyncio.Event()
+
+    class SlowCancelReader:
+        async def read(self, _n: int) -> bytes:
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                reader_cancelling.set()
+                await asyncio.sleep(0.5)
+                raise
+            return b""
+
+    writer_ref2_holder: list[Any] = []
+
+    async def slow_cancel_open(_host: str, _port: int, **_kw: Any) -> tuple[Any, Any]:
+        w = MagicMock()
+        w.write = MagicMock()
+        w.drain = AsyncMock()
+        w.close = MagicMock()
+        w.wait_closed = AsyncMock()
+        writer_ref2_holder.append(w)
+        return SlowCancelReader(), w
+
+    monkeypatch.setattr(asyncio, "open_connection", slow_cancel_open)
+    client2 = AsyncGrpcHttp2Client(host="127.0.0.1", port=9339, timeout=2.0)
+    await client2.connect()
+    await client2._write_lock.acquire()
+    close_task2 = asyncio.create_task(client2.close())
+    await asyncio.wait_for(reader_cancelling.wait(), timeout=2.0)
+    close_task2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(close_task2, timeout=2.0)
+    client2._write_lock.release()
+    writer_ref2_holder[0].close.assert_called_once()
+    assert client2._writer is None
+    assert client2._h2 is None
 
     # 2. Если _flush_pending() падает во время connect(), открытый writer закрывается (без утечки сокета)
     bad_writer_holder: list[Any] = []

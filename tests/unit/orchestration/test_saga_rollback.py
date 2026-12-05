@@ -536,7 +536,15 @@ async def test_end_to_end_saga_with_ensure_file_backup_restores_original_file(tm
     async def restore_cfg(conn: Connection, ctx: FlowContext) -> Result:
         ensure_res: EnsureResult = ctx.outputs["update_cfg"]
         assert ensure_res.backup_path is not None
-        return await conn.run(f"mv -f {ensure_res.backup_path} {cfg_file}")
+        return await conn.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys; os.replace(sys.argv[1], sys.argv[2])",
+                str(ensure_res.backup_path),
+                str(cfg_file),
+            ]
+        )
 
     @task(name="update_cfg", compensate=restore_cfg)
     async def update_cfg(conn: Connection) -> EnsureResult:

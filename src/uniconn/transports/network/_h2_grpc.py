@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from ..._logging import get_logger
+from ..._utils import await_task_gracefully
 from ...core.resilience import LoopBoundResource
 from ...exceptions import (
     AuthenticationError,
@@ -753,13 +754,13 @@ class AsyncGrpcHttp2Client:
     async def close(self) -> None:
         """Корректно завершить HTTP/2 соединение и остановить фоновый цикл приёма."""
         self._closed = True
-        if self._recv_task is not None and not self._recv_task.done():
-            self._recv_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._recv_task
+        recv_task = self._recv_task
         self._recv_task = None
-
         try:
+            if recv_task is not None and not recv_task.done():
+                recv_task.cancel()
+                await await_task_gracefully(recv_task)
+
             async with self._write_lock:
                 if self._h2 is not None and self._writer is not None:
                     with contextlib.suppress(Exception):

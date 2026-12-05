@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -440,7 +441,11 @@ async def test_mcp_flow_failure_attaches_diagnostic_and_resumes_from_checkpoint(
         step_counts["step2"] += 1
         if should_fail_step2:
             return await conn.run(
-                "sh -c 'echo \"permission denied: /etc/shadow\" >&2; exit 13'",
+                [
+                    sys.executable,
+                    "-c",
+                    'import sys; sys.stderr.write("permission denied: /etc/shadow\\n"); sys.exit(13)',
+                ],
                 raise_on_error=False,
             )
         return await conn.run("echo migration_ok")

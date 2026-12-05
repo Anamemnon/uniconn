@@ -341,7 +341,7 @@ class TestMCPServerHITL:
         self, hitl_server: MCPServer, tmp_path: Path
     ) -> None:
         target_dir = tmp_path / "hitl_created_dir"
-        cmd = f"mkdir -p {target_dir}"
+        cmd = f'mkdir "{target_dir}"'
 
         # Phase 1: mutating command on prod host returns PENDING_APPROVAL ticket without executing
         resp1 = await hitl_server.handle_message(
