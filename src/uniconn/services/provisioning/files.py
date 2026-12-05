@@ -18,9 +18,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from ..._logging import get_logger
+from ...core._regex_safety import validate_safe_regex
 from ...exceptions import FileTransferError, UniconnError
 from ...result import EnsureResult
-from ...security.regex_safety import validate_safe_regex
 from ._plan import ChangePlan, _parse_mode
 
 _logger = get_logger("uniconn.services.provisioning.files")

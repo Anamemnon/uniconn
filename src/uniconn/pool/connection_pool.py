@@ -27,20 +27,18 @@ from ..config.inventory_providers import (
     validate_inventory_entries,
 )
 from ..config.models import ConnectionConfig
-from ..core.bridge import pool_fan_out_dict
+from ..core.bridge import LazyAttr, lazy_module_attr, pool_fan_out_dict
 from ..core.connection import Connection, _resolve_rate_limiter, format_command
 from ..core.resilience import CircuitBreaker, LoopBoundResource, RateLimiter
 from ..result import EnsureResult, NetResult, PingResult, Result
 from ..services.facts_models import FactsDiffReport, FactSpec, diff_facts
-from .services import (
-    PoolFileOperationsService,
-    PoolNetworkOperationsService,
-    PoolStateManagementService,
-)
 from .stream_mux import PoolStreamMultiplexer
 
 if TYPE_CHECKING:
     from ..sync.pool import SyncConnectionPool
+    from ._files_service import PoolFileOperationsService
+    from ._net_service import PoolNetworkOperationsService
+    from ._state_service import PoolStateManagementService
 
 logger = logging.getLogger(__name__)
 
@@ -92,9 +90,6 @@ class ConnectionPool:
         self._batch_size = batch_size
         self._max_fail_ratio = max_fail_ratio
         self._stream_mux = PoolStreamMultiplexer(self)
-        self.files = PoolFileOperationsService(self)
-        self.state = PoolStateManagementService(self)
-        self.net = PoolNetworkOperationsService(self)
         self._rate_limiter = _resolve_rate_limiter(rate_limit, {})
         self._circuit_breaker_enabled = circuit_breaker
         self._failure_threshold = failure_threshold
@@ -148,6 +143,16 @@ class ConnectionPool:
                     failure_threshold=self._failure_threshold,
                     recovery_timeout=self._recovery_timeout,
                 )
+
+    files: LazyAttr[PoolFileOperationsService] = lazy_module_attr(
+        "_files_service", "uniconn.pool._files_service", "PoolFileOperationsService"
+    )
+    state: LazyAttr[PoolStateManagementService] = lazy_module_attr(
+        "_state_service", "uniconn.pool._state_service", "PoolStateManagementService"
+    )
+    net: LazyAttr[PoolNetworkOperationsService] = lazy_module_attr(
+        "_net_service", "uniconn.pool._net_service", "PoolNetworkOperationsService"
+    )
 
     @property
     def targets(self) -> list[PoolTarget]:
@@ -778,7 +783,7 @@ class ConnectionPool:
             raise
 
     async def close(self) -> None:
-        """Закрыть все удерживаемые пулом соединения."""
+        """Закрыть все удерживаемые пулом соединения параллельно с ограниченным семафором."""
         if not self._owns_active_conns:
             self._active_conns.clear()
             self._is_entered = False
@@ -786,9 +791,29 @@ class ConnectionPool:
         conns = list(self._active_conns.values())
         self._active_conns.clear()
         self._is_entered = False
-        for conn in conns:
-            with contextlib.suppress(Exception):
-                await conn.__aexit__(None, None, None)
+        if not conns:
+            return
+
+        sem = asyncio.Semaphore(max(1, self._max_concurrent))
+
+        async def _close_one(conn: Connection) -> None:
+            raw_timeout = getattr(getattr(conn, "config", None), "timeout", None)
+            close_timeout = (
+                max(1.0, min(float(raw_timeout), 15.0))
+                if isinstance(raw_timeout, int | float) and not isinstance(raw_timeout, bool)
+                else 10.0
+            )
+            async with sem:
+                await asyncio.wait_for(conn.__aexit__(None, None, None), timeout=close_timeout)
+
+        results = await asyncio.gather(*(_close_one(conn) for conn in conns), return_exceptions=True)
+        for conn, outcome in zip(conns, results, strict=False):
+            if isinstance(outcome, BaseException):
+                self._logger.debug(
+                    "Connection close ignored error for %s: %r",
+                    getattr(getattr(conn, "config", None), "uri_safe", conn),
+                    outcome,
+                )
 
     async def __aenter__(self) -> Self:
         await self.connect()

@@ -14,6 +14,7 @@ from ..core.bridge import (
     EventLoopPortal,
     LazyAttr,
     SyncProxyMixin,
+    lazy_module_attr,
     sync_clone_method,
     sync_context,
     sync_factory,
@@ -26,16 +27,7 @@ from ..core.context import CwdContext, EnvContext, ExecutionContext
 from ..core.pipeline import CommandPipeline, HookCallback, HookEvent
 from ..core.python_worker import RemotePythonWorker
 from ..core.resilience import CircuitBreaker, RateLimiter
-from ..services.facts_models import FactSpec
-from ..services.remote_path import RemotePath, SyncRemotePath
 from ..transports.base import BaseTransport
-from .services import (
-    SyncDiagnosticSession,
-    SyncFileOperationsService,
-    SyncNetworkOperationsService,
-    SyncStateManagementService,
-    SyncTunnelService,
-)
 from .shell import SyncShellSession
 
 if TYPE_CHECKING:
@@ -44,6 +36,13 @@ if TYPE_CHECKING:
         StreamSourceSpec,
     )
     from ..background._log_pipeline import LogWatchRule, MatchCallback, StallCallback
+    from ..services.facts_models import FactSpec
+    from ..services.remote_path import SyncRemotePath
+    from ._diagnostic import SyncDiagnosticSession
+    from ._files_service import SyncFileOperationsService
+    from ._net_service import SyncNetworkOperationsService
+    from ._state_service import SyncStateManagementService
+    from ._tunnels_service import SyncTunnelService
 
 
 class SyncConnection(SyncProxyMixin):
@@ -70,10 +69,18 @@ class SyncConnection(SyncProxyMixin):
             default_timeout=default_timeout,
         )
 
-    files: LazyAttr[SyncFileOperationsService] = LazyAttr("_files_service", SyncFileOperationsService)
-    state: LazyAttr[SyncStateManagementService] = LazyAttr("_state_service", SyncStateManagementService)
-    tunnels: LazyAttr[SyncTunnelService] = LazyAttr("_tunnels_service", SyncTunnelService)
-    net: LazyAttr[SyncNetworkOperationsService] = LazyAttr("_net_service", SyncNetworkOperationsService)
+    files: LazyAttr[SyncFileOperationsService] = lazy_module_attr(
+        "_files_service", "uniconn.sync._files_service", "SyncFileOperationsService"
+    )
+    state: LazyAttr[SyncStateManagementService] = lazy_module_attr(
+        "_state_service", "uniconn.sync._state_service", "SyncStateManagementService"
+    )
+    tunnels: LazyAttr[SyncTunnelService] = lazy_module_attr(
+        "_tunnels_service", "uniconn.sync._tunnels_service", "SyncTunnelService"
+    )
+    net: LazyAttr[SyncNetworkOperationsService] = lazy_module_attr(
+        "_net_service", "uniconn.sync._net_service", "SyncNetworkOperationsService"
+    )
 
     # ─── Фабричные методы и клонирование (ParamSpec-дескрипторы) ───
 
@@ -163,6 +170,8 @@ class SyncConnection(SyncProxyMixin):
 
     def path(self, *pathsegments: str | os.PathLike[str]) -> SyncRemotePath:
         """Создать синхронный объектно-ориентированный путь ``SyncRemotePath`` (аналог ``pathlib.Path``)."""
+        from ..services.remote_path import RemotePath, SyncRemotePath
+
         return SyncRemotePath(RemotePath(self._async_conn, *pathsegments), self)
 
     def get_hooks(self, event: HookEvent) -> list[HookCallback]:
@@ -308,6 +317,8 @@ class SyncConnection(SyncProxyMixin):
             gather_pre_facts=gather_pre_facts,
             gather_post_facts=gather_post_facts,
         )
+        from ._diagnostic import SyncDiagnosticSession
+
         return SyncDiagnosticSession(async_sess, self)
 
     def use_cassette(

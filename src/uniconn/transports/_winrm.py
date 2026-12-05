@@ -246,6 +246,22 @@ class WinRMTransport(BaseTransport):
         self._session: Any = None
         self._protocol_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._sync_io_lock = threading.Lock()
+        self._persistent_shell_enabled: bool = parse_bool(
+            opts.get("persistent_shell"), default=True
+        )
+        raw_max_cmds = opts.get("max_commands_per_shell", 500)
+        if isinstance(raw_max_cmds, bool) or not isinstance(raw_max_cmds, int | float | str):
+            raise ConfigurationError(
+                f"Invalid WinRM max_commands_per_shell value: {raw_max_cmds!r}"
+            )
+        try:
+            self._max_commands_per_shell: int = max(1, int(raw_max_cmds))
+        except (ValueError, TypeError) as exc:
+            raise ConfigurationError(
+                f"Invalid WinRM max_commands_per_shell value: {raw_max_cmds!r}"
+            ) from exc
+        self._persistent_shell_id: str | None = None
+        self._persistent_shell_commands: int = 0
 
     @property
     def _protocol_lock(self) -> asyncio.Lock:
@@ -378,11 +394,20 @@ class WinRMTransport(BaseTransport):
                     self._protocol = self._build_protocol()
                 try:
                     if parse_bool(self.config.options.get("validate_on_connect"), default=False):
-                        await self._exec_on_protocol_locked(
-                            self._protocol,
-                            self._validate_shell_sync,
-                            apply_timeouts=False,
-                        )
+                        if self._persistent_shell_enabled:
+                            shell_id = await self._exec_on_protocol_locked(
+                                self._protocol,
+                                lambda proto: proto.open_shell(),
+                                apply_timeouts=False,
+                            )
+                            self._persistent_shell_id = shell_id
+                            self._persistent_shell_commands = 0
+                        else:
+                            await self._exec_on_protocol_locked(
+                                self._protocol,
+                                self._validate_shell_sync,
+                                apply_timeouts=False,
+                            )
                 except Exception:
                     self._connected = False
                     raise
@@ -396,14 +421,49 @@ class WinRMTransport(BaseTransport):
         protocol.close_shell(shell_id)
 
     @staticmethod
+    def _is_stale_shell_error(exc: BaseException) -> bool:
+        """Определить ошибку истечения или отсутствия удалённого WS-Man shell."""
+        status = getattr(exc, "code", getattr(exc, "status_code", None))
+        if status in (404, "404"):
+            return True
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "2150858843",
+                "cannot find the shell",
+                "shell not found",
+                "shell has been closed",
+                "maxshellruntime",
+            )
+        )
+
+    def _invalidate_persistent_shell(self) -> str | None:
+        """Сбросить состояние persistent WS-Man shell и вернуть прежний ``shell_id``."""
+        shell_id = self._persistent_shell_id
+        self._persistent_shell_id = None
+        self._persistent_shell_commands = 0
+        return shell_id
+
+    @staticmethod
     def _coerce_winrm_bytes(raw: Any) -> bytes:
         if isinstance(raw, bytes):
             return raw
         return str(raw or "").encode("utf-8")
 
     async def disconnect(self) -> None:
-        """Закрыть подключение WinRM."""
+        """Закрыть подключение WinRM (включая persistent WS-Man shell)."""
         async with self._protocol_lock:
+            proto = self._protocol
+            shell_id = self._invalidate_persistent_shell()
+            if proto is not None and shell_id is not None:
+                with contextlib.suppress(Exception):
+                    await self._exec_on_protocol_locked(
+                        proto,
+                        lambda p, sid=shell_id: p.close_shell(sid),
+                        apply_timeouts=False,
+                        wait_timeout=3.0,
+                    )
             self._protocol = None
             self._session = None
             self._connected = False
@@ -493,6 +553,58 @@ class WinRMTransport(BaseTransport):
             self._protocol = self._build_protocol(timeout=timeout)
         return self._protocol
 
+    def _exec_in_persistent_shell_sync(
+        self,
+        protocol: Any,
+        exec_cmd: str,
+        exec_args: list[str],
+    ) -> tuple[bytes, bytes, int]:
+        """Выполнить команду с переиспользованием и автопересозданием persistent WS-Man shell."""
+        if (
+            self._persistent_shell_id is not None
+            and self._persistent_shell_commands >= self._max_commands_per_shell
+        ):
+            old_shell_id = self._invalidate_persistent_shell()
+            if old_shell_id is not None:
+                with contextlib.suppress(Exception):
+                    protocol.close_shell(old_shell_id)
+
+        if self._persistent_shell_id is None:
+            self._persistent_shell_id = protocol.open_shell()
+            self._persistent_shell_commands = 0
+
+        shell_id = self._persistent_shell_id
+        command_id: str | None = None
+        try:
+            try:
+                command_id = protocol.run_command(shell_id, exec_cmd, exec_args)
+            except Exception as exc:
+                if not self._is_stale_shell_error(exc):
+                    raise
+                self._invalidate_persistent_shell()
+                shell_id = protocol.open_shell()
+                self._persistent_shell_id = shell_id
+                command_id = protocol.run_command(shell_id, exec_cmd, exec_args)
+
+            self._persistent_shell_commands += 1
+
+            try:
+                std_out, std_err, status_code = protocol.get_command_output(
+                    shell_id, command_id
+                )
+            except Exception as exc:
+                if self._is_stale_shell_error(exc):
+                    self._invalidate_persistent_shell()
+                raise
+
+            out_bytes = self._coerce_winrm_bytes(std_out)
+            err_bytes = self._coerce_winrm_bytes(std_err)
+            return out_bytes, err_bytes, int(status_code or 0)
+        finally:
+            if command_id is not None and shell_id is not None:
+                with contextlib.suppress(Exception):
+                    protocol.cleanup_command(shell_id, command_id)
+
     def _exec_sync(
         self,
         protocol: Any,
@@ -502,7 +614,7 @@ class WinRMTransport(BaseTransport):
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> tuple[bytes, bytes, int]:
-        """Синхронный цикл открытия WS-Man оболочки, запуска команды и чтения результата."""
+        """Синхронный цикл выполнения команды через persistent или one-shot WS-Man оболочку."""
         open_kwargs: dict[str, Any] = {}
         if cwd:
             cwd_str = str(cwd)
@@ -513,6 +625,9 @@ class WinRMTransport(BaseTransport):
             open_kwargs["env_vars"] = {
                 re.sub(r"[^A-Za-z0-9_]", "_", str(k)): str(v) for k, v in env.items()
             }
+
+        if self._persistent_shell_enabled and not open_kwargs:
+            return self._exec_in_persistent_shell_sync(protocol, exec_cmd, exec_args)
 
         try:
             shell_id = (

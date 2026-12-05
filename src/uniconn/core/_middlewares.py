@@ -950,8 +950,45 @@ class RetryMiddleware:
         """Инициализировать RetryMiddleware для указанного подключения."""
         self._conn = conn
 
+    async def _disconnect_safely(self, request: CommandRequest, *, log_failures: bool) -> None:
+        """Безопасно закрыть транспорт при сетевом сбое без маскировки исходного исключения."""
+        try:
+            await self._conn.transport.disconnect()
+        except (
+            OSError,
+            ConnectionError,
+            TimeoutError,
+            builtins.TimeoutError,
+            RuntimeError,
+        ) as disc_exc:
+            if not log_failures:
+                return
+            redacted_disc = "***REDACTED***" if request.sensitive else str(disc_exc)
+            log_event(
+                self._conn.logger,
+                logging.DEBUG,
+                "command.retry_disconnect_failed",
+                f"Disconnect before retry failed: {redacted_disc}",
+                error=redacted_disc,
+                sensitive=request.sensitive,
+            )
+
     async def __call__(self, request: CommandRequest, call_next: NextHandler) -> Result:
         """Выполнить запрос с экспоненциальными повторными попытками при сбоях сети."""
+        max_attempts = self._conn.retry_attempts
+        if max_attempts <= 1:
+            if not self._conn.transport.is_connected:
+                await self._conn.transport.connect()
+            try:
+                return await call_next(request)
+            except (ConnectionError, TimeoutError, builtins.TimeoutError) as exc:
+                if not _is_ssh_channel_limit_error(exc):
+                    await self._disconnect_safely(request, log_failures=False)
+                raise
+
+        is_adaptive_pool_conn = bool(
+            self._conn.config.options.get("_adaptive_session_pool", False)
+        )
         conn_mod = sys.modules.get("uniconn.core.connection")
         pipe_mod = sys.modules.get("uniconn.core.pipeline")
         conn_wait = getattr(conn_mod, "wait_exponential_jitter", wait_exponential_jitter)
@@ -964,10 +1001,6 @@ class RetryMiddleware:
 
         log_cmd = "***SENSITIVE***" if request.sensitive else repr(request.command)
         result: Result | None = None
-        max_attempts = self._conn.retry_attempts
-        is_adaptive_pool_conn = bool(
-            self._conn.config.options.get("_adaptive_session_pool", False)
-        )
 
         def _should_retry_exc(exc: BaseException) -> bool:
             if not isinstance(exc, (ConnectionError, TimeoutError, builtins.TimeoutError)):
@@ -1020,26 +1053,7 @@ class RetryMiddleware:
                             },
                         )
                     if not _is_ssh_channel_limit_error(retry_exc):
-                        try:
-                            await self._conn.transport.disconnect()
-                        except (
-                            OSError,
-                            ConnectionError,
-                            TimeoutError,
-                            builtins.TimeoutError,
-                            RuntimeError,
-                        ) as disc_exc:
-                            redacted_disc = (
-                                "***REDACTED***" if request.sensitive else str(disc_exc)
-                            )
-                            log_event(
-                                self._conn.logger,
-                                logging.DEBUG,
-                                "command.retry_disconnect_failed",
-                                f"Disconnect before retry failed: {redacted_disc}",
-                                error=redacted_disc,
-                                sensitive=request.sensitive,
-                            )
+                        await self._disconnect_safely(request, log_failures=True)
                     raise
 
         if result is None:

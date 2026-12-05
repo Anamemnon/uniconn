@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import heapq
 import hmac
 import json
 import secrets
@@ -103,6 +104,59 @@ class MCPSessionManager:
         self.max_sessions_per_tenant = max(1, int(max_sessions_per_tenant))
         self.max_total_sessions = max(1, int(max_total_sessions))
         self._sessions: dict[str, MCPSession] = {}
+        self._seq: int = 0
+        self._idle_heap: list[tuple[float, int, str]] = []
+        self._jwt_heap: list[tuple[float, int, str]] = []
+
+    def _evict_session(self, session_id: str) -> MCPSession | None:
+        sess = self._sessions.pop(session_id, None)
+        if sess is not None:
+            self._close_queues(sess)
+        return sess
+
+    def _schedule_deadlines(
+        self,
+        sess: MCPSession,
+        *,
+        schedule_idle: bool = True,
+        schedule_jwt: bool = True,
+    ) -> None:
+        if schedule_idle:
+            self._seq += 1
+            heapq.heappush(
+                self._idle_heap,
+                (sess.last_seen + self.ttl_seconds, self._seq, sess.session_id),
+            )
+        if schedule_jwt and sess.token_expires_at is not None:
+            self._seq += 1
+            heapq.heappush(
+                self._jwt_heap,
+                (sess.token_expires_at, self._seq, sess.session_id),
+            )
+
+    def _rebuild_heap(self, entries: list[tuple[float, int, str]]) -> list[tuple[float, int, str]]:
+        self._seq += len(entries) + 1
+        heapq.heapify(entries)
+        return entries
+
+    def _compact_heaps(self) -> None:
+        threshold = 2 * max(32, len(self._sessions))
+        if len(self._idle_heap) > threshold:
+            idle_entries = [
+                (sess.last_seen + self.ttl_seconds, idx, sid)
+                for idx, (sid, sess) in enumerate(self._sessions.items(), start=self._seq + 1)
+            ]
+            self._idle_heap = self._rebuild_heap(idle_entries)
+        if len(self._jwt_heap) > threshold:
+            jwt_entries = [
+                (sess.token_expires_at, idx, sid)
+                for idx, (sid, sess) in enumerate(self._sessions.items(), start=self._seq + 1)
+                if sess.token_expires_at is not None
+            ]
+            self._jwt_heap = self._rebuild_heap(jwt_entries)
+
+    def _is_idle_expired(self, sess: MCPSession, ref_mono: float) -> bool:
+        return (sess.last_seen + self.ttl_seconds) <= ref_mono
 
     def _is_session_expired(
         self,
@@ -113,7 +167,7 @@ class MCPSessionManager:
     ) -> bool:
         ref_mono = time.monotonic() if now_mono is None else now_mono
         ref_epoch = time.time() if now_epoch is None else now_epoch
-        return (ref_mono - sess.last_seen) >= self.ttl_seconds or sess.is_token_expired(
+        return self._is_idle_expired(sess, ref_mono) or sess.is_token_expired(
             now_epoch=ref_epoch
         )
 
@@ -123,19 +177,27 @@ class MCPSessionManager:
         now: float | None = None,
         now_epoch: float | None = None,
     ) -> int:
-        """Удалить просроченные по idle-TTL или JWT ``token_expires_at`` сессии и закрыть их SSE."""
+        """Удалить просроченные по idle-TTL или JWT ``token_expires_at`` сессии за счёт min-heap."""
         ref = time.monotonic() if now is None else now
         ref_epoch = time.time() if now_epoch is None else now_epoch
-        expired_ids = [
-            sid
-            for sid, sess in self._sessions.items()
-            if self._is_session_expired(sess, now_mono=ref, now_epoch=ref_epoch)
-        ]
-        for sid in expired_ids:
-            sess = self._sessions.pop(sid, None)
-            if sess is not None:
-                self._close_queues(sess)
-        return len(expired_ids)
+        removed = 0
+
+        while self._idle_heap and self._idle_heap[0][0] <= ref:
+            _, _, sid = heapq.heappop(self._idle_heap)
+            sess = self._sessions.get(sid)
+            if sess is not None and self._is_idle_expired(sess, ref):
+                self._evict_session(sid)
+                removed += 1
+
+        while self._jwt_heap and self._jwt_heap[0][0] <= ref_epoch:
+            _, _, sid = heapq.heappop(self._jwt_heap)
+            sess = self._sessions.get(sid)
+            if sess is not None and sess.is_token_expired(now_epoch=ref_epoch):
+                self._evict_session(sid)
+                removed += 1
+
+        self._compact_heaps()
+        return removed
 
     @staticmethod
     def _extract_token_expires_at(identity: CallerIdentity) -> float | None:
@@ -182,6 +244,7 @@ class MCPSessionManager:
             last_seen=now,
         )
         self._sessions[session_id] = sess
+        self._schedule_deadlines(sess)
         return sess
 
     def validate_session(
@@ -190,16 +253,26 @@ class MCPSessionManager:
         identity: CallerIdentity,
     ) -> MCPSession:
         """Проверить существование и принадлежность ``Mcp-Session-Id`` к ``identity``."""
-        self.prune_expired()
-        sess = self._sessions.get(session_id.strip())
+        now_mono = time.monotonic()
+        now_epoch = time.time()
+        self.prune_expired(now=now_mono, now_epoch=now_epoch)
+        sid_clean = session_id.strip()
+        sess = self._sessions.get(sid_clean)
         if sess is None:
+            raise MCPSessionNotFoundError()
+        if self._is_session_expired(sess, now_mono=now_mono, now_epoch=now_epoch):
+            self._evict_session(sid_clean)
             raise MCPSessionNotFoundError()
         if not sess.matches_identity(identity):
             raise MCPSessionForbiddenError()
         fresh_exp = self._extract_token_expires_at(identity)
-        if fresh_exp is not None and (sess.token_expires_at is None or fresh_exp > sess.token_expires_at):
+        jwt_updated = fresh_exp is not None and (
+            sess.token_expires_at is None or fresh_exp > sess.token_expires_at
+        )
+        if jwt_updated and fresh_exp is not None:
             sess.token_expires_at = fresh_exp
-        sess.last_seen = time.monotonic()
+        sess.last_seen = now_mono
+        self._schedule_deadlines(sess, schedule_jwt=jwt_updated)
         return sess
 
     def close_session(
@@ -209,8 +282,7 @@ class MCPSessionManager:
     ) -> None:
         """Проверить владение сессией, закрыть её SSE-потоки и удалить из реестра."""
         sess = self.validate_session(session_id, identity)
-        self._sessions.pop(sess.session_id, None)
-        self._close_queues(sess)
+        self._evict_session(sess.session_id)
 
     def subscribe_sse(
         self,
@@ -245,8 +317,7 @@ class MCPSessionManager:
         if sess is None:
             return 0
         if self._is_session_expired(sess, now_epoch=now_epoch):
-            self._sessions.pop(session_id, None)
-            self._close_queues(sess)
+            self._evict_session(session_id)
             return 0
         event_id = sess.next_event_id()
         serialized = json.dumps(payload, ensure_ascii=False)
@@ -272,10 +343,10 @@ class MCPSessionManager:
             return False
         now_mono = time.monotonic()
         if self._is_session_expired(sess, now_mono=now_mono, now_epoch=now_epoch):
-            self._sessions.pop(session_id, None)
-            self._close_queues(sess)
+            self._evict_session(session_id)
             return False
         sess.last_seen = now_mono
+        self._schedule_deadlines(sess, schedule_jwt=False)
         return True
 
     @staticmethod

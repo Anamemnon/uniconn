@@ -481,3 +481,54 @@ def test_pool_semaphore_reusable_across_multiple_asyncio_run_loops() -> None:
     assert resolve_pool_target_labels(dup_uri_pool) == ["local://#1", "local://#2"]
 
 
+@pytest.mark.asyncio
+async def test_pool_close_concurrent_bounded_and_timeout_resilient() -> None:
+    """P-05a: ConnectionPool.close() закрывает соединения параллельно с семафором и таймаутом."""
+    from uniconn.config.models import ConnectionConfig
+    from uniconn.core.connection import Connection
+
+    active = 0
+    max_active = 0
+    closed_ids: list[int] = []
+    hang_release = asyncio.Event()
+
+    conns = []
+    for idx in range(6):
+        c = Connection.from_config(ConnectionConfig(transport="local", host="localhost", timeout=0.05))
+
+        async def _enter_impl(conn_obj: Connection = c) -> Connection:
+            return conn_obj
+
+        async def _exit_impl(_exc_t: object, _exc_v: object, _exc_tb: object, cid: int = idx) -> None:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                if cid == 4:
+                    raise RuntimeError("close error on host 4")
+                if cid == 5:
+                    await hang_release.wait()
+                else:
+                    await asyncio.sleep(0.05)
+                    closed_ids.append(cid)
+            finally:
+                active -= 1
+
+        c.__aenter__ = AsyncMock(side_effect=_enter_impl)  # type: ignore[method-assign]
+        c.__aexit__ = AsyncMock(side_effect=_exit_impl)  # type: ignore[method-assign]
+        conns.append(c)
+
+    pool = ConnectionPool(conns, max_concurrent=2)
+    await pool.connect()
+    try:
+        # Не должен зависнуть на cid == 5 и не должен уронить close() из-за RuntimeError на cid == 4
+        await asyncio.wait_for(pool.close(), timeout=3.0)
+    finally:
+        hang_release.set()
+
+    assert max_active == 2
+    assert sorted(closed_ids) == [0, 1, 2, 3]
+
+
+
+

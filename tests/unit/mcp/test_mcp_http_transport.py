@@ -680,5 +680,96 @@ async def test_sse_stream_closes_when_jwt_expires_and_updates_on_refresh() -> No
         assert ping_noexp.status_code == 200
 
 
+def test_session_manager_min_heap_pruning_and_expiry_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P-05b: min-heap очистка idle/JWT-сессий, защита продлённых сессий, компактификация и ручная мутация."""
+    from uniconn.mcp.auth import CallerIdentity
+    from uniconn.mcp.sessions import MCPSessionManager, MCPSessionNotFoundError
+
+    mono_now = 1000.0
+    epoch_now = 1_700_000_000.0
+    monkeypatch.setattr("uniconn.mcp.sessions.time.monotonic", lambda: mono_now)
+    monkeypatch.setattr("uniconn.mcp.sessions.time.time", lambda: epoch_now)
+
+    mgr = MCPSessionManager(ttl_seconds=60.0, max_sessions_per_tenant=5000, max_total_sessions=5000)
+
+    def _ident(idx: int, *, exp: float | None = None) -> CallerIdentity:
+        return CallerIdentity(
+            agent_id=f"agent-{idx}",
+            role="operator",
+            tenant_id=f"tenant-{idx % 20}",
+            auth_method="oauth2",
+            token_expires_at=exp,
+        )
+
+    short_jwt_id = _ident(0, exp=epoch_now + 10.0)
+    short_jwt_sess = mgr.create_session(short_jwt_id, protocol_version="2025-11-25")
+
+    touched_id = _ident(1)
+    touched_sess = mgr.create_session(touched_id, protocol_version="2025-11-25")
+
+    direct_mut_id = _ident(2)
+    direct_mut_sess = mgr.create_session(direct_mut_id, protocol_version="2025-11-25")
+
+    bulk = [
+        mgr.create_session(_ident(i), protocol_version="2025-11-25")
+        for i in range(3, 500)
+    ]
+    assert len(mgr._sessions) == 500
+
+    # Продлеваем часть сессий многократно, чтобы _idle_heap вырос выше threshold для компактификации
+    mono_now = 1050.0
+    epoch_now = 1_700_000_015.0
+    assert mgr.touch_session(touched_sess.session_id) is True
+    assert mgr.touch_session(direct_mut_sess.session_id) is True
+    for _ in range(1100):
+        assert mgr.touch_session(touched_sess.session_id) is True
+
+    # 1. Истёкший JWT удаляется через _jwt_heap, и _compact_heaps сжимает раздутый _idle_heap
+    assert mgr.prune_expired() == 1
+    assert short_jwt_sess.session_id not in mgr._sessions
+    assert len(mgr._idle_heap) <= len(mgr._sessions)
+
+    # 2. После 1065.0 протухшие idle-сессии (497 bulk) удаляются, а продлённые остаются живы
+    mono_now = 1065.0
+    assert mgr.prune_expired() == len(bulk)
+    assert touched_sess.session_id in mgr._sessions
+    assert mgr.validate_session(touched_sess.session_id, touched_id) is touched_sess
+
+    # 3. Прямая мутация sess.last_seen в обход touch_session() ловится O(1)-проверкой в validate_session()
+    direct_mut_sess.last_seen = 999.0
+    with pytest.raises(MCPSessionNotFoundError):
+        mgr.validate_session(direct_mut_sess.session_id, direct_mut_id)
+    assert direct_mut_sess.session_id not in mgr._sessions
+
+    # 4. touch_session() и неизменённый JWT в validate_session() не раздувают _jwt_heap дубликатами
+    jwt_id = _ident(9999, exp=epoch_now + 50.0)
+    jwt_sess = mgr.create_session(jwt_id, protocol_version="2025-11-25")
+    jwt_heap_before = len(mgr._jwt_heap)
+    for _ in range(10):
+        assert mgr.touch_session(jwt_sess.session_id) is True
+        assert mgr.validate_session(jwt_sess.session_id, jwt_id) is jwt_sess
+    assert len(mgr._jwt_heap) == jwt_heap_before
+
+    # Обновлённый JWT с большим exp добавляет новый дедлайн и защищает сессию после старого exp
+    extended_id = _ident(9999, exp=epoch_now + 500.0)
+    assert mgr.validate_session(jwt_sess.session_id, extended_id) is jwt_sess
+    assert len(mgr._jwt_heap) == jwt_heap_before + 1
+    epoch_now += 100.0
+    assert mgr.prune_expired() == 0
+    assert jwt_sess.session_id in mgr._sessions
+
+    # 5. Float64 ULP на границе (a + ttl) - a < ttl не должен терять сессию из _idle_heap
+    ulp_mgr = MCPSessionManager(ttl_seconds=1.1)
+    mono_now = 1_000_000.2
+    ulp_sess = ulp_mgr.create_session(_ident(10000), protocol_version="2025-11-25")
+    mono_now = ulp_sess.last_seen + 1.1
+    assert (mono_now - ulp_sess.last_seen) < 1.1
+    assert ulp_mgr.prune_expired() == 1
+    assert ulp_sess.session_id not in ulp_mgr._sessions
+
+
+
 
 

@@ -871,3 +871,261 @@ class TestWinRMFileOperationsAndDomainServices:
 
         with dst_file.open("rb") as fp:
             assert fp.read() == payload
+
+
+class TestWinRMPersistentShell:
+    """Тесты P-01: persistent WS-Man shell, ротация по квоте, восстановление и изоляция."""
+
+    async def test_winrm_persistent_shell_reuse_rotation_and_disconnect(self) -> None:
+        class _TrackingProtocol(FakeWinRMProtocol):
+            def __init__(self) -> None:
+                super().__init__()
+                self.opened_kwargs: list[dict[str, object]] = []
+                self.closed_ids: list[str] = []
+                self.run_shell_ids: list[str] = []
+
+            def open_shell(self, **kwargs: object) -> str:
+                self.opened_kwargs.append(dict(kwargs))
+                return super().open_shell(**kwargs)
+
+            def close_shell(self, shell_id: str) -> None:
+                self.closed_ids.append(shell_id)
+                super().close_shell(shell_id)
+
+            def run_command(
+                self,
+                shell_id: str,
+                command: str,
+                arguments: list[str] | None = None,
+            ) -> str:
+                self.run_shell_ids.append(shell_id)
+                return super().run_command(shell_id, command, arguments)
+
+        # 1. Ленивое открытие + переиспользование между 3 командами + закрытие в disconnect()
+        proto = _TrackingProtocol()
+        fake_mod = _make_fake_winrm_module(proto)
+        with patch("uniconn.transports._winrm.winrm", fake_mod):
+            cfg = ConnectionConfig(transport="winrm", host="win-host", username="admin", password="pwd")
+            transport = WinRMTransport(cfg)
+            await transport.connect()
+            assert len(proto.opened_kwargs) == 0
+
+            for idx in range(3):
+                res = await transport.run(f"Write-Output cmd_{idx}")
+                assert res.ok
+            assert len(proto.opened_kwargs) == 1
+            assert len(set(proto.run_shell_ids)) == 1
+            assert len(proto.closed_ids) == 0
+
+            # cmd + env/cwd открывает одноразовый shell с open_kwargs и не ломает persistent shell
+            cwd_res = await transport.run("cd", shell="cmd", cwd="C:\\Work", env={"MY_VAR": "1"})
+            assert cwd_res.ok
+            assert len(proto.opened_kwargs) == 2
+            assert proto.opened_kwargs[-1]["working_directory"] == "C:\\Work"
+            assert proto.opened_kwargs[-1]["env_vars"] == {"MY_VAR": "1"}
+            assert proto.closed_ids == [proto.run_shell_ids[-1]]
+
+            # Следующая обычная команда по-прежнему переиспользует первый persistent shell
+            res_after = await transport.run("Write-Output reuse_after_cwd")
+            assert res_after.ok
+            assert len(proto.opened_kwargs) == 2
+            assert proto.run_shell_ids[-1] == proto.run_shell_ids[0]
+
+            await transport.disconnect()
+            assert len(proto.closed_ids) == 2
+
+        # 2. validate_on_connect=True переиспользует shell, открытый при connect()
+        proto_val = _TrackingProtocol()
+        with patch("uniconn.transports._winrm.winrm", _make_fake_winrm_module(proto_val)):
+            cfg_val = ConnectionConfig(
+                transport="winrm",
+                host="win-host",
+                username="admin",
+                password="pwd",
+                options={"validate_on_connect": True},
+            )
+            tr_val = WinRMTransport(cfg_val)
+            await tr_val.connect()
+            assert len(proto_val.opened_kwargs) == 1
+            res = await tr_val.run("Write-Output validated")
+            assert res.ok
+            assert len(proto_val.opened_kwargs) == 1
+            await tr_val.disconnect()
+            assert len(proto_val.closed_ids) == 1
+
+        # 3. Ротация по max_commands_per_shell=2
+        proto_rot = _TrackingProtocol()
+        with patch("uniconn.transports._winrm.winrm", _make_fake_winrm_module(proto_rot)):
+            cfg_rot = ConnectionConfig(
+                transport="winrm",
+                host="win-host",
+                username="admin",
+                password="pwd",
+                options={"max_commands_per_shell": 2},
+            )
+            tr_rot = WinRMTransport(cfg_rot)
+            await tr_rot.connect()
+            for i in range(3):
+                assert (await tr_rot.run(f"Write-Output r_{i}")).ok
+            assert len(proto_rot.opened_kwargs) == 2
+            assert len(proto_rot.closed_ids) == 1
+            assert proto_rot.run_shell_ids[0] == proto_rot.run_shell_ids[1]
+            assert proto_rot.run_shell_ids[2] != proto_rot.run_shell_ids[0]
+            await tr_rot.disconnect()
+            assert len(proto_rot.closed_ids) == 2
+
+        # 4. Отключение через persistent_shell=false открывает и закрывает shell на каждую команду
+        proto_off = _TrackingProtocol()
+        with patch("uniconn.transports._winrm.winrm", _make_fake_winrm_module(proto_off)):
+            cfg_off = ConnectionConfig(
+                transport="winrm",
+                host="win-host",
+                username="admin",
+                password="pwd",
+                options={"persistent_shell": False},
+            )
+            tr_off = WinRMTransport(cfg_off)
+            await tr_off.connect()
+            assert (await tr_off.run("Write-Output one")).ok
+            assert (await tr_off.run("Write-Output two")).ok
+            assert len(proto_off.opened_kwargs) == 2
+            assert len(proto_off.closed_ids) == 2
+            await tr_off.disconnect()
+
+    async def test_winrm_persistent_shell_stale_recovery_and_no_output_retry(self) -> None:
+        class _StaleShellProtocol(FakeWinRMProtocol):
+            def __init__(self) -> None:
+                super().__init__()
+                self.opened_ids: list[str] = []
+                self.fail_first_run_with_stale = True
+                self.fail_next_get_output = False
+                self.run_calls = 0
+
+            def open_shell(self, **kwargs: object) -> str:
+                sid = super().open_shell(**kwargs)
+                self.opened_ids.append(sid)
+                return sid
+
+            def run_command(
+                self,
+                shell_id: str,
+                command: str,
+                arguments: list[str] | None = None,
+            ) -> str:
+                self.run_calls += 1
+                if self.fail_first_run_with_stale and shell_id == self.opened_ids[0] and self.run_calls >= 2:
+                    self.fail_first_run_with_stale = False
+                    raise RuntimeError("WSMan fault code 2150858843: Cannot find the shell")
+                return super().run_command(shell_id, command, arguments)
+
+            def get_command_output(self, shell_id: str, command_id: str) -> tuple[bytes, bytes, int]:
+                if self.fail_next_get_output:
+                    self.fail_next_get_output = False
+                    raise RuntimeError("HTTP response 404: MaxShellRunTime exceeded")
+                return super().get_command_output(shell_id, command_id)
+
+        proto = _StaleShellProtocol()
+        with patch("uniconn.transports._winrm.winrm", _make_fake_winrm_module(proto)):
+            cfg = ConnectionConfig(transport="winrm", host="win-host", username="admin", password="pwd")
+            transport = WinRMTransport(cfg)
+            await transport.connect()
+
+            # 1-я команда открывает shell-1; на 2-й команде run_command видит протухший shell и пересоздаёт shell-2
+            assert (await transport.run("Write-Output first")).ok
+            assert (await transport.run("Write-Output second")).ok
+            assert len(proto.opened_ids) == 2
+
+            # Ошибка протухания в get_command_output сбрасывает persistent shell БЕЗ слепого повтора команды
+            proto.fail_next_get_output = True
+            with pytest.raises(Exception, match=r"404|MaxShellRunTime"):
+                await transport.run("Write-Output non_idempotent")
+            assert len(proto.opened_ids) == 2
+            assert transport._persistent_shell_id is None
+
+            # Следующая команда спокойно открывает новый shell-3
+            assert (await transport.run("Write-Output third")).ok
+            assert len(proto.opened_ids) == 3
+            await transport.disconnect()
+
+    async def test_winrm_persistent_shell_counts_failed_output_toward_rotation_and_str_404(self) -> None:
+        class _Str404Error(RuntimeError):
+            status_code = "404"
+
+        class _PartialFailProtocol(FakeWinRMProtocol):
+            def __init__(self) -> None:
+                super().__init__()
+                self.opened_ids: list[str] = []
+                self.closed_ids: list[str] = []
+                self.mode = "ok"
+
+            def open_shell(self, **kwargs: object) -> str:
+                sid = super().open_shell(**kwargs)
+                self.opened_ids.append(sid)
+                return sid
+
+            def close_shell(self, shell_id: str) -> None:
+                self.closed_ids.append(shell_id)
+                super().close_shell(shell_id)
+
+            def run_command(
+                self,
+                shell_id: str,
+                command: str,
+                arguments: list[str] | None = None,
+            ) -> str:
+                if self.mode == "stale_404" and shell_id == self.opened_ids[0]:
+                    self.mode = "ok"
+                    raise _Str404Error("Not found")
+                return super().run_command(shell_id, command, arguments)
+
+            def get_command_output(self, shell_id: str, command_id: str) -> tuple[bytes, bytes, int]:
+                if self.mode == "non_stale_output_fail":
+                    self.mode = "ok"
+                    raise OSError("temporary socket glitch")
+                return super().get_command_output(shell_id, command_id)
+
+        proto = _PartialFailProtocol()
+        with patch("uniconn.transports._winrm.winrm", _make_fake_winrm_module(proto)):
+            cfg = ConnectionConfig(
+                transport="winrm",
+                host="win-host",
+                username="admin",
+                password="pwd",
+                options={"max_commands_per_shell": 2},
+            )
+            transport = WinRMTransport(cfg)
+            await transport.connect()
+
+            # 1-я успешная команда + 2-я команда со сбоем get_command_output заполняют квоту=2
+            assert (await transport.run("Write-Output ok1")).ok
+            proto.mode = "non_stale_output_fail"
+            with pytest.raises(Exception, match="temporary socket glitch"):
+                await transport.run("Write-Output glitch")
+            assert len(proto.opened_ids) == 1
+
+            # 3-я команда ротирует persistent shell по квоте (закрывает shell-1, открывает shell-2)
+            assert (await transport.run("Write-Output ok2")).ok
+            assert len(proto.opened_ids) == 2
+            assert proto.closed_ids == [proto.opened_ids[0]]
+
+            # Строковый status_code="404" при run_command распознаётся как stale shell
+            proto.opened_ids[0] = proto.opened_ids[1]
+            proto.mode = "stale_404"
+            assert (await transport.run("Write-Output recovered_404")).ok
+            assert len(proto.opened_ids) == 3
+
+            await transport.disconnect()
+
+        # Некорректный max_commands_per_shell вызывает типизированную ConfigurationError
+        from uniconn.exceptions import ConfigurationError
+
+        for bad_val in ("invalid", True):
+            with pytest.raises(ConfigurationError, match="max_commands_per_shell"):
+                WinRMTransport(
+                    ConnectionConfig(
+                        transport="winrm",
+                        host="win-host",
+                        options={"max_commands_per_shell": bad_val},
+                    )
+                )
+

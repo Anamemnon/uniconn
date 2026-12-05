@@ -1380,4 +1380,56 @@ class TestStreamingChecksumAndSyncDirArchive:
         assert res.uploaded == ["a.txt"]
         conn._transport.write_file.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    async def test_p04_dir_sync_atomic_write_and_file_template_use_to_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """P-04: DirectorySynchronizer, local atomic write_file и файловые шаблоны выносят FS I/O в asyncio.to_thread."""
+        import asyncio
+
+        orig_to_thread = asyncio.to_thread
+        thread_calls = 0
+
+        async def _counting_to_thread(func, /, *args, **kwargs):
+            nonlocal thread_calls
+            thread_calls += 1
+            return await orig_to_thread(func, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "to_thread", _counting_to_thread)
+
+        src_dir = tmp_path / "p04_src"
+        dst_dir = tmp_path / "p04_dst"
+        src_dir.mkdir()
+        (src_dir / "one.txt").write_text("alpha", encoding="utf-8")
+        (src_dir / "two.txt").write_text("beta", encoding="utf-8")
+
+        async with Connection.local() as conn:
+            res = await conn.files.sync_dir(src_dir, dst_dir, archive="none")
+            assert sorted(res.uploaded) == ["one.txt", "two.txt"]
+            after_sync_calls = thread_calls
+            assert after_sync_calls > 0
+
+            # В локальном atomic=True каталог и os.replace не блокируют event loop
+            atomic_target = tmp_path / "atomic_dir" / "conf.txt"
+            await conn.files.write_file(str(atomic_target), "hello", atomic=True)
+            assert atomic_target.read_text(encoding="utf-8") == "hello"
+            assert thread_calls > after_sync_calls
+
+            # Строковый шаблон без файлового I/O не плодит to_thread-вызовы для рендера
+            inline_out = tmp_path / "inline.cfg"
+            before_inline = thread_calls
+            await conn.files.write_template(str(inline_out), "k=$v", {"v": "1"})
+            inline_delta = thread_calls - before_inline
+
+            # Файловый шаблон дополнительно выносит TemplateEngine.render в asyncio.to_thread
+            tpl_file = tmp_path / "tpl.txt"
+            tpl_file.write_text("k=$v", encoding="utf-8")
+            file_out = tmp_path / "from_file.cfg"
+            before_file = thread_calls
+            await conn.files.write_template(str(file_out), tpl_file, {"v": "2"}, allow_file_path=True)
+            file_delta = thread_calls - before_file
+            assert file_out.read_text(encoding="utf-8") == "k=2"
+            assert file_delta >= inline_delta + 1
+
+
 

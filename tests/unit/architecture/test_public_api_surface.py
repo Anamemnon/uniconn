@@ -615,5 +615,57 @@ def test_version_synced_across_docs_and_package() -> None:
         assert version_tag in content, f"Expected {version_tag} in {doc_name}"
 
 
+def test_lazy_module_isolation_p02_hooks_sync_and_pool() -> None:
+    """P-02: hooks, sync и ConnectionPool не тянут security, background и provisioning при импорте."""
+    import subprocess
+    import sys
+
+    snippets = [
+        (
+            "import sys, uniconn.hooks; "
+            "assert len(uniconn.hooks.DEFAULT_BLOCKED_PATTERNS) > 0; "
+            "assert 'uniconn.security' not in sys.modules; "
+            "assert 'uniconn.security.engine' not in sys.modules; "
+            "assert 'uniconn.security.ast_parser' not in sys.modules"
+        ),
+        (
+            "import uniconn.security.regex_safety, uniconn.core._regex_safety; "
+            "assert uniconn.security.regex_safety.validate_safe_regex "
+            "is uniconn.core._regex_safety.validate_safe_regex"
+        ),
+        (
+            "import sys, uniconn.sync; from uniconn import SyncConnection; "
+            "assert 'uniconn.background' not in sys.modules; "
+            "assert 'uniconn.services.provisioning' not in sys.modules; "
+            "assert 'uniconn.services.network' not in sys.modules; "
+            "c = SyncConnection.local(); c.close(); "
+            "assert 'uniconn.background' not in sys.modules; "
+            "assert 'uniconn.services.provisioning' not in sys.modules; "
+            "assert 'uniconn.services.network' not in sys.modules"
+        ),
+        (
+            "import sys; from uniconn.pool import ConnectionPool; "
+            "p = ConnectionPool(['local://']); "
+            "assert 'uniconn.services.files' not in sys.modules; "
+            "assert 'uniconn.services.provisioning' not in sys.modules; "
+            "assert 'uniconn.services.network' not in sys.modules; "
+            "_ = p.files; "
+            "assert 'uniconn.services.files' in sys.modules; "
+            "assert 'uniconn.services.provisioning' not in sys.modules; "
+            "assert 'uniconn.services.network' not in sys.modules; "
+            "assert 'uniconn.background' not in sys.modules"
+        ),
+    ]
+    for code in snippets:
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"Isolation snippet failed:\n{code}\nstderr:\n{proc.stderr}"
+
+
+
 
 

@@ -17,6 +17,7 @@ import functools
 import importlib
 import inspect
 import os
+import queue
 import threading
 from collections.abc import (
     AsyncIterator,
@@ -354,15 +355,22 @@ class EventLoopPortal:
             _close_coro(coro)
             raise
 
-        async def _run_in_caller_context() -> Any:
-            for var, val in caller_ctx.items():
-                var.set(val)
-            return await coro
+        if caller_ctx:
+            async def _run_in_caller_context() -> Any:
+                for var, val in caller_ctx.items():
+                    var.set(val)
+                return await coro
+
+            target_coro: Coroutine[Any, Any, Any] = _run_in_caller_context()
+        else:
+            target_coro = coro
 
         try:
-            future = _schedule_coro(_run_in_caller_context(), loop)
+            future = _schedule_coro(target_coro, loop)
         except BaseException:
-            _close_coro(coro)
+            _close_coro(target_coro)
+            if target_coro is not coro:
+                _close_coro(coro)
             raise
         try:
             return future.result(timeout=effective_timeout)
@@ -417,34 +425,51 @@ class EventLoopPortal:
         except BaseException:
             _close_async_gen_sync(async_gen)
             raise
-        q: asyncio.Queue[tuple[object, Any] | object] = asyncio.Queue(maxsize=max(1, buffer_size))
+        limit = max(1, int(buffer_size))
+        sync_q: queue.SimpleQueue[tuple[object, Any] | object] = queue.SimpleQueue()
+        state_lock = threading.Lock()
+        inflight = 0
+        waiting_for_space = False
+        space_event_holder: list[asyncio.Event | None] = [None]
 
         async def _pump() -> None:
             for var, val in caller_ctx.items():
                 var.set(val)
+            space_event = asyncio.Event()
+            space_event_holder[0] = space_event
+            nonlocal inflight, waiting_for_space
             try:
                 async for item in async_gen:
-                    await q.put((_STREAM_ITEM, item))
+                    while True:
+                        with state_lock:
+                            if inflight < limit:
+                                waiting_for_space = False
+                                inflight += 1
+                                break
+                            space_event.clear()
+                            waiting_for_space = True
+                        await space_event.wait()
+                    sync_q.put((_STREAM_ITEM, item))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                await q.put((_STREAM_ERROR, exc))
+                sync_q.put((_STREAM_ERROR, exc))
             else:
-                await q.put(_STREAM_DONE)
+                sync_q.put(_STREAM_DONE)
 
+        pump_coro = _pump()
         try:
-            pump_future = _schedule_coro(_pump(), loop)
+            pump_future = _schedule_coro(pump_coro, loop)
         except BaseException:
+            _close_coro(pump_coro)
             _close_async_gen_sync(async_gen)
             raise
 
         try:
             while True:
-                get_future = _schedule_coro(q.get(), loop)
                 try:
-                    envelope = get_future.result(timeout=effective_timeout)
-                except (concurrent.futures.TimeoutError, builtins.TimeoutError):
-                    get_future.cancel()
+                    envelope = sync_q.get(timeout=effective_timeout)
+                except queue.Empty:
                     raise TimeoutError(
                         f"{self._owner_name}.iter_async() timed out waiting for next item after {effective_timeout}s"
                     ) from None
@@ -455,6 +480,15 @@ class EventLoopPortal:
                     if tag is _STREAM_ERROR:
                         raise payload
                     if tag is _STREAM_ITEM:
+                        ev_to_wake: asyncio.Event | None = None
+                        with state_lock:
+                            inflight = max(0, inflight - 1)
+                            if waiting_for_space and inflight < limit:
+                                waiting_for_space = False
+                                ev_to_wake = space_event_holder[0]
+                        if ev_to_wake is not None and not loop.is_closed():
+                            with contextlib.suppress(RuntimeError):
+                                loop.call_soon_threadsafe(ev_to_wake.set)
                         yield payload
         finally:
             if not pump_future.done():
@@ -1156,12 +1190,17 @@ class LazyAttr(Generic[T]):
         instance.__dict__.pop(self._cache_attr, None)
 
 
-def lazy_service(cache_attr: str, submodule: str, class_name: str) -> LazyAttr[Any]:
-    """Создать ``LazyAttr`` для ленивой загрузки доменного сервиса из ``uniconn.services.<submodule>``."""
+def lazy_module_attr(cache_attr: str, module_path: str, class_name: str) -> LazyAttr[Any]:
+    """Создать ``LazyAttr`` для ленивой загрузки класса из указанного модуля."""
 
     def _factory(owner: Any) -> Any:
-        mod = importlib.import_module(f"uniconn.services.{submodule}")
+        mod = importlib.import_module(module_path)
         return getattr(mod, class_name)(owner)
 
     return LazyAttr(cache_attr, _factory)
+
+
+def lazy_service(cache_attr: str, submodule: str, class_name: str) -> LazyAttr[Any]:
+    """Создать ``LazyAttr`` для ленивой загрузки доменного сервиса из ``uniconn.services.<submodule>``."""
+    return lazy_module_attr(cache_attr, f"uniconn.services.{submodule}", class_name)
 

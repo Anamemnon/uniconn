@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -165,10 +166,14 @@ class GuestAgentTransportBase(BaseTransport):
     ) -> None:
         """Загрузить локальный файл в гостевую ВМ."""
         _ = kwargs
-        src = Path(local_path)
-        if not src.is_file():
-            raise FileTransferError(f"Local file not found: {local_path}", host=self.config.host)
-        await self.write_file(remote_path, src.read_bytes())
+        def _read_local() -> bytes:
+            src = Path(local_path)
+            if not src.is_file():
+                raise FileTransferError(f"Local file not found: {local_path}", host=self.config.host)
+            return src.read_bytes()
+
+        data = await asyncio.to_thread(_read_local)
+        await self.write_file(remote_path, data)
 
     async def _download_via_chunks(
         self,
@@ -207,9 +212,13 @@ class GuestAgentTransportBase(BaseTransport):
         """Скачать файл из гостевой ВМ на локальный диск."""
         _ = kwargs
         data = await self.read_file(remote_path)
-        dst = Path(local_path)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(data)
+
+        def _write_local() -> None:
+            dst = Path(local_path)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+
+        await asyncio.to_thread(_write_local)
 
     async def chmod(self, remote_path: str, mode: int) -> None:
         """Изменить права доступа к файлу в гостевой ВМ."""

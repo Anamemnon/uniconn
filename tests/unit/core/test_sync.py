@@ -429,3 +429,137 @@ class TestEventLoopPortalStabilityAndResilience:
         assert loop.is_running()
         assert isinstance(thread, _threading.Thread)
 
+
+class TestEventLoopPortalOptimizations:
+    """Тесты P-03: fast-path call() без ContextVar-обёртки и SimpleQueue/Event-поток iter_async()."""
+
+    def test_call_skips_contextvars_wrapper_when_empty_and_preserves_when_active(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import contextvars
+
+        import uniconn.core.bridge as bridge_mod
+
+        portal = EventLoopPortal("CtxFastPath")
+        scheduled: list[object] = []
+        orig_schedule = bridge_mod._schedule_coro
+
+        def _spy_schedule(coro, loop):
+            scheduled.append(coro)
+            return orig_schedule(coro, loop)
+
+        monkeypatch.setattr(bridge_mod, "_schedule_coro", _spy_schedule)
+
+        async def _ping() -> str:
+            return "pong"
+
+        def _run_empty() -> str:
+            coro = _ping()
+            res = portal.call(coro)
+            assert scheduled[-1] is coro
+            return res
+
+        # 1. В пустом contextvars.Context() _schedule_coro получает исходную корутину напрямую
+        assert contextvars.Context().run(_run_empty) == "pong"
+
+        # 2. При активном ContextVar обёртка переносит значение в фоновый event loop
+        var: contextvars.ContextVar[str] = contextvars.ContextVar("p03_var", default="unset")
+
+        async def _read_var() -> str:
+            return var.get()
+
+        def _run_with_var() -> str:
+            var.set("active-value")
+            coro = _read_var()
+            res = portal.call(coro)
+            assert scheduled[-1] is not coro
+            return res
+
+        assert contextvars.Context().run(_run_with_var) == "active-value"
+
+    def test_iter_async_simple_queue_backpressure_and_single_pump_task(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import uniconn.core.bridge as bridge_mod
+
+        portal = EventLoopPortal("SimpleQueueIter")
+        scheduled_count = 0
+        orig_schedule = bridge_mod._schedule_coro
+
+        def _counting_schedule(coro, loop):
+            nonlocal scheduled_count
+            scheduled_count += 1
+            return orig_schedule(coro, loop)
+
+        monkeypatch.setattr(bridge_mod, "_schedule_coro", _counting_schedule)
+
+        produced = 0
+
+        async def _stream():
+            nonlocal produced
+            for idx in range(20):
+                produced += 1
+                yield idx
+
+        it = portal.iter_async(_stream(), timeout=2.0, buffer_size=2)
+        try:
+            # До потребления продьюсер ограничен буфером и не уходит далеко вперёд
+            time.sleep(0.05)
+            assert produced <= 3
+            items = []
+            for x in it:
+                items.append(x)
+                # Во время чтения всех 20 чанков планируется только одна корутина _pump
+                assert scheduled_count == 1
+            assert items == list(range(20))
+            assert scheduled_count <= 2
+        finally:
+            close_fn = getattr(it, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def test_call_and_iter_async_close_wrapper_coroutines_on_schedule_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import contextvars
+        import gc
+        import warnings
+
+        import uniconn.core.bridge as bridge_mod
+
+        portal = EventLoopPortal("ScheduleFailCleanup")
+        portal.get_loop()
+
+        def _failing_schedule(coro, loop):
+            raise RuntimeError("simulated loop closed")
+
+        monkeypatch.setattr(bridge_mod, "_schedule_coro", _failing_schedule)
+
+        cv: contextvars.ContextVar[str] = contextvars.ContextVar("cleanup_cv", default="x")
+
+        async def _inner() -> str:
+            return "never"
+
+        async def _gen():
+            yield 1
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+
+            def _run_call() -> None:
+                cv.set("dirty")
+                with pytest.raises(RuntimeError, match="simulated loop closed"):
+                    portal.call(_inner())
+
+            contextvars.Context().run(_run_call)
+
+            ag = _gen()
+            with pytest.raises(RuntimeError, match="simulated loop closed"):
+                next(portal.iter_async(ag))
+
+            gc.collect()
+
+        unawaited = [w for w in caught if "was never awaited" in str(w.message)]
+        assert unawaited == []
+
+

@@ -520,12 +520,51 @@ async def _iter_local_file_chunks(
     chunk_size: int,
 ) -> AsyncIterator[bytes]:
     """Потоково читать локальный файл чанками в отдельном потоке с гарантированным закрытием."""
-    with src.open("rb") as fp:
+    fp = await asyncio.to_thread(src.open, "rb")
+    try:
         while True:
             chunk = await asyncio.to_thread(fp.read, chunk_size)
             if not chunk:
                 break
             yield chunk
+    finally:
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(fp.close)
+
+
+def _prepare_staged_path_sync(dst: Path) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    return dst.parent / f".{dst.name}.part_{uuid.uuid4().hex[:8]}"
+
+
+def _open_staged_writer_sync(dst: Path) -> tuple[Path, Any]:
+    tmp_dst = _prepare_staged_path_sync(dst)
+    return tmp_dst, tmp_dst.open("wb")
+
+
+def _write_empty_atomic_sync(dst: Path) -> None:
+    tmp_dst = _prepare_staged_path_sync(dst)
+    try:
+        tmp_dst.write_bytes(b"")
+        os.replace(tmp_dst, dst)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_dst.unlink(missing_ok=True)
+        raise
+
+
+def _finalize_staged_writer_sync(fp: Any, tmp_dst: Path, dst: Path) -> None:
+    fp.close()
+    os.replace(tmp_dst, dst)
+
+
+def _cleanup_staged_writer_sync(fp: Any, tmp_dst: Path | None) -> None:
+    if fp is not None:
+        with contextlib.suppress(Exception):
+            fp.close()
+    if tmp_dst is not None:
+        with contextlib.suppress(OSError):
+            tmp_dst.unlink(missing_ok=True)
 
 
 async def _save_chunk_stream_to_file(
@@ -545,9 +584,7 @@ async def _save_chunk_stream_to_file(
             async for chunk, total_hint in chunk_stream:
                 if not saw_item:
                     saw_item = True
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_dst = dst.parent / f".{dst.name}.part_{uuid.uuid4().hex[:8]}"
-                    fp = tmp_dst.open("wb")
+                    tmp_dst, fp = await asyncio.to_thread(_open_staged_writer_sync, dst)
                 if chunk:
                     await asyncio.to_thread(fp.write, chunk)
                     transferred += len(chunk)
@@ -557,24 +594,16 @@ async def _save_chunk_stream_to_file(
                         total_hint if total_hint is not None else transferred,
                     )
         if not saw_item:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp_dst = dst.parent / f".{dst.name}.part_{uuid.uuid4().hex[:8]}"
-            tmp_dst.write_bytes(b"")
+            await asyncio.to_thread(_write_empty_atomic_sync, dst)
             if callable(progress_callback):
                 progress_callback(0, empty_total)
-        if fp is not None:
-            fp.close()
+        elif fp is not None and tmp_dst is not None:
+            await asyncio.to_thread(_finalize_staged_writer_sync, fp, tmp_dst, dst)
             fp = None
-        if tmp_dst is not None:
-            os.replace(tmp_dst, dst)
             tmp_dst = None
     finally:
-        if fp is not None:
-            with contextlib.suppress(Exception):
-                fp.close()
-        if tmp_dst is not None:
-            with contextlib.suppress(OSError):
-                tmp_dst.unlink(missing_ok=True)
+        if fp is not None or tmp_dst is not None:
+            await asyncio.to_thread(_cleanup_staged_writer_sync, fp, tmp_dst)
 
 
 __all__ = [

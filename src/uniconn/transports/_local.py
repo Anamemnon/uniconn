@@ -17,7 +17,12 @@ from typing import Any
 
 from ..exceptions import ConnectionError, ExecutionError, TimeoutError
 from ..result import Result
-from .base import BaseTransport, FileStat
+from .base import (
+    BaseTransport,
+    FileStat,
+    _iter_local_file_chunks,
+    _maybe_aclosing,
+)
 
 
 class _LocalShellStdin:
@@ -602,10 +607,58 @@ class LocalTransport(BaseTransport):
             )
         return stdout
 
+    @staticmethod
+    def _write_file_sync(remote_path: str, data: bytes, mode: int | None) -> None:
+        path = Path(remote_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        if mode is not None and sys.platform != "win32":
+            os.chmod(path, mode)
+
+    @staticmethod
+    def _mkdir_sync(remote_path: str, parents: bool, exist_ok: bool, mode: int | None) -> None:
+        path = Path(remote_path)
+        path.mkdir(parents=parents, exist_ok=exist_ok)
+        if mode is not None and sys.platform != "win32":
+            os.chmod(path, mode)
+
+    @staticmethod
+    def _stat_sync(remote_path: str) -> FileStat:
+        import stat as stat_module
+
+        st = os.stat(remote_path, follow_symlinks=False)
+        mode = st.st_mode
+        return {
+            "size": st.st_size,
+            "uid": st.st_uid,
+            "gid": st.st_gid,
+            "permissions": oct(mode),
+            "atime": st.st_atime,
+            "mtime": st.st_mtime,
+            "is_file": stat_module.S_ISREG(mode),
+            "is_dir": stat_module.S_ISDIR(mode),
+            "is_symlink": stat_module.S_ISLNK(mode),
+        }
+
+    @staticmethod
+    def _upload_sync(local_path: str, remote_path: str, need_total: bool) -> int | None:
+        import shutil
+
+        src = Path(local_path)
+        dst = Path(remote_path)
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+            if need_total:
+                return int(sum(p.stat().st_size for p in src.rglob("*") if p.is_file()))
+            return None
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        return int(src.stat().st_size) if need_total else None
+
     async def read_file(self, remote_path: str) -> bytes:
-        """Прочитать локальный файл в память (bytes)."""
+        """Прочитать локальный файл в память (bytes) без блокировки event loop."""
         try:
-            return Path(remote_path).read_bytes()
+            return await asyncio.to_thread(Path(remote_path).read_bytes)
         except OSError as e:
             raise ConnectionError(
                 f"Local read_file failed for {remote_path}: {e}",
@@ -621,11 +674,9 @@ class LocalTransport(BaseTransport):
         if chunk_size <= 0:
             raise ValueError(f"chunk_size must be positive, got {chunk_size}")
         try:
-            with Path(remote_path).open("rb") as fp:
-                while True:
-                    chunk = await asyncio.to_thread(fp.read, chunk_size)
-                    if not chunk:
-                        break
+            chunks = _iter_local_file_chunks(Path(remote_path), chunk_size)
+            async with _maybe_aclosing(chunks):
+                async for chunk in chunks:
                     yield chunk
         except OSError as e:
             raise ConnectionError(
@@ -641,11 +692,7 @@ class LocalTransport(BaseTransport):
     ) -> None:
         """Записать байты в локальный файл и опционально применить chmod."""
         try:
-            path = Path(remote_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            if mode is not None and sys.platform != "win32":
-                os.chmod(path, mode)
+            await asyncio.to_thread(self._write_file_sync, remote_path, data, mode)
         except OSError as e:
             raise ConnectionError(
                 f"Local write_file failed for {remote_path}: {e}",
@@ -654,7 +701,7 @@ class LocalTransport(BaseTransport):
 
     async def exists(self, remote_path: str) -> bool:
         """Проверить существование локального файла или директории."""
-        return Path(remote_path).exists()
+        return await asyncio.to_thread(Path(remote_path).exists)
 
     async def mkdir(
         self,
@@ -665,10 +712,9 @@ class LocalTransport(BaseTransport):
     ) -> None:
         """Создать локальную директорию и опционально применить chmod."""
         try:
-            path = Path(remote_path)
-            path.mkdir(parents=parents, exist_ok=exist_ok)
-            if mode is not None and sys.platform != "win32":
-                os.chmod(path, mode)
+            await asyncio.to_thread(
+                self._mkdir_sync, remote_path, parents, exist_ok, mode
+            )
         except OSError as e:
             raise ConnectionError(
                 f"Local mkdir failed for {remote_path}: {e}",
@@ -679,7 +725,7 @@ class LocalTransport(BaseTransport):
         """Изменить права доступа к локальному файлу."""
         try:
             if sys.platform != "win32":
-                os.chmod(remote_path, mode)
+                await asyncio.to_thread(os.chmod, remote_path, mode)
         except OSError as e:
             raise ConnectionError(
                 f"Local chmod failed for {remote_path}: {e}",
@@ -688,22 +734,8 @@ class LocalTransport(BaseTransport):
 
     async def stat(self, remote_path: str) -> FileStat:
         """Получить метаданные локального файла."""
-        import stat as stat_module
-
         try:
-            st = os.stat(remote_path, follow_symlinks=False)
-            mode = st.st_mode
-            return {
-                "size": st.st_size,
-                "uid": st.st_uid,
-                "gid": st.st_gid,
-                "permissions": oct(mode),
-                "atime": st.st_atime,
-                "mtime": st.st_mtime,
-                "is_file": stat_module.S_ISREG(mode),
-                "is_dir": stat_module.S_ISDIR(mode),
-                "is_symlink": stat_module.S_ISLNK(mode),
-            }
+            return await asyncio.to_thread(self._stat_sync, remote_path)
         except OSError as e:
             raise ConnectionError(
                 f"Local stat failed for {remote_path}: {e}",
@@ -713,7 +745,7 @@ class LocalTransport(BaseTransport):
     async def listdir(self, remote_path: str = ".") -> list[str]:
         """Список файлов в локальной директории."""
         try:
-            return os.listdir(remote_path)
+            return await asyncio.to_thread(os.listdir, remote_path)
         except OSError as e:
             raise ConnectionError(
                 f"Local listdir failed for {remote_path}: {e}",
@@ -723,7 +755,7 @@ class LocalTransport(BaseTransport):
     async def remove_file(self, remote_path: str) -> None:
         """Удалить локальный файл."""
         try:
-            Path(remote_path).unlink()
+            await asyncio.to_thread(Path(remote_path).unlink)
         except OSError as e:
             raise ConnectionError(
                 f"Local remove_file failed for {remote_path}: {e}",
@@ -737,23 +769,14 @@ class LocalTransport(BaseTransport):
         **kwargs: Any,
     ) -> None:
         """Скопировать локальный файл или директорию."""
-        import shutil
-
         progress_callback = kwargs.pop("progress_callback", None)
+        need_total = callable(progress_callback)
         try:
-            src = Path(local_path)
-            dst = Path(remote_path)
-            if src.is_dir():
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-                if callable(progress_callback):
-                    total = sum(p.stat().st_size for p in src.rglob("*") if p.is_file())
-                    progress_callback(int(total), int(total))
-            else:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                if callable(progress_callback):
-                    size = int(src.stat().st_size)
-                    progress_callback(size, size)
+            total = await asyncio.to_thread(
+                self._upload_sync, local_path, remote_path, need_total
+            )
+            if callable(progress_callback) and total is not None:
+                progress_callback(total, total)
         except OSError as e:
             raise ConnectionError(
                 f"Local upload failed from {local_path} to {remote_path}: {e}",

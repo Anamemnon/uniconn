@@ -31,8 +31,8 @@ from pathlib import Path
 from typing import Any, Self
 
 from ._logging import SecretMaskingFilter, get_struct_logger, log_event
+from .core._regex_safety import validate_safe_regex
 from .result import Result
-from .security.regex_safety import validate_safe_regex
 from .telemetry import (
     InMemoryTracer,
     OtelTracingHook,

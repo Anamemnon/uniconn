@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import tempfile
 from pathlib import Path
@@ -41,7 +42,7 @@ async def create_temp_dir(
         return f"{trimmed}{sep}{prefix}dryrun{suffix}"
 
     if conn.transport_name == "local":
-        return tempfile.mkdtemp(suffix=suffix, prefix=prefix, dir=dir)
+        return await asyncio.to_thread(tempfile.mkdtemp, suffix=suffix, prefix=prefix, dir=dir)
 
     if is_win:
         q_dir = ps_quote(dir or "")
@@ -69,7 +70,7 @@ async def remove_temp_dir(conn: Connection, path: str) -> None:
     if conn.dry_run or not path:
         return
     if conn.transport_name == "local":
-        shutil.rmtree(path, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, path, ignore_errors=True)
         return
     if is_windows_connection(conn):
         q_path = ps_quote(path)

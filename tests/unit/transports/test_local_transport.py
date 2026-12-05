@@ -271,3 +271,114 @@ async def test_local_iter_file_chunks_and_base_fallback(local_transport, tmp_pat
         await local_transport.disconnect()
 
 
+@pytest.mark.asyncio
+async def test_local_transport_and_guest_base_offload_fs_io_via_to_thread(
+    local_transport, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P-04: LocalTransport, HostTempManager и GuestAgentTransportBase выносят локальный FS I/O в asyncio.to_thread."""
+    from uniconn import Connection
+    from uniconn.exceptions import FileTransferError
+    from uniconn.transports.virtualization.guest_base import GuestAgentTransportBase
+
+    orig_to_thread = asyncio.to_thread
+    thread_calls = 0
+
+    async def _counting_to_thread(func, /, *args, **kwargs):
+        nonlocal thread_calls
+        thread_calls += 1
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _counting_to_thread)
+
+    await local_transport.connect()
+    try:
+        sub = tmp_path / "nested" / "sub"
+        await local_transport.mkdir(str(sub), parents=True)
+        target = sub / "payload.bin"
+        await local_transport.write_file(str(target), b"hello-p04-world", mode=0o644)
+        assert await local_transport.exists(str(target)) is True
+        st = await local_transport.stat(str(target))
+        assert st["size"] == len(b"hello-p04-world")
+        assert await local_transport.listdir(str(sub)) == ["payload.bin"]
+        assert await local_transport.read_file(str(target)) == b"hello-p04-world"
+
+        # Досрочный выход из iter_file_chunks корректно закрывает открытый файловый дескриптор в потоке
+        async for chunk in local_transport.iter_file_chunks(str(target), chunk_size=5):
+            assert chunk == b"hello"
+            break
+
+        # Отсутствующий локальный файл корректно маппится в ConnectionError
+        with pytest.raises(ConnectionError, match="Local read_file failed"):
+            async for _ in local_transport.iter_file_chunks(str(sub / "missing.bin")):
+                pass
+
+        uploaded = sub / "uploaded.bin"
+        await local_transport.upload(str(target), str(uploaded))
+        assert uploaded.read_bytes() == b"hello-p04-world"
+        await local_transport.remove_file(str(uploaded))
+        assert not uploaded.exists()
+    finally:
+        await local_transport.disconnect()
+
+    assert thread_calls >= 8
+
+    # HostTempManager для локального транспорта использует asyncio.to_thread
+    before_temp = thread_calls
+    async with Connection.local() as conn:
+        async with conn.temp_dir() as td:
+            assert Path(td).is_dir()
+        assert not Path(td).exists()
+    assert thread_calls >= before_temp + 2
+
+    # GuestAgentTransportBase upload/download также используют asyncio.to_thread
+    class _DummyGuest(GuestAgentTransportBase):
+        @property
+        def name(self) -> str:
+            return "qga"
+
+        async def connect(self) -> None:
+            self._connected = True
+
+        async def disconnect(self) -> None:
+            self._connected = False
+
+        async def run(self, command: str, timeout: float | None = None, **kwargs: object):
+            raise NotImplementedError
+
+        async def _guest_exec_raw(
+            self,
+            prog: str,
+            args: list[str],
+            *,
+            input_data: bytes | None = None,
+            timeout: float | None = None,
+            capture_output: bool = True,
+        ) -> tuple[int, bytes, bytes]:
+            _ = prog, args, input_data, timeout, capture_output
+            return 0, b"", b""
+
+        async def read_file(self, remote_path: str) -> bytes:
+            _ = remote_path
+            return b"guest-downloaded"
+
+        async def write_file(self, remote_path: str, content: bytes, mode: int | None = None) -> None:
+            _ = mode
+            self.written: dict[str, bytes] = getattr(self, "written", {})
+            self.written[remote_path] = content
+
+    guest = _DummyGuest(ConnectionConfig(transport="qga", host="vm-1"))
+    before_guest = thread_calls
+    src = tmp_path / "guest_up.bin"
+    src.write_bytes(b"guest-upload")
+    await guest.upload(str(src), "/tmp/up.bin")
+    assert guest.written["/tmp/up.bin"] == b"guest-upload"
+
+    dst = tmp_path / "guest_dl_dir" / "dl.bin"
+    await guest.download("/tmp/dl.bin", str(dst))
+    assert dst.read_bytes() == b"guest-downloaded"
+    with pytest.raises(FileTransferError, match="Local file not found"):
+        await guest.upload(str(tmp_path / "absent.bin"), "/tmp/nope.bin")
+    assert thread_calls >= before_guest + 3
+
+
+

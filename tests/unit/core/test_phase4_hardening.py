@@ -250,3 +250,79 @@ class TestReviewRefinements:
             await conn.state.ensure_user("alice", groups=["docker,sudo"])
         await conn.close()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("attempts", [0, 1])
+    async def test_retry_middleware_single_attempt_fast_path_auto_connect_and_disconnect(
+        self, attempts: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """P-06: при retry_attempts <= 1 RetryMiddleware обходит AsyncRetrying, но сохраняет connect/disconnect."""
+
+        def _forbid_retrying(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("AsyncRetrying must not be used when retry_attempts <= 1")
+
+        monkeypatch.setattr("uniconn.core._middlewares.AsyncRetrying", _forbid_retrying)
+
+        conn = Connection.from_uri("local://", retry_attempts=attempts)
+        mock_transport = MagicMock()
+        mock_transport.is_connected = False
+
+        async def _connect() -> None:
+            mock_transport.is_connected = True
+
+        mock_transport.connect = AsyncMock(side_effect=_connect)
+        mock_transport.disconnect = AsyncMock()
+        conn.swap_transport(mock_transport)
+
+        mw = RetryMiddleware(conn)
+        req = CommandRequest(raw_command="id", command="id", exec_command="id")
+        expected = Result(exit_code=0, stdout="ok", stderr="", duration=0.01, command="id", host="localhost")
+
+        res = await mw(req, AsyncMock(return_value=expected))
+        assert res is expected
+        mock_transport.connect.assert_awaited_once()
+        mock_transport.disconnect.assert_not_awaited()
+
+        # При сетевом сбое выполняется ровно одна попытка и disconnect(), без ретрая
+        failing_next = AsyncMock(side_effect=UniconnConnectionError("socket reset", host="localhost"))
+        with pytest.raises(UniconnConnectionError, match="socket reset"):
+            await mw(req, failing_next)
+        assert failing_next.await_count == 1
+        mock_transport.disconnect.assert_awaited_once()
+
+        # Для адаптивного pool SSH channel limit error disconnect() не вызывается
+        conn_pool = Connection.from_uri("ssh://u@h?_adaptive_session_pool=true", retry_attempts=attempts)
+        pool_transport = MagicMock()
+        pool_transport.is_connected = True
+        pool_transport.connect = AsyncMock()
+        pool_transport.disconnect = AsyncMock()
+        conn_pool.swap_transport(pool_transport)
+
+        pool_mw = RetryMiddleware(conn_pool)
+        with pytest.raises(UniconnConnectionError, match="channel open failed"):
+            await pool_mw(
+                req,
+                AsyncMock(
+                    side_effect=UniconnConnectionError(
+                        "SSH channel open failed (administratively prohibited)",
+                        host="h",
+                    )
+                ),
+            )
+        pool_transport.disconnect.assert_not_awaited()
+
+        # Для обычного SSH-подключения channel limit error при attempts <= 1 тоже не рвёт транспорт
+        std_mw = RetryMiddleware(conn)
+        mock_transport.disconnect.reset_mock()
+        with pytest.raises(UniconnConnectionError, match="channel open failed"):
+            await std_mw(
+                req,
+                AsyncMock(
+                    side_effect=UniconnConnectionError(
+                        "SSH channel open failed (administratively prohibited)",
+                        host="localhost",
+                    )
+                ),
+            )
+        mock_transport.disconnect.assert_not_awaited()
+
+

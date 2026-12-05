@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -460,14 +461,14 @@ class FileOperationsService:
 
         if self._conn.transport_name == "local":
             target_p = Path(effective_path)
-            target_p.parent.mkdir(parents=True, exist_ok=True)
             staged_local = target_p.parent / f".uniconn_tmp_{uuid.uuid4().hex[:12]}"
+            await asyncio.to_thread(target_p.parent.mkdir, parents=True, exist_ok=True)
             try:
                 await self._conn.transport.write_file(str(staged_local), data, mode=mode)
-                os.replace(staged_local, target_p)
+                await asyncio.to_thread(os.replace, staged_local, target_p)
             except Exception:
                 try:
-                    staged_local.unlink(missing_ok=True)
+                    await asyncio.to_thread(staged_local.unlink, missing_ok=True)
                 except OSError as cleanup_exc:
                     _logger.debug("Cleanup of local staged file %s skipped: %s", staged_local, cleanup_exc)
                 raise
@@ -704,12 +705,18 @@ class FileOperationsService:
         allow_file_path: bool = False,
     ) -> str:
         """Отрендерить шаблон конфигурации и записать его на хост."""
-        rendered = TemplateEngine.render(
-            template_str_or_path=template_str_or_path,
-            context=context,
-            engine=engine,
-            allow_file_path=allow_file_path,
-        )
+        def _render_sync() -> str:
+            return TemplateEngine.render(
+                template_str_or_path=template_str_or_path,
+                context=context,
+                engine=engine,
+                allow_file_path=allow_file_path,
+            )
+
+        if isinstance(template_str_or_path, Path) or allow_file_path:
+            rendered = await asyncio.to_thread(_render_sync)
+        else:
+            rendered = _render_sync()
         await self.write_file(
             str(remote_path),
             rendered,

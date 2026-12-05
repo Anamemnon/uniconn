@@ -13,7 +13,9 @@ from typing import TYPE_CHECKING, Any, Self, TypeVar, overload
 from ..config.inventory_providers import InventoryProvider
 from ..core.bridge import (
     EventLoopPortal,
+    LazyAttr,
     SyncProxyMixin,
+    lazy_module_attr,
     sync_context,
     sync_iter,
     sync_method,
@@ -21,13 +23,11 @@ from ..core.bridge import (
 from ..core.connection import Connection
 from ..core.resilience import CircuitBreaker, RateLimiter
 from ..pool.connection_pool import ConnectionPool
-from .services import (
-    SyncPoolFileOperationsService,
-    SyncPoolNetworkOperationsService,
-    SyncPoolStateManagementService,
-)
 
 if TYPE_CHECKING:
+    from ._files_service import SyncPoolFileOperationsService
+    from ._net_service import SyncPoolNetworkOperationsService
+    from ._state_service import SyncPoolStateManagementService
     from .connection import SyncConnection
 
 T = TypeVar("T")
@@ -49,9 +49,16 @@ class SyncConnectionPool(SyncProxyMixin):
         self._async_pool = async_pool
         self._async_target = async_pool
         self._portal = EventLoopPortal(owner_name="SyncConnectionPool")
-        self.files = SyncPoolFileOperationsService(self)
-        self.state = SyncPoolStateManagementService(self)
-        self.net = SyncPoolNetworkOperationsService(self)
+
+    files: LazyAttr[SyncPoolFileOperationsService] = lazy_module_attr(
+        "_files_service", "uniconn.sync._files_service", "SyncPoolFileOperationsService"
+    )
+    state: LazyAttr[SyncPoolStateManagementService] = lazy_module_attr(
+        "_state_service", "uniconn.sync._state_service", "SyncPoolStateManagementService"
+    )
+    net: LazyAttr[SyncPoolNetworkOperationsService] = lazy_module_attr(
+        "_net_service", "uniconn.sync._net_service", "SyncPoolNetworkOperationsService"
+    )
 
     @property
     def _closed(self) -> bool:

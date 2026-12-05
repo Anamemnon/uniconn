@@ -408,7 +408,7 @@ class DirectorySynchronizer:
             return True, r_stat
 
         if checksum_check:
-            l_hash = _local_file_digest(full_local, "sha256")
+            l_hash = await asyncio.to_thread(_local_file_digest, full_local, "sha256")
             if r_hash is None:
                 r_hash = await self._conn.files.checksum(target_file, "sha256")
             return (l_hash != r_hash), r_stat
@@ -417,6 +417,17 @@ class DirectorySynchronizer:
         if r_mtime > 0 and (r_mtime + mtime_tolerance) >= l_mtime:
             return False, r_stat
         return True, r_stat
+
+    def _scan_local_tree_with_check(
+        self,
+        src_root: Path,
+        local_dir: str,
+        patterns: list[str],
+        compiled_exclude: re.Pattern[str] | None,
+    ) -> tuple[dict[str, tuple[Path, int, float, int]], set[str]]:
+        if not src_root.is_dir():
+            raise FileNotFoundError(f"Local directory does not exist: {local_dir}")
+        return self._scan_local_tree(src_root, patterns, compiled_exclude)
 
     def _scan_local_tree(
         self,
@@ -618,7 +629,7 @@ class DirectorySynchronizer:
                 with contextlib.suppress(OSError, ExecutionError):
                     await transport.chmod(target_file, mode)
             else:
-                data = full_local.read_bytes()
+                data = await asyncio.to_thread(full_local.read_bytes)
                 await transport.write_file(target_file, data, mode=mode)
 
     async def _try_sync_via_archive(
@@ -686,7 +697,7 @@ class DirectorySynchronizer:
                         return False
                     raise
         finally:
-            local_archive.unlink(missing_ok=True)
+            await asyncio.to_thread(local_archive.unlink, missing_ok=True)
         return True
 
     async def sync(
@@ -719,15 +730,18 @@ class DirectorySynchronizer:
         compiled_exclude = _compile_exclude_regex(patterns)
 
         src_root = Path(local_dir)
-        if not src_root.is_dir():
-            raise FileNotFoundError(f"Local directory does not exist: {local_dir}")
+        effective_remote = self._conn.context.resolve_path(remote_dir)
+        local_files, local_rel_dirs = await asyncio.to_thread(
+            self._scan_local_tree_with_check,
+            src_root,
+            str(local_dir),
+            patterns,
+            compiled_exclude,
+        )
 
         transport = self._conn.transport
         if not transport.is_connected and not is_dry:
             await transport.connect()
-
-        effective_remote = self._conn.context.resolve_path(remote_dir)
-        local_files, local_rel_dirs = self._scan_local_tree(src_root, patterns, compiled_exclude)
 
         uploaded: list[str] = []
         skipped: list[str] = []

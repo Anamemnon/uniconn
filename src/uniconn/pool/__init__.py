@@ -22,10 +22,10 @@ if TYPE_CHECKING:
 
 _LAZY_MODULE_GROUPS: dict[str, tuple[str, ...]] = {
     ".connection_pool": ("ConnectionPool", "PoolTarget"),
-    ".services": (
+    "._files_service": ("PoolFileOperationsService",),
+    "._net_service": ("PoolNetworkOperationsService",),
+    "._state_service": (
         "PoolApplyPlanContext",
-        "PoolFileOperationsService",
-        "PoolNetworkOperationsService",
         "PoolNotificationBatch",
         "PoolPlanContext",
         "PoolStateManagementService",

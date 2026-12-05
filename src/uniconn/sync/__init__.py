@@ -10,35 +10,34 @@ from .._utils import make_lazy_package_loader
 if TYPE_CHECKING:
     from ..orchestration.flow import SyncFlow
     from ..services.remote_path import SyncRemotePath
+    from ._diagnostic import SyncDiagnosticSession
+    from ._files_service import SyncFileOperationsService, SyncPoolFileOperationsService
+    from ._net_service import SyncNetworkOperationsService, SyncPoolNetworkOperationsService
+    from ._state_service import SyncPoolStateManagementService, SyncStateManagementService
+    from ._tunnels_service import SyncTunnelService
     from .connection import SyncConnection
     from .pool import SyncConnectionPool
-    from .services import (
-        SyncDiagnosticSession,
-        SyncFileOperationsService,
-        SyncNetworkOperationsService,
-        SyncPoolFileOperationsService,
-        SyncPoolNetworkOperationsService,
-        SyncPoolStateManagementService,
-        SyncStateManagementService,
-        SyncTunnelService,
-    )
     from .shell import SyncShellSession
 
 _LAZY_MODULE_GROUPS: dict[str, tuple[str, ...]] = {
     "..orchestration.flow": ("SyncFlow",),
     "..services.remote_path": ("SyncRemotePath",),
-    ".connection": ("SyncConnection",),
-    ".pool": ("SyncConnectionPool",),
-    ".services": (
-        "SyncDiagnosticSession",
+    "._diagnostic": ("SyncDiagnosticSession",),
+    "._files_service": (
         "SyncFileOperationsService",
-        "SyncNetworkOperationsService",
         "SyncPoolFileOperationsService",
+    ),
+    "._net_service": (
+        "SyncNetworkOperationsService",
         "SyncPoolNetworkOperationsService",
+    ),
+    "._state_service": (
         "SyncPoolStateManagementService",
         "SyncStateManagementService",
-        "SyncTunnelService",
     ),
+    "._tunnels_service": ("SyncTunnelService",),
+    ".connection": ("SyncConnection",),
+    ".pool": ("SyncConnectionPool",),
     ".shell": ("SyncShellSession",),
 }
 
