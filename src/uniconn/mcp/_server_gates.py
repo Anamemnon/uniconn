@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from .._logging import SecretMaskingFilter
 from ..exceptions import ApprovalRejectedError, PolicyViolationError
 from ..result import _serialize_parsed_value
-from ..security.ast_parser import CommandASTParser, ParsedCommandAST
+from ..security.ast_parser import CommandASTParser, ParsedCommandAST, has_privilege_escalation
 from ..security.models import (
     ApprovalRequest,
     ApprovalStatus,
@@ -96,6 +96,20 @@ class MCPServerGatesMixin:
         def _active_registry(self) -> MCPHostRegistry: ...
 
         def _active_policy_engine(self) -> PolicyEngine: ...
+
+    @staticmethod
+    def _resolve_effective_sudo(explicit_sudo: bool, parsed_ast: ParsedCommandAST) -> bool:
+        """Определить эффективный флаг sudo с учётом обёрток в разобранном AST."""
+        return bool(explicit_sudo or has_privilege_escalation(parsed_ast))
+
+    def _enforce_sudo_policy(self, effective_sudo: bool) -> None:
+        """Заблокировать выполнение с повышенными привилегиями при ``allow_sudo=False``."""
+        hitl_override_ok = self.policy.hitl.enabled and self.policy.hitl.allow_operator_override
+        if effective_sudo and not self.policy.allow_sudo and not hitl_override_ok:
+            raise PermissionError(
+                "Privileged execution (sudo=True) is disabled by MCP security policy "
+                "(start server with --allow-sudo to enable)."
+            )
 
     def _active_caller(self) -> CallerIdentity | None:
         """Вернуть активную криптографическую ``CallerIdentity`` (или ``None`` в stdio-режиме)."""

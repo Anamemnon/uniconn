@@ -13,11 +13,12 @@ class PosixMarkerProtocol:
     def __init__(self, session_uuid: str | None = None) -> None:
         """Инициализировать протокол с уникальным маркером сессии."""
         self.uuid = session_uuid or uuid.uuid4().hex[:12]
-        self.pattern = re.compile(rf"(?:\\n)?__UNICONN_{re.escape(self.uuid)}__(\d+)")
+        self.pattern = re.compile(rf"(?:\r?\n|\\n)?__UNICONN_{re.escape(self.uuid)}__(\d+)")
 
     def wrap_command(self, cmd_str: str) -> str:
-        """Обернуть команду в выражение с выводом маркера и кода возврата ``$?``."""
-        return f'{cmd_str}; echo "\\n__UNICONN_{self.uuid}__$?"\n'
+        """Обернуть команду с выводом маркера завершения и кода возврата ``$?``."""
+        cmd_body = cmd_str.rstrip("\r\n")
+        return f"{cmd_body}\nprintf '\\n__UNICONN_{self.uuid}__%d\\n' $?\n"
 
     def search(self, buffer: str) -> re.Match[str] | None:
         """Найти маркер завершения в накопленном буфере."""
@@ -29,19 +30,29 @@ class PosixMarkerProtocol:
         normalized = raw_output.replace("\r\n", "\n")
 
         lines = normalized.split("\n")
-        if lines:
+        wrapped_lines = [ln.strip() for ln in wrapped_cmd.strip().split("\n") if ln.strip()]
+        cmd_lines = [ln.strip() for ln in command.strip().split("\n") if ln.strip()]
+        if (
+            wrapped_lines
+            and len(lines) >= len(wrapped_lines)
+            and all(lines[i].strip() == wrapped_lines[i] for i in range(len(wrapped_lines)))
+        ):
+            lines = lines[len(wrapped_lines) :]
+        elif (
+            cmd_lines
+            and len(lines) >= len(cmd_lines)
+            and all(lines[i].strip() == cmd_lines[i] for i in range(len(cmd_lines)))
+        ):
+            lines = lines[len(cmd_lines) :]
+        elif lines:
             first_line = lines[0].strip()
-            wrapped_stripped = wrapped_cmd.strip()
-            if (
-                first_line == wrapped_stripped
-                or first_line == command.strip()
-                or (command.strip() and first_line.startswith(f"{command.strip()}; echo"))
+            cmd_stripped = command.strip()
+            if first_line == wrapped_cmd.strip() or (
+                bool(cmd_stripped) and first_line.startswith(f"{cmd_stripped}; echo")
             ):
                 lines = lines[1:]
         cleaned = "\n".join(lines)
 
-        if cleaned.endswith("\\n"):
-            cleaned = cleaned[:-2]
         if cleaned.endswith("\n"):
             cleaned = cleaned[:-1]
 

@@ -606,3 +606,38 @@ def test_session_pool_reusable_across_multiple_asyncio_run_loops() -> None:
         asyncio.run(_run_contended())
 
 
+@pytest.mark.asyncio
+async def test_aud04_auth_error_does_not_trip_cb_or_scale_down() -> None:
+    """AUD-04: AuthenticationError в SSHSessionPool не ретраится, не режет лимит и не открывает CB."""
+    from uniconn.core.resilience import CircuitState
+    from uniconn.exceptions import AuthenticationError
+    from uniconn.pool.session_pool import _PooledConnectionSlot
+
+    pool = SSHSessionPool(
+        "ssh://user@host",
+        max_sessions_per_conn=4,
+        max_connections=4,
+        retry_attempts=3,
+        circuit_breaker=True,
+        failure_threshold=1,
+        recovery_timeout=60.0,
+    )
+    auth_conn = make_mock_connection()
+    auth_conn.run = AsyncMock(side_effect=AuthenticationError("permission denied"))
+    slot = _PooledConnectionSlot(conn=auth_conn, ever_succeeded=True)
+    pool._slots = [slot]
+
+    with pytest.raises(AuthenticationError):
+        await pool.run("uptime")
+
+    assert auth_conn.run.await_count == 1
+    assert pool._max_sessions == 4
+    assert pool._scale_down_events == 0
+    assert pool._circuit_breaker is not None
+    assert pool._circuit_breaker.failure_count == 0
+    assert pool._circuit_breaker.state == CircuitState.CLOSED
+
+    await pool.close()
+
+
+

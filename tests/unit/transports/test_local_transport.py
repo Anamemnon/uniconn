@@ -381,4 +381,79 @@ async def test_local_transport_and_guest_base_offload_fs_io_via_to_thread(
     assert thread_calls >= before_guest + 3
 
 
+@pytest.mark.asyncio
+async def test_aud08_local_exec_cancellation_kills_subprocess_and_shell_decodes_split_utf8() -> None:
+    """AUD-08 & AUD-05: Отмена _exec_raw убивает подпроцесс, а _LocalShellStdout собирает split UTF-8."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    # 1. Отмена во время выполнения команды принудительно убивает proc и закрывает его транспорт
+    transport = LocalTransport(ConnectionConfig(transport="local", host="localhost"))
+    await transport.connect()
+
+    started = asyncio.Event()
+
+    async def _hanging_communicate(_input: bytes | None = None) -> tuple[bytes, bytes]:
+        started.set()
+        await asyncio.sleep(5.0)
+        return b"", b""
+
+    fake_proc = MagicMock()
+    fake_proc.returncode = None
+    fake_proc.communicate = AsyncMock(side_effect=_hanging_communicate)
+    fake_proc.kill = MagicMock()
+    fake_proc.wait = AsyncMock(return_value=-9)
+    fake_proc._transport = MagicMock()
+    fake_proc._transport.close = MagicMock()
+
+    with (
+        patch("asyncio.create_subprocess_shell", AsyncMock(return_value=fake_proc)),
+        patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)),
+    ):
+        task = asyncio.create_task(transport.run("sleep 10", timeout=5.0))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    fake_proc.kill.assert_called_once()
+    fake_proc.wait.assert_awaited()
+    fake_proc._transport.close.assert_called_once()
+
+    # 2. _LocalShellStdout собирает многобайтовые UTF-8 символы, разорванные между чанками
+    raw_bytes = "Привет 🚀".encode()
+    fake_shell_proc = MagicMock()
+    fake_shell_proc.returncode = None
+    fake_shell_proc.stdin = MagicMock()
+    fake_shell_proc.stdout = MagicMock()
+    fake_shell_proc.stdout.read = AsyncMock(
+        side_effect=[raw_bytes[:3], raw_bytes[3:], b""]
+    )
+    fake_shell_proc.stderr = MagicMock()
+    fake_shell_proc.stderr.read = AsyncMock(return_value=b"")
+    fake_shell_proc.terminate = MagicMock()
+    fake_shell_proc.kill = MagicMock()
+    fake_shell_proc.wait = AsyncMock(return_value=0)
+
+    with (
+        patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_shell_proc)),
+        patch("asyncio.create_subprocess_shell", AsyncMock(return_value=fake_shell_proc)),
+    ):
+        shell = await transport.open_shell(command="cat")
+        c1 = await shell.stdout.read(64)
+        c2 = await shell.stdout.read(64)
+        c3 = await shell.stdout.read(64)
+        if isinstance(c1, bytes):
+            assert isinstance(c2, bytes) and isinstance(c3, bytes)
+            decoded = (c1 + c2 + c3).decode()
+        else:
+            decoded = f"{c1}{c2}{c3}"
+        assert "Привет 🚀" in decoded
+        assert "\ufffd" not in decoded
+        shell.close()
+        await shell.wait_closed()
+
+    await transport.disconnect()
+
+
+
 

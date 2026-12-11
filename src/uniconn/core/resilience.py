@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import threading
 import time
 import weakref
@@ -11,7 +12,7 @@ from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Generic, TypeVar
 
-from ..exceptions import CircuitOpenError
+from ..exceptions import AuthenticationError, CircuitOpenError, ConnectionError, TimeoutError
 
 T = TypeVar("T")
 
@@ -310,6 +311,19 @@ class RateLimiter:
                 "total_acquired": self._total_acquired,
                 "total_wait_seconds": round(self._total_wait_seconds, 6),
             }
+
+
+def is_transient_connection_error(
+    exc: BaseException,
+    *,
+    include_os_error: bool = False,
+) -> bool:
+    """Определить временную сетевую/транспортную ошибку (исключая ``AuthenticationError`` и ``CircuitOpenError``)."""
+    if isinstance(exc, (CircuitOpenError, AuthenticationError)):
+        return False
+    if isinstance(exc, (ConnectionError, TimeoutError, builtins.TimeoutError)):
+        return True
+    return include_os_error and isinstance(exc, OSError)
 
 
 __all__ = [

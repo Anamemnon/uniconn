@@ -82,8 +82,6 @@ class Connection:
         self._circuit_breaker = _resolve_circuit_breaker(circuit_breaker, config.options)
         self._auto_diagnostics = _resolve_auto_diagnostics(auto_diagnostics, config.options)
         self._context = ExecutionContext()
-        self._cwd_stack = self._context.cwd_stack
-        self._env_stack = self._context.env_stack
         self._hooks: dict[HookEvent, list[HookCallback]] = {
             "before_run": list(before_run or []),
             "after_run": list(after_run or []),
@@ -121,6 +119,14 @@ class Connection:
     @property
     def context(self) -> ExecutionContext:
         return self._context
+
+    @property
+    def _cwd_stack(self) -> list[str]:
+        return self._context.cwd_stack
+
+    @property
+    def _env_stack(self) -> list[dict[str, str]]:
+        return self._context.env_stack
 
     @property
     def logger(self) -> logging.Logger:

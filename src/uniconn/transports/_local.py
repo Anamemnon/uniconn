@@ -20,8 +20,10 @@ from ..result import Result
 from .base import (
     BaseTransport,
     FileStat,
+    _AsyncUTF8StdoutAdapter,
     _iter_local_file_chunks,
     _maybe_aclosing,
+    terminate_subprocess_on_abort,
 )
 
 
@@ -39,15 +41,8 @@ class _LocalShellStdin:
         await self._writer.drain()
 
 
-class _LocalShellStdout:
+class _LocalShellStdout(_AsyncUTF8StdoutAdapter):
     """Адаптер текстового чтения поверх байтового StreamReader для LocalTransport."""
-
-    def __init__(self, reader: asyncio.StreamReader) -> None:
-        self._reader = reader
-
-    async def read(self, n: int = 4096) -> str:
-        chunk = await self._reader.read(n)
-        return chunk.decode("utf-8", errors="replace") if chunk else ""
 
 
 class _LocalShellProcess:
@@ -553,13 +548,15 @@ class LocalTransport(BaseTransport):
                 timeout=timeout,
             )
         except builtins.TimeoutError as exc:
-            proc.kill()
-            await proc.wait()
+            await terminate_subprocess_on_abort(proc, close_transport=False)
             raise TimeoutError(
                 f"Local command timed out after {timeout}s",
                 command=raw_cmd_str,
                 host="localhost",
             ) from exc
+        except BaseException:
+            await terminate_subprocess_on_abort(proc, close_transport=False)
+            raise
         finally:
             await self._close_process_transport(proc)
 

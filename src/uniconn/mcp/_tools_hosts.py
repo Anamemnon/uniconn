@@ -95,13 +95,6 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
             raise ValueError("Parameter 'command' must be a non-empty string")
 
         sudo = bool(arguments.get("sudo", False))
-        hitl_override_ok = self.policy.hitl.enabled and self.policy.hitl.allow_operator_override
-        if sudo and not self.policy.allow_sudo and not hitl_override_ok:
-            raise PermissionError(
-                "Privileged execution (sudo=True) is disabled by MCP security policy "
-                "(start server with --allow-sudo to enable)."
-            )
-
         reg = self._active_registry()
         entry = reg.get_entry(target)
         is_prod = entry.is_production(self.policy.hitl.prod_groups)
@@ -110,9 +103,12 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
             max_depth=self.policy.guardrails.max_ast_depth,
             max_pipeline_length=self.policy.guardrails.max_pipeline_length,
         )
+        effective_sudo = self._resolve_effective_sudo(sudo, parsed_ast)
+        self._enforce_sudo_policy(effective_sudo)
+
         assessment = ActionRiskClassifier.classify_command(
             command,
-            sudo=sudo,
+            sudo=effective_sudo,
             is_production=is_prod,
             policy=self.policy.hitl,
             ast=parsed_ast,
@@ -132,7 +128,7 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
             risk_reasons=assessment.reasons,
             command=command,
             ast=parsed_ast,
-            sudo=sudo,
+            sudo=effective_sudo,
             cwd=cwd_str,
             agent_id=str(raw_agent_id) if raw_agent_id else None,
             role=str(raw_role) if raw_role else None,
@@ -154,10 +150,10 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
         policy_requires_appr = policy_eval.decision == PolicyDecision.REQUIRE_APPROVAL
         needs_approval = policy_requires_appr or (
             self.policy.hitl.enabled
-            and (assessment.requires_approval or (sudo and not self.policy.allow_sudo))
+            and (assessment.requires_approval or (effective_sudo and not self.policy.allow_sudo))
         )
         merged_reasons = self._merge_reasons(assessment.reasons, policy_eval.reasons)
-        hmac_params = {"command": command, "sudo": sudo, "cwd": cwd_str or ""}
+        hmac_params = {"command": command, "sudo": effective_sudo, "cwd": cwd_str or ""}
 
         consumed_req, pending_payload = await self._resolve_hitl_gate(
             entry=entry,
@@ -168,7 +164,7 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
             approval_id=str(approval_id) if approval_id is not None else None,
             wait_for_approval=wait_for_appr,
             command=command,
-            sudo=sudo,
+            sudo=effective_sudo,
             cwd=cwd_str,
             parameters=hmac_params,
             agent_id=str(raw_agent_id) if raw_agent_id else None,

@@ -107,15 +107,19 @@ class PveTransport(GuestAgentTransportBase):
         if self._connected and self.client is not None:
             return
         self.client = self._build_http_client()
-        await self.client.connect(timeout=self.config.timeout)
-        self.node = self.client.node
-        self._connected = True
+        try:
+            await self.client.connect(timeout=self.config.timeout)
+            self.node = self.client.node
+            self._connected = True
 
-        if self.os_type == "auto":
-            with contextlib.suppress(Exception):
-                osinfo = await self.client.agent_get("get-osinfo", timeout=5.0)
-                if isinstance(osinfo, dict):
-                    self._apply_osinfo(osinfo)
+            if self.os_type == "auto":
+                with contextlib.suppress(Exception):
+                    osinfo = await self.client.agent_get("get-osinfo", timeout=5.0)
+                    if isinstance(osinfo, dict):
+                        self._apply_osinfo(osinfo)
+        except BaseException:
+            await self.disconnect()
+            raise
 
     async def disconnect(self) -> None:
         """Закрыть HTTP-сессию Proxmox VE."""

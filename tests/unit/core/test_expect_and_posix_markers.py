@@ -214,6 +214,47 @@ class TestDeclarativeExpect:
         assert "+CPIN: SIM PIN" in res.stdout
         assert "OK" in res.stdout
 
+    @pytest.mark.asyncio
+    async def test_aud06_zero_width_patterns_do_not_spin_indefinitely(self) -> None:
+        """AUD-06: Zero-width регулярные выражения (^, a*, \\b) срабатывают без бесконечного цикла."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        for empty_case in (False, True):
+            conn = Connection.from_dict({"transport": "ssh", "host": "expect-node"})
+            conn._transport._connected = True  # type: ignore[attr-defined]
+            written: list[bytes] = []
+
+            fake_proc = MagicMock()
+            fake_proc.stdin = MagicMock()
+            fake_proc.stdin.write = MagicMock(
+                side_effect=lambda data, buf=written: buf.append(
+                    data.encode() if isinstance(data, str) else bytes(data)
+                )
+            )
+            fake_proc.stdin.drain = AsyncMock()
+            fake_proc.stdout = MagicMock()
+            chunks = [b"DONE\n"] if empty_case else [b"banner ", b"DONE\n"]
+            fake_proc.stdout.read = AsyncMock(side_effect=[*chunks, b""])
+            fake_proc.stderr = MagicMock()
+            fake_proc.stderr.read = AsyncMock(return_value=b"")
+            fake_proc.close = MagicMock()
+            fake_proc.wait_closed = AsyncMock()
+            conn._transport.open_shell = AsyncMock(return_value=fake_proc)  # type: ignore[attr-defined]
+
+            res = await conn.expect(
+                "probe",
+                patterns={r"^": "A\n", r"a*": "B\n", r"\b": "C\n"},
+                final_prompt=r"DONE",
+                timeout=1.5,
+            )
+            assert res.ok
+            assert "DONE" in res.stdout
+            # Каждая zero-width ветка сработала не более 1 раза, не зацикливаясь бесконечно
+            assert written.count(b"A\n") <= 1
+            assert written.count(b"B\n") <= 1
+            assert written.count(b"C\n") <= 1
+
+
 
 class TestSSHPortForwarding:
     """Тесты 1.2: Прямой и обратный проброс портов (SSH Local / Remote Port Forwarding)."""

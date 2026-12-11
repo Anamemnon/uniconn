@@ -523,3 +523,69 @@ class TestCLIV090AndDashboard:
             for fut in futures:
                 fut.result()
 
+
+class TestAud04AuthErrorResilience:
+    """AUD-04: AuthenticationError не ретраится и не размыкает CircuitBreaker."""
+
+    @pytest.mark.asyncio
+    async def test_auth_error_skips_retries_and_circuit_breaker_in_run_and_stream(self) -> None:
+        from uniconn.exceptions import AuthenticationError
+
+        cb = CircuitBreaker(failure_threshold=1, recovery_timeout=60.0)
+        conn = Connection.from_uri(
+            "local://",
+            retry_attempts=3,
+            circuit_breaker=cb,
+        )
+        conn._transport.run = AsyncMock(side_effect=AuthenticationError("bad credentials"))  # type: ignore[method-assign]
+
+        with pytest.raises(AuthenticationError):
+            await conn.run("uptime")
+
+        assert conn._transport.run.await_count == 1
+        assert cb.failure_count == 0
+        assert cb.state == CircuitState.CLOSED
+
+        async def _auth_failing_stream(*_args: object, **_kwargs: object):
+            raise AuthenticationError("stream bad credentials")
+            yield ""
+
+        conn._transport.stream = _auth_failing_stream  # type: ignore[method-assign]
+        with pytest.raises(AuthenticationError):
+            async for _chunk in conn.stream("uptime"):
+                pass
+
+        assert cb.failure_count == 0
+        assert cb.state == CircuitState.CLOSED
+
+        # Настоящая транзиентная ошибка по-прежнему размыкает CircuitBreaker
+        conn._transport.run = AsyncMock(side_effect=ConnectionError("socket reset"))  # type: ignore[method-assign]
+        with pytest.raises(ConnectionError):
+            await conn.run("uptime")
+        assert cb.state == CircuitState.OPEN
+        await conn.close()
+
+    @pytest.mark.asyncio
+    async def test_connection_pool_auth_error_does_not_open_circuit_breaker(self) -> None:
+        from uniconn.exceptions import AuthenticationError
+
+        bad_auth_conn = Connection.from_uri("local://?host=auth-node", retry_attempts=1)
+        bad_auth_conn._transport.run = AsyncMock(  # type: ignore[method-assign]
+            side_effect=AuthenticationError("invalid key")
+        )
+        pool = ConnectionPool(
+            [bad_auth_conn],
+            circuit_breaker=True,
+            failure_threshold=1,
+            recovery_timeout=60.0,
+        )
+
+        res1 = await pool.map_safe("uptime")
+        res2 = await pool.map_safe("uptime")
+        assert isinstance(res1["auth-node"], AuthenticationError)
+        assert isinstance(res2["auth-node"], AuthenticationError)
+        assert pool.circuit_breakers["auth-node"].failure_count == 0
+        assert pool.circuit_breakers["auth-node"].state == CircuitState.CLOSED
+        await pool.close()
+
+

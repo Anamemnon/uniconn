@@ -92,7 +92,7 @@ async def test_shell_session_execute_list_command():
     assert result.ok
     assert result.stdout == "hello world"
     assert result.command == "echo 'hello world'"
-    assert written[-1] == "echo 'hello world'; echo \"\\n__UNICONN_fixeduuid__$?\"\n"
+    assert written[-1] == "echo 'hello world'\nprintf '\\n__UNICONN_fixeduuid__%d\\n' $?\n"
 
 
 def test_sync_connection_run_list_command():

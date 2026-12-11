@@ -393,7 +393,7 @@ def build_auth_context(
     now: datetime | None = None,
 ) -> AuthContext:
     """Собрать полный документ ``AuthContext`` для передачи в движок политик."""
-    from .ast_parser import CommandASTParser
+    from .ast_parser import CommandASTParser, has_privilege_escalation
 
     cmd_str = command or ""
     eff_host = (host_name or host or "localhost").strip() or "localhost"
@@ -448,7 +448,7 @@ def build_auth_context(
         if cmd_str.strip():
             assessment = ActionRiskClassifier.classify_command(
                 cmd_str,
-                sudo=sudo or any(c.is_sudo for c in parsed_ast.atomic_commands),
+                sudo=sudo or has_privilege_escalation(parsed_ast),
                 is_production=(resolved_env == "production"),
                 ast=parsed_ast,
             )
@@ -489,7 +489,7 @@ def build_auth_context(
             type=eff_action_type,
             tool_name=tool_name,
             raw_command=cmd_str,
-            sudo=sudo or any(c.is_sudo for c in parsed_ast.atomic_commands),
+            sudo=sudo or has_privilege_escalation(parsed_ast),
             dry_run=dry_run,
             cwd=cwd,
             risk_tier=eff_risk_tier,

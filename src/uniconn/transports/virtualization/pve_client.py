@@ -122,7 +122,7 @@ class PveHttpClient(BaseAsyncHttpClient):
 
             if not self.node:
                 self.node = await self.discover_vm_node(timeout=eff_timeout)
-        except Exception:
+        except BaseException:
             await self.close()
             raise
 

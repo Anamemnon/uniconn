@@ -17,8 +17,14 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 from ..core.connection import Connection, _resolve_rate_limiter
-from ..core.resilience import CircuitBreaker, LoopBoundResource, RateLimiter
+from ..core.resilience import (
+    CircuitBreaker,
+    LoopBoundResource,
+    RateLimiter,
+    is_transient_connection_error,
+)
 from ..exceptions import (
+    AuthenticationError,
     CircuitOpenError,
     ConfigurationError,
     ConnectionError,
@@ -357,7 +363,7 @@ class SSHSessionPool:
         channel_idx: int,
     ) -> bool:
         """Попытаться адаптировать лимиты пула при отказе канала или нового соединения."""
-        if not self._adaptive or isinstance(exc, CircuitOpenError):
+        if not self._adaptive or isinstance(exc, (CircuitOpenError, AuthenticationError)):
             return False
 
         if not slot.ever_succeeded and channel_idx == 1:
@@ -499,11 +505,15 @@ class SSHSessionPool:
             ):
                 return None, True
             res = await slot.conn.run(command, **kwargs)
+        except AuthenticationError:
+            raise
         except (ConnectionError, TimeoutError, OSError) as exc:
             recovered = await self._try_adaptive_recovery(slot, exc, channel_idx)
             if recovered:
                 return None, True
-            if self._circuit_breaker is not None:
+            if self._circuit_breaker is not None and is_transient_connection_error(
+                exc, include_os_error=True
+            ):
                 self._circuit_breaker.record_failure()
             raise
         else:

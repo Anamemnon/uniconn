@@ -146,11 +146,11 @@ class RestconfClient(BaseAsyncHttpClient):
                 auth=auth,
             )
 
-        self._connected = True
         try:
             if self.discover_root:
                 await self._discover_restconf_root()
-        except Exception:
+            self._connected = True
+        except BaseException:
             await self.close()
             raise
 
@@ -160,6 +160,7 @@ class RestconfClient(BaseAsyncHttpClient):
             "GET",
             "/.well-known/host-meta",
             headers={"Accept": "application/xrd+xml, text/xml, */*"},
+            _auto_connect=False,
         )
         if 200 <= status < 300 and text:
             match = _HOST_META_LINK_RE.search(text)
@@ -221,9 +222,10 @@ class RestconfClient(BaseAsyncHttpClient):
         params: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        _auto_connect: bool = True,
     ) -> tuple[int, str, bytes]:
         """Выполнить HTTP-запрос и вернуть ``(status_code, text, content_bytes)``."""
-        if not self._connected:
+        if _auto_connect and not self._connected:
             await self.connect()
 
         eff_timeout = timeout if timeout is not None else self.timeout
@@ -523,9 +525,13 @@ class RestconfTransport(BaseTransport):
 
     async def connect(self) -> None:
         """Установить сессию RESTCONF."""
-        await self._client.connect()
-        self._supported_operations = None
-        self._connected = True
+        try:
+            await self._client.connect()
+            self._supported_operations = None
+            self._connected = True
+        except BaseException:
+            await self.disconnect()
+            raise
 
     async def disconnect(self) -> None:
         """Закрыть сессию RESTCONF."""

@@ -760,3 +760,115 @@ class TestPipelineAndChannels:
         finally:
             asyncio.run(mgr.close())
 
+
+@pytest.mark.asyncio
+async def test_aud01_mcp_inline_sudo_policy_and_propose_run_hmac(tmp_path: Path) -> None:
+    """AUD-01: Инлайн-команда 'sudo env' уважает allow_sudo, требует HITL и не даёт двойной sudo."""
+    from uniconn.mcp import HITLPolicy, MCPHostRegistry, MCPSecurityPolicy, MCPServer
+    from uniconn.result import Result
+    from uniconn.transports._local import LocalTransport
+
+    # 1. allow_sudo=False + allow_operator_override=False блокирует 'sudo env' даже при sudo=False
+    deny_policy = MCPSecurityPolicy(
+        allow_sudo=False,
+        hitl=HITLPolicy(enabled=False, allow_operator_override=False),
+    )
+    deny_reg = MCPHostRegistry.from_sources(include_local=True, policy=deny_policy)
+    deny_server = MCPServer(registry=deny_reg)
+    deny_resp = await deny_server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "tools/call",
+            "params": {
+                "name": "uniconn_run",
+                "arguments": {"target": "local", "command": "sudo env", "sudo": False},
+            },
+        }
+    )
+    assert isinstance(deny_resp, dict)
+    assert deny_resp["result"].get("isError") is True
+    deny_payload = json.loads(deny_resp["result"]["content"][0]["text"])
+    assert deny_payload["error"] == "PermissionError"
+    assert "sudo=True" in deny_payload["message"]
+
+    # 2. propose_action -> approve -> uniconn_run сходится по HMAC и не заворачивает sudo дважды
+    mgr = ApprovalManager(
+        secret="aud01-secret",
+        store_path=tmp_path / "aud01_hitl.json",
+    )
+    hitl_policy = MCPSecurityPolicy(
+        allow_sudo=True,
+        hitl=HITLPolicy(
+            enabled=True,
+            allow_operator_override=False,
+            require_approval_for=("MUTATING", "DESTRUCTIVE"),
+            store_path=str(tmp_path / "aud01_hitl.json"),
+        ),
+    )
+    hitl_reg = MCPHostRegistry.from_sources(include_local=True, policy=hitl_policy)
+    server = MCPServer(registry=hitl_reg, approval_manager=mgr)
+
+    try:
+        propose_resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 902,
+                "method": "tools/call",
+                "params": {
+                    "name": "uniconn_propose_action",
+                    "arguments": {
+                        "target": "local",
+                        "tool_name": "uniconn_run",
+                        "command": "sudo env",
+                        "sudo": False,
+                    },
+                },
+            }
+        )
+        assert isinstance(propose_resp, dict)
+        assert not propose_resp["result"].get("isError", False)
+        propose_payload = json.loads(propose_resp["result"]["content"][0]["text"])
+        approval_id = propose_payload["approval"]["approval_id"]
+        assert propose_payload["approval"]["status"] == "PENDING"
+        assert propose_payload["assessment"]["risk_tier"] != "TIER_0_SAFE"
+
+        await mgr.approve(approval_id, decided_by="sec-admin")
+
+        with patch.object(LocalTransport, "run", new_callable=AsyncMock) as mock_transport_run:
+            mock_transport_run.return_value = Result(
+                command="sudo env",
+                stdout="USER=root\n",
+                stderr="",
+                exit_code=0,
+                duration=0.01,
+                host="local",
+            )
+            run_resp = await server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 903,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "uniconn_run",
+                        "arguments": {
+                            "target": "local",
+                            "command": "sudo env",
+                            "sudo": False,
+                            "approval_id": approval_id,
+                        },
+                    },
+                }
+            )
+        assert isinstance(run_resp, dict)
+        assert not run_resp["result"].get("isError", False)
+        run_payload = json.loads(run_resp["result"]["content"][0]["text"])
+        assert run_payload["ok"] is True
+        mock_transport_run.assert_awaited_once()
+        sent_command = mock_transport_run.call_args.args[0]
+        assert sent_command == "sudo env"
+    finally:
+        await server.close()
+        await mgr.close()
+
+

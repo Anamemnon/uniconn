@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import difflib
 import importlib
 import re
@@ -205,7 +206,27 @@ async def await_task_gracefully(task: asyncio.Task[Any]) -> None:
         pass
 
 
+class IncrementalUTF8Decoder:
+    """Инкрементальный UTF-8 декодер, сохраняющий незавершённые многобайтовые последовательности между чанками."""
+
+    def __init__(self, *, errors: str = "replace") -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors=errors)
+
+    def decode(self, chunk: Any, *, final: bool = False) -> str:
+        """Декодировать ``bytes``/``bytearray``/``memoryview`` или вернуть ``str`` без искажений."""
+        if chunk is None or chunk == b"" or chunk == "":
+            return self._decoder.decode(b"", final=final) if final else ""
+        if isinstance(chunk, (bytes, bytearray, memoryview)):
+            return self._decoder.decode(bytes(chunk), final=final)
+        return str(chunk)
+
+    def reset(self) -> None:
+        """Сбросить буфер незавершённых байтов."""
+        self._decoder.reset()
+
+
 __all__ = [
+    "IncrementalUTF8Decoder",
     "await_task_gracefully",
     "compute_unified_diff",
     "has_cmd_metacharacters",

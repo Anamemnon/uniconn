@@ -28,7 +28,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-from .._utils import parse_bool
+from .._utils import IncrementalUTF8Decoder, parse_bool
 from ..exceptions import (
     AuthenticationError,
     ConfigurationError,
@@ -138,6 +138,7 @@ class TelnetTransport(BaseTransport):
         self._reader: Any = None
         self._writer: Any = None
         self._rx_buffer: str = ""
+        self._utf8_decoder = IncrementalUTF8Decoder(errors="replace")
         self._shell_procs: list[_TelnetShellProcess] = []
         self._shell_prompt: str = "$ "
         self._login_prompt: str = "login: "
@@ -178,13 +179,10 @@ class TelnetTransport(BaseTransport):
             if inspect.isawaitable(res):
                 await res
 
-    @staticmethod
-    def _decode_chunk(data: Any) -> str:
-        if not data:
-            return ""
-        if isinstance(data, bytes | bytearray):
-            return bytes(data).decode("utf-8", errors="replace")
-        return str(data)
+    def _decode_chunk(self, data: Any) -> str:
+        if data is None or data == b"" or data == "":
+            return self._utf8_decoder.decode(b"", final=(data == b""))
+        return self._utf8_decoder.decode(data, final=False)
 
     async def _read_chunk(self, size: int, timeout: float) -> str:
         """Прочитать очередную порцию текста (сначала из остатка ``_rx_buffer``, затем из ``reader.read``)."""
@@ -257,6 +255,9 @@ class TelnetTransport(BaseTransport):
                 f"Telnet connection failed: {e}",
                 host=self.config.host,
             ) from e
+        except BaseException:
+            await self.disconnect()
+            raise
 
     async def _authenticate(self) -> None:
         """Выполнить аутентификацию через login/password prompts."""
@@ -334,6 +335,7 @@ class TelnetTransport(BaseTransport):
             self._reader = None
             self._writer = None
             self._rx_buffer = ""
+            self._utf8_decoder.reset()
             if self._shell_mode == "auto":
                 self._resolved_shell_mode = None
 
@@ -421,6 +423,23 @@ class TelnetTransport(BaseTransport):
                     self._resolved_shell_mode = "cli"
                     return "cli"
 
+    @staticmethod
+    def _line_matches_wrapped(
+        line_stripped: str,
+        expected: str,
+        prompt_regex: re.Pattern[str],
+        *,
+        allow_continuation: bool,
+    ) -> bool:
+        if line_stripped == expected:
+            return True
+        if not expected or not line_stripped.endswith(expected):
+            return False
+        prefix = line_stripped[: -len(expected)].rstrip()
+        if not prefix or _is_prompt_line(prefix, prompt_regex):
+            return True
+        return allow_continuation and prefix in (">", ">>", "...")
+
     def _clean_posix_output(
         self,
         raw_output: str,
@@ -435,9 +454,10 @@ class TelnetTransport(BaseTransport):
 
         cmd_stripped = command.strip()
         wrapped_stripped = wrapped_cmd.strip()
+        wrapped_lines = [ln.strip() for ln in wrapped_stripped.split("\n") if ln.strip()]
         prompt_regex = self._cli_defaults.prompt_regex
 
-        # Пропускаем ведущие пустые строки или отдельно пришедший промпт от предыдущей команды
+        # Пропускаем ведущие пустые строки, промпт или эхо команды (в т.ч. с префиксом промпта / PS2)
         idx = 0
         while idx < len(lines):
             cur = lines[idx]
@@ -446,11 +466,52 @@ class TelnetTransport(BaseTransport):
                 idx += 1
                 continue
             if (
+                wrapped_lines
+                and idx + len(wrapped_lines) <= len(lines)
+                and self._line_matches_wrapped(
+                    cur_stripped,
+                    wrapped_lines[0],
+                    prompt_regex,
+                    allow_continuation=False,
+                )
+                and all(
+                    self._line_matches_wrapped(
+                        lines[idx + off].strip(),
+                        wrapped_lines[off],
+                        prompt_regex,
+                        allow_continuation=True,
+                    )
+                    for off in range(1, len(wrapped_lines))
+                )
+            ):
+                idx += len(wrapped_lines)
+                break
+            if (
                 cur_stripped in (wrapped_stripped, cmd_stripped)
                 or (wrapped_stripped and wrapped_stripped in cur)
                 or (cmd_stripped and f"{cmd_stripped}; echo" in cur)
+                or (
+                    cmd_stripped
+                    and self._line_matches_wrapped(
+                        cur_stripped,
+                        cmd_stripped,
+                        prompt_regex,
+                        allow_continuation=False,
+                    )
+                )
             ):
                 idx += 1
+                if (
+                    idx < len(lines)
+                    and len(wrapped_lines) >= 2
+                    and self._line_matches_wrapped(
+                        lines[idx].strip(),
+                        wrapped_lines[-1],
+                        prompt_regex,
+                        allow_continuation=True,
+                    )
+                ):
+                    idx += 1
                 break
             if _is_prompt_line(cur, prompt_regex):
                 idx += 1

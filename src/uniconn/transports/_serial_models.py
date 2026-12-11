@@ -8,6 +8,8 @@ import inspect
 from dataclasses import dataclass
 from typing import Any
 
+from .base import _AsyncUTF8StdoutAdapter
+
 
 @dataclass(frozen=True)
 class SerialPortInfo:
@@ -102,17 +104,8 @@ class _SerialShellStdin:
                 await res
 
 
-class _SerialShellStdout:
+class _SerialShellStdout(_AsyncUTF8StdoutAdapter):
     """Адаптер текстового чтения поверх байтового StreamReader для SerialTransport."""
-
-    def __init__(self, reader: Any) -> None:
-        self._reader = reader
-
-    async def read(self, n: int = 4096) -> str:
-        chunk = await self._reader.read(n)
-        if isinstance(chunk, bytes):
-            return chunk.decode("utf-8", errors="replace")
-        return chunk or ""
 
 
 class _SerialShellProcess:

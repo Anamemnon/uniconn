@@ -245,18 +245,30 @@ class NetconfTransport(BaseTransport):
                 f"Failed to establish NETCONF session: {exc}",
                 host=self.config.host,
             ) from exc
+        except BaseException:
+            await self._cleanup_resources()
+            raise
 
     async def _cleanup_resources(self) -> None:
-        if self._process is not None:
-            with contextlib.suppress(Exception):
-                self._process.close()
+        try:
+            if self._process is not None:
+                proc = self._process
+                self._process = None
+                with contextlib.suppress(Exception):
+                    proc.close()
+            if self._ssh_conn is not None:
+                ssh_conn = self._ssh_conn
+                self._ssh_conn = None
+                with contextlib.suppress(Exception):
+                    ssh_conn.close()
+                    await ssh_conn.wait_closed()
+        finally:
+            if self._ssh_conn is not None:
+                with contextlib.suppress(Exception):
+                    self._ssh_conn.close()
+                self._ssh_conn = None
             self._process = None
-        if self._ssh_conn is not None:
-            with contextlib.suppress(Exception):
-                self._ssh_conn.close()
-                await self._ssh_conn.wait_closed()
-            self._ssh_conn = None
-        self._connected = False
+            self._connected = False
 
     async def disconnect(self) -> None:
         """Корректно закрыть сессию NETCONF (``<close-session/>``) и SSH-канал."""

@@ -119,8 +119,29 @@ class ParsedCommandAST:
         }
 
 
+_PRIVILEGE_ESCALATION_BINARIES: frozenset[str] = frozenset(
+    {"sudo", "doas", "pkexec", "su", "runuser"}
+)
+
+
+def has_privilege_escalation(ast: Any) -> bool:
+    """Проверить, содержит ли AST-дерево повышение привилегий (sudo/doas/pkexec/su/runuser)."""
+    if getattr(ast, "has_sudo", False):
+        return True
+    atoms = getattr(ast, "atomic_commands", ()) or ()
+    for atom in atoms:
+        if getattr(atom, "is_sudo", False):
+            return True
+        if getattr(atom, "executable", None) in _PRIVILEGE_ESCALATION_BINARIES:
+            return True
+        if any(w in _PRIVILEGE_ESCALATION_BINARIES for w in (getattr(atom, "wrappers", ()) or ())):
+            return True
+    return False
+
+
 __all__ = [
     "AtomicCommand",
     "CommandDialect",
     "ParsedCommandAST",
+    "has_privilege_escalation",
 ]

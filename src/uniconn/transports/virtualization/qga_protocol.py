@@ -18,7 +18,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from ...core.resilience import LoopBoundResource
 from ...exceptions import ConnectionError, ExecutionError, FileTransferError, TimeoutError
-from ..base import _iter_async_bytes
+from ..base import _iter_async_bytes, terminate_subprocess_on_abort
 
 _SYNC_SENTINEL = b"\xff"
 _DEFAULT_CHUNK_SIZE = 32768  # 32 KB (~43.6 KB in base64, fits safely within 64 KB buffers)
@@ -645,11 +645,8 @@ class VirshCommandChannel:
                     exit_code = int(proc.returncode or 0)
                     stdout = out_b.decode("utf-8", errors="replace").strip()
                     stderr = err_b.decode("utf-8", errors="replace").strip()
-                except builtins.TimeoutError:
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        proc.kill()
-                    with contextlib.suppress(Exception):
-                        await proc.wait()
+                except BaseException:
+                    await terminate_subprocess_on_abort(proc, close_transport=False)
                     raise
                 finally:
                     proc_tr = getattr(proc, "_transport", None)

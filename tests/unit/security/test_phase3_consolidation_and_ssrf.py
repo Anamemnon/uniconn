@@ -22,8 +22,11 @@ class TestASTClassifierConsolidation:
     """Контрактные тесты единой классификации на базе CommandASTParser."""
 
     def test_wrapped_shell_safe_vs_destructive_without_duplicate_unwrapper(self) -> None:
-        safe_wrapped = ActionRiskClassifier.classify_command("sudo bash -c 'ls -la /var/log'")
+        safe_wrapped = ActionRiskClassifier.classify_command("bash -c 'ls -la /var/log'")
         assert safe_wrapped.risk_tier == ActionRiskTier.TIER_0_SAFE
+
+        sudo_safe_wrapped = ActionRiskClassifier.classify_command("sudo bash -c 'ls -la /var/log'")
+        assert sudo_safe_wrapped.risk_tier == ActionRiskTier.TIER_1_MUTATING
 
         dest_wrapped = ActionRiskClassifier.classify_command(
             "env FOO=bar timeout 10 sudo bash -c 'systemctl stop nginx'"

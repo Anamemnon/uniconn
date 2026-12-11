@@ -960,3 +960,85 @@ async def test_sudo_run_bytes_basetransport_fallback_and_sensitive_redaction() -
     conn._sudo_nopasswd_cache.clear()  # type: ignore[attr-defined]
     await conn.run("cat", sudo=True, input="user_stdin")
     assert hook_inputs == ["user_stdin"]
+
+
+@pytest.mark.asyncio
+async def test_aud09_concurrent_cd_and_env_contexts_isolated_across_tasks() -> None:
+    """AUD-09: Конкурентные asyncio-задачи на одном Connection изолированы и не ломают стек при out-of-order выходе."""
+    import asyncio
+
+    conn = Connection.from_uri("local://")
+    a_entered = asyncio.Event()
+    b_entered = asyncio.Event()
+    a_exited = asyncio.Event()
+
+    observed: dict[str, object] = {}
+
+    async def task_a() -> None:
+        async with conn.cd("/srv/alpha"), conn.env(ROLE="alpha"):
+            observed["a_inside_cwd"] = conn.current_cwd
+            observed["a_inside_env"] = conn.current_env
+            a_entered.set()
+            await b_entered.wait()
+            observed["a_before_exit_cwd"] = conn.current_cwd
+            observed["a_before_exit_env"] = conn.current_env
+        observed["a_after_exit_cwd"] = conn.current_cwd
+        observed["a_after_exit_env"] = conn.current_env
+        a_exited.set()
+
+    async def task_b() -> None:
+        await a_entered.wait()
+        async with conn.cd("/srv/beta"), conn.env(ROLE="beta"):
+            observed["b_inside_cwd"] = conn.current_cwd
+            observed["b_inside_env"] = conn.current_env
+            b_entered.set()
+            await a_exited.wait()
+            observed["b_still_inside_cwd"] = conn.current_cwd
+            observed["b_still_inside_env"] = conn.current_env
+        observed["b_after_exit_cwd"] = conn.current_cwd
+        observed["b_after_exit_env"] = conn.current_env
+
+    await asyncio.gather(task_a(), task_b())
+
+    assert observed["a_inside_cwd"] == "/srv/alpha"
+    assert observed["a_before_exit_cwd"] == "/srv/alpha"
+    assert observed["a_inside_env"] == {"ROLE": "alpha"}
+    assert observed["a_before_exit_env"] == {"ROLE": "alpha"}
+    assert observed["b_inside_cwd"] == "/srv/beta"
+    assert observed["b_still_inside_cwd"] == "/srv/beta"
+    assert observed["b_inside_env"] == {"ROLE": "beta"}
+    assert observed["b_still_inside_env"] == {"ROLE": "beta"}
+    assert observed["a_after_exit_cwd"] is None
+    assert observed["b_after_exit_cwd"] is None
+    assert observed["a_after_exit_env"] == {}
+    assert observed["b_after_exit_env"] == {}
+    assert conn.current_cwd is None
+    assert conn.current_env == {}
+    assert conn._cwd_stack == []
+    assert conn._env_stack == []
+
+
+@pytest.mark.asyncio
+async def test_aud09_reentrant_shared_context_manager() -> None:
+    """AUD-09: Повторный (re-entrant) вход в один и тот же CwdContext/EnvContext корректно восстанавливает стек."""
+    conn = Connection.from_uri("local://")
+    cwd_ctx = conn.cd("/tmp/reentrant")
+    env_ctx = conn.env(SHARED="1")
+
+    async with cwd_ctx, env_ctx:
+        assert conn.current_cwd == "/tmp/reentrant"
+        assert conn.current_env == {"SHARED": "1"}
+        async with cwd_ctx, env_ctx:
+            assert conn.current_cwd == "/tmp/reentrant"
+            assert conn.current_env == {"SHARED": "1"}
+            assert len(conn._cwd_stack) == 2
+            assert len(conn._env_stack) == 2
+        assert conn.current_cwd == "/tmp/reentrant"
+        assert len(conn._cwd_stack) == 1
+        assert len(conn._env_stack) == 1
+
+    assert conn.current_cwd is None
+    assert conn.current_env == {}
+    assert conn._cwd_stack == []
+    assert conn._env_stack == []
+

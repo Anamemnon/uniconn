@@ -11,6 +11,7 @@ from ..core.bridge import EventLoopPortal, SyncProxyMixin, sync_method
 from ..exceptions import ConfigurationError
 from ..transports.replay.models import (
     _POSIX_MARKER_CMD_RE,
+    _POSIX_MARKER_TRAILER_RE,
     Cassette,
     RecordedShellInteraction,
 )
@@ -134,8 +135,14 @@ class MockTelnetServer:
                 self._write_text(writer, "Welcome\r\n$ ")
                 await writer.drain()
 
+            queued_line: str | None = None
+            last_code = 0
             while True:
-                line = await self._read_line(reader)
+                if queued_line is not None:
+                    line = queued_line
+                    queued_line = None
+                else:
+                    line = await self._read_line(reader)
                 if not line:
                     break
                 stripped = line.strip()
@@ -144,12 +151,31 @@ class MockTelnetServer:
                 if stripped in ("exit", "logout", "quit"):
                     break
 
+                trailer_only = _POSIX_MARKER_TRAILER_RE.match(stripped)
+                if trailer_only is not None:
+                    self._write_text(writer, f"\n{trailer_only.group(1)}{last_code}\n")
+                    await writer.drain()
+                    continue
+
+                if "__UNICONN_" not in stripped:
+                    pending_buf = getattr(reader, "_buffer", None)
+                    has_buffered_marker = (
+                        isinstance(pending_buf, (bytes, bytearray)) and b"__UNICONN_" in pending_buf
+                    ) or (isinstance(pending_buf, str) and "__UNICONN_" in pending_buf)
+                    if has_buffered_marker:
+                        next_line = await self._read_line(reader)
+                        if next_line and _POSIX_MARKER_TRAILER_RE.match(next_line.strip()):
+                            stripped = f"{stripped}\n{next_line.strip()}"
+                        elif next_line:
+                            queued_line = next_line
+
                 is_marker = _POSIX_MARKER_CMD_RE.match(stripped) is not None
                 out_text, code, matched = self.matcher.resolve_shell_input(
                     stripped,
                     shell_interaction,
                     consumed_steps,
                 )
+                last_code = code
                 self.matcher.record_event(
                     "telnet",
                     stripped,

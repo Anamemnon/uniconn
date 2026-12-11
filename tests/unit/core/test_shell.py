@@ -53,8 +53,12 @@ class FakeShellProcess:
         if stripped in ("", "\x03", "exit", "export PS1=''; stty -echo"):
             return
 
-        # Парсим обёрнутую команду вида: {cmd}; echo "\n__UNICONN_{uuid}__$?"
-        m = re.match(r'^(.*);\s*echo\s+"\\n(__UNICONN_[a-f0-9]+__)\$\?"$', stripped)
+        # Парсим обёрнутую команду вида: {cmd}\nprintf '\n__UNICONN_{uuid}__%d\n' $?
+        m = re.match(
+            r"^(.*)(?:\nprintf\s+'\\n|;\s*echo\s+\"\\n)(__UNICONN_[a-f0-9]+__)(?:%d\\n'\s+\$\?|\$\?\")$",
+            stripped,
+            re.DOTALL,
+        )
         if not m:
             return
         cmd, marker_prefix = m.group(1).strip(), m.group(2)
@@ -428,3 +432,134 @@ class TestTransportsOpenShell:
         await s1.close()
         await s2.close()
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_aud05_posix_marker_comments_bg_literal_newlines_and_split_utf8() -> None:
+    """AUD-05: Комментарии, '&', литеральный '\\n' и разрыв UTF-8 чанков обрабатываются корректно."""
+    import asyncio
+    import re
+    from unittest.mock import AsyncMock, MagicMock
+
+    conn = Connection.from_dict({"transport": "ssh", "host": "shell-utf8"})
+    conn._transport._connected = True  # type: ignore[attr-defined]
+    written: list[bytes] = []
+    out_queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+    utf8_text = "Привет 🚀 line1\\nline2"
+    utf8_bytes = utf8_text.encode("utf-8")
+    split_at = 4  # разрыв посередине кириллического/эмодзи символа
+
+    def _on_write(data: str | bytes) -> None:
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        written.append(raw)
+        match = re.search(rb"__UNICONN_([A-Za-z0-9_]+)__", raw)
+        if match:
+            marker = match.group(1)
+            if len(written) == 1:
+                out_queue.put_nowait(utf8_bytes[:split_at])
+                out_queue.put_nowait(utf8_bytes[split_at:])
+            else:
+                out_queue.put_nowait(b"bg-started")
+            out_queue.put_nowait(b"\n__UNICONN_" + marker + b"__0\n")
+
+    async def _queue_read(_n: int = 65536) -> bytes:
+        return await out_queue.get()
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdin.write = MagicMock(side_effect=_on_write)
+    fake_proc.stdin.drain = AsyncMock()
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.read = AsyncMock(side_effect=_queue_read)
+    fake_proc.stderr = MagicMock()
+    fake_proc.stderr.read = AsyncMock(return_value=b"")
+    fake_proc.close = MagicMock()
+    fake_proc.wait_closed = AsyncMock()
+    conn._transport.open_shell = AsyncMock(return_value=fake_proc)  # type: ignore[attr-defined]
+
+    session = await conn.open_shell()
+    written.clear()
+    try:
+        res1 = await session.execute("echo hi # comment with hash")
+        assert res1.exit_code == 0
+        assert utf8_text in res1.stdout
+        assert "\ufffd" not in res1.stdout
+        assert "line1\\nline2" in res1.stdout
+        assert "# comment with hash\nprintf " in written[0].decode("utf-8")
+
+        res2 = await session.execute("sleep 1 &")
+        assert res2.exit_code == 0
+        assert "sleep 1 &\nprintf " in written[1].decode("utf-8")
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_aud05_resync_runs_before_next_command_after_cancellation() -> None:
+    """AUD-05: Отмена ожидания выставляет _needs_resync=True и синхронизация идёт ДО следующей команды."""
+    import asyncio
+    import re
+    from unittest.mock import AsyncMock, MagicMock
+
+    conn = Connection.from_dict({"transport": "ssh", "host": "shell-resync"})
+    conn._transport._connected = True  # type: ignore[attr-defined]
+    written: list[bytes] = []
+    read_started = asyncio.Event()
+    unblock = asyncio.Event()
+
+    async def _blocking_or_queued_read(_n: int = 65536) -> bytes:
+        if not unblock.is_set():
+            read_started.set()
+            await asyncio.sleep(5.0)
+        return _next_responses.pop(0) if _next_responses else b""
+
+    _next_responses: list[bytes] = []
+
+    def _on_write(data: str | bytes) -> None:
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        written.append(raw)
+        if unblock.is_set():
+            match = re.search(rb"__UNICONN_([A-Za-z0-9_]+)__", raw)
+            if match:
+                marker = match.group(1)
+                if b"\n:\n" in b"\n" + raw:
+                    _next_responses.append(b"__UNICONN_" + marker + b"__0\n")
+                else:
+                    _next_responses.append(b"clean-after-resync\n__UNICONN_" + marker + b"__0\n")
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdin.write = MagicMock(side_effect=_on_write)
+    fake_proc.stdin.drain = AsyncMock()
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.read = AsyncMock(side_effect=_blocking_or_queued_read)
+    fake_proc.stderr = MagicMock()
+    fake_proc.stderr.read = AsyncMock(return_value=b"")
+    fake_proc.close = MagicMock()
+    fake_proc.wait_closed = AsyncMock()
+    conn._transport.open_shell = AsyncMock(return_value=fake_proc)  # type: ignore[attr-defined]
+
+    session = await conn.open_shell()
+    written.clear()
+    try:
+        task = asyncio.create_task(session.execute("slow-cmd", timeout=5.0))
+        await read_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert session._needs_resync is True
+        unblock.set()
+        res = await session.execute("pwd", timeout=2.0)
+        assert res.exit_code == 0
+        assert "clean-after-resync" in res.stdout
+        decoded = [w.decode("utf-8") for w in written]
+        assert len(decoded) >= 4
+        assert decoded[0].startswith("slow-cmd\n")
+        assert decoded[1] == "\x03"
+        assert decoded[2].lstrip("\n").startswith(":\n")
+        assert decoded[3].startswith("pwd\n")
+    finally:
+        await session.close()
+

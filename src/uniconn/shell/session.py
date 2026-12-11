@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 from pydantic import SecretStr
 
+from .._utils import IncrementalUTF8Decoder
 from ..exceptions import ConnectionError, TimeoutError
 from ..result import Result
 from .expect_engine import ExpectStateMachine
@@ -53,6 +54,7 @@ class ShellSession:
         self._uuid = self._protocol.uuid
         self._marker_pattern: re.Pattern[str] = self._protocol.pattern
         self._buffer: str = ""
+        self._utf8_decoder = IncrementalUTF8Decoder(errors="replace")
         self._lock = asyncio.Lock()
         self._closed = False
         self._initialized = False
@@ -100,15 +102,16 @@ class ShellSession:
             ) from e
 
     async def _read_chunk(self) -> str:
-        """Прочитать очередную порцию данных из stdout процесса."""
+        """Прочитать очередную порцию данных из stdout процесса с инкрементальным UTF-8 декодированием."""
         read_fn = self._proc.stdout.read
         try:
             res = read_fn(4096)
         except TypeError:
             res = read_fn()
         chunk = await res if inspect.isawaitable(res) else res
-        if isinstance(chunk, bytes):
-            chunk = chunk.decode("utf-8", errors="replace")
+        if isinstance(chunk, (bytes, bytearray, memoryview)):
+            is_eof = len(chunk) == 0
+            return self._utf8_decoder.decode(chunk, final=is_eof)
         return chunk or ""
 
     async def receive(self, timeout: float | None = None) -> str:
@@ -148,10 +151,20 @@ class ShellSession:
         """Очистить вывод от CRLF, возможного эха команды и лишнего перевода строки."""
         return PosixMarkerProtocol.clean_output(raw_output, command, wrapped_cmd)
 
+    def _mark_aborted_state(self, *, force_resync: bool) -> None:
+        """Сбросить буфер, декодер и при необходимости послать Ctrl-C и пометить сессию к resync."""
+        if force_resync or self.is_alive:
+            with contextlib.suppress(Exception):
+                self._proc.stdin.write("\x03")
+            self._needs_resync = True
+        self._buffer = ""
+        self._utf8_decoder.reset()
+
     async def _resync_after_timeout(self) -> None:
         """Синхронизировать поток shell-сессии после предыдущего таймаута и Ctrl-C."""
         self._needs_resync = False
         self._buffer = ""
+        self._utf8_decoder.reset()
         if self._shell_type not in self._POSIX_SHELL_TYPES or not self.is_alive:
             return
         sync_cmd = self._protocol.wrap_command(":")
@@ -234,15 +247,15 @@ class ShellSession:
                     timeout=effective_timeout,
                 )
             except builtins.TimeoutError:
-                with contextlib.suppress(Exception):
-                    self._proc.stdin.write("\x03")
-                self._buffer = ""
-                self._needs_resync = True
+                self._mark_aborted_state(force_resync=True)
                 raise TimeoutError(
                     f"Shell command timed out after {effective_timeout}s",
                     command=cmd_str,
                     host=self._host,
                 ) from None
+            except BaseException:
+                self._mark_aborted_state(force_resync=False)
+                raise
 
             duration = time.monotonic() - start_time
             stdout = self._clean_output(raw_output, cmd_str, wrapped_cmd)
@@ -331,6 +344,9 @@ class ShellSession:
                 allow_eof=allow_eof,
             )
 
+            if self._needs_resync:
+                await self._resync_after_timeout()
+
             if command is not None:
                 payload = (
                     cmd_str
@@ -338,9 +354,6 @@ class ShellSession:
                     else f"{cmd_str}{line_ending}"
                 )
                 await self.send(payload)
-
-            if self._needs_resync:
-                await self._resync_after_timeout()
 
             initial_buf = self._buffer
             self._buffer = ""
@@ -361,15 +374,15 @@ class ShellSession:
                 )
                 self._buffer = remaining
             except builtins.TimeoutError:
-                with contextlib.suppress(Exception):
-                    self._proc.stdin.write("\x03")
-                self._buffer = ""
-                self._needs_resync = True
+                self._mark_aborted_state(force_resync=True)
                 raise TimeoutError(
                     f"Expect dialog timed out after {effective_timeout}s",
                     command=err_cmd,
                     host=self._host,
                 ) from None
+            except BaseException:
+                self._mark_aborted_state(force_resync=False)
+                raise
 
             duration = time.monotonic() - start_time
             cleaned = self._clean_output(raw_output, cmd_str, cmd_str)

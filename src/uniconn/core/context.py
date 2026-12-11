@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import ntpath
 import os
 import posixpath
@@ -28,60 +30,80 @@ def _join_remote_paths(base: str, rel: str) -> str:
     return posixpath.join(base, rel)
 
 
-class CwdContext:
+class _ContextVarStackManager:
+    """Универсальный (sync + async) контекстный менеджер поверх ``contextvars.ContextVar``."""
+
+    def __init__(self, var: contextvars.ContextVar[tuple[Any, ...]]) -> None:
+        self._var = var
+        self._token_var: contextvars.ContextVar[tuple[contextvars.Token[tuple[Any, ...]], ...]] = (
+            contextvars.ContextVar(
+                f"uniconn_ctx_tokens_{id(self)}",
+                default=(),
+            )
+        )
+
+    def _next_frame(self, current: tuple[Any, ...]) -> Any:
+        raise NotImplementedError
+
+    def __enter__(self) -> None:
+        """Добавить фрейм в изолированный стек текущей задачи/потока."""
+        current = self._var.get()
+        var_tok = self._var.set((*current, self._next_frame(current)))
+        self._token_var.set((*self._token_var.get(), var_tok))
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Удалить фрейм текущего контекста из стека."""
+        toks = self._token_var.get()
+        if toks:
+            var_tok = toks[-1]
+            self._token_var.set(toks[:-1])
+            with contextlib.suppress(ValueError):
+                self._var.reset(var_tok)
+
+    async def __aenter__(self) -> None:
+        """Асинхронный вход в контекст."""
+        self.__enter__()
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Асинхронный выход из контекста."""
+        self.__exit__(exc_type, exc_val, exc_tb)
+
+
+class CwdContext(_ContextVarStackManager):
     """Универсальный (sync + async) контекстный менеджер смены рабочей директории."""
 
-    def __init__(self, stack: list[str], new_cwd: str) -> None:
+    def __init__(
+        self,
+        cwd_var: contextvars.ContextVar[tuple[str, ...]],
+        new_cwd: str,
+    ) -> None:
         """Инициализировать контекст рабочей директории."""
-        self._stack = stack
+        super().__init__(cwd_var)
         self._new_cwd = new_cwd
 
-    def __enter__(self) -> None:
-        """Добавить директорию в стек."""
-        if self._stack and not _is_remote_abs_path(self._new_cwd):
-            resolved = _join_remote_paths(self._stack[-1], self._new_cwd)
-        else:
-            resolved = self._new_cwd
-        self._stack.append(resolved)
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Удалить директорию из стека."""
-        if self._stack:
-            self._stack.pop()
-
-    async def __aenter__(self) -> None:
-        """Асинхронный вход в контекст директории."""
-        self.__enter__()
-
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Асинхронный выход из контекста директории."""
-        self.__exit__(exc_type, exc_val, exc_tb)
+    def _next_frame(self, current: tuple[Any, ...]) -> str:
+        """Вычислить следующую директорию стека с учётом относительных путей."""
+        if current and not _is_remote_abs_path(self._new_cwd):
+            return _join_remote_paths(str(current[-1]), self._new_cwd)
+        return self._new_cwd
 
 
-class EnvContext:
+class EnvContext(_ContextVarStackManager):
     """Универсальный (sync + async) контекстный менеджер переменных окружения."""
 
-    def __init__(self, stack: list[dict[str, str]], env_vars: dict[str, str]) -> None:
+    def __init__(
+        self,
+        env_var: contextvars.ContextVar[tuple[dict[str, str], ...]],
+        env_vars: dict[str, str],
+    ) -> None:
         """Инициализировать контекст переменных окружения."""
-        self._stack = stack
-        self._env_vars = env_vars
+        super().__init__(env_var)
+        self._env_vars = dict(env_vars)
 
-    def __enter__(self) -> None:
-        """Добавить фрейм переменных окружения в стек."""
-        self._stack.append(self._env_vars)
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Удалить фрейм переменных окружения из стека."""
-        if self._stack:
-            self._stack.pop()
-
-    async def __aenter__(self) -> None:
-        """Асинхронный вход в контекст окружения."""
-        self.__enter__()
-
-    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Асинхронный выход из контекста окружения."""
-        self.__exit__(exc_type, exc_val, exc_tb)
+    def _next_frame(self, current: tuple[Any, ...]) -> dict[str, str]:
+        """Вернуть копию фрейма переменных окружения для добавления в стек."""
+        del current
+        return dict(self._env_vars)
 
 
 class TempDirContext:
@@ -118,16 +140,32 @@ class TempDirContext:
 
 
 class ExecutionContext:
-    """Инкапсулирует состояние контекстных стеков ``cd()`` и ``env()`` для подключения."""
+    """Инкапсулирует состояние контекстных стеков ``cd()`` и ``env()`` (изолировано по задачам/потокам)."""
 
     def __init__(self) -> None:
-        """Инициализировать пустые стеки рабочей директории и окружения."""
-        self.cwd_stack: list[str] = []
-        self.env_stack: list[dict[str, str]] = []
+        """Инициализировать изолированные по ``ContextVar`` стеки рабочей директории и окружения."""
+        self._cwd_var: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar(
+            f"uniconn_cwd_stack_{id(self)}",
+            default=(),
+        )
+        self._env_var: contextvars.ContextVar[tuple[dict[str, str], ...]] = contextvars.ContextVar(
+            f"uniconn_env_stack_{id(self)}",
+            default=(),
+        )
+
+    @property
+    def cwd_stack(self) -> list[str]:
+        """Текущий стек рабочей директории для активной задачи/потока."""
+        return list(self._cwd_var.get())
+
+    @property
+    def env_stack(self) -> list[dict[str, str]]:
+        """Текущий стек фреймов окружения для активной задачи/потока."""
+        return [dict(frame) for frame in self._env_var.get()]
 
     def cd(self, path: str | os.PathLike[str]) -> CwdContext:
         """Создать контекстный менеджер временной смены директории."""
-        return CwdContext(self.cwd_stack, os.fspath(path))
+        return CwdContext(self._cwd_var, os.fspath(path))
 
     def env(self, mapping: dict[str, str] | None = None, **env_vars: str) -> EnvContext:
         """Создать контекстный менеджер временных переменных окружения."""
@@ -136,18 +174,19 @@ class ExecutionContext:
             merged.update({str(k): str(v) for k, v in mapping.items()})
         if env_vars:
             merged.update({str(k): str(v) for k, v in env_vars.items()})
-        return EnvContext(self.env_stack, merged)
+        return EnvContext(self._env_var, merged)
 
     @property
     def current_cwd(self) -> str | None:
         """Текущая рабочая директория из активного стека."""
-        return self.cwd_stack[-1] if self.cwd_stack else None
+        stack = self._cwd_var.get()
+        return stack[-1] if stack else None
 
     @property
     def current_env(self) -> dict[str, str]:
         """Текущий объединённый словарь переменных окружения."""
         merged: dict[str, str] = {}
-        for frame in self.env_stack:
+        for frame in self._env_var.get():
             merged.update(frame)
         return merged
 

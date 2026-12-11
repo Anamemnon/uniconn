@@ -16,7 +16,12 @@ import re
 import shlex
 from typing import Literal
 
-from ._ast_models import AtomicCommand, ParsedCommandAST
+from ._ast_models import (
+    _PRIVILEGE_ESCALATION_BINARIES,
+    AtomicCommand,
+    ParsedCommandAST,
+    has_privilege_escalation,
+)
 from ._ast_posix_scan import (
     _detect_builtin_syntax_errors,
     _unwrap_grouped_segment,
@@ -168,93 +173,91 @@ class CommandASTParser:
 
         detect_global_obfuscation(raw, obfuscation_reasons)
 
-        decoded_payloads = extract_base64_payloads(raw)
-        for dec_cmd in decoded_payloads:
-            reason = f"Base64-encoded command payload detected ({dec_cmd!r})"
-            if reason not in obfuscation_reasons:
-                obfuscation_reasons.append(reason)
-            work_queue.append((dec_cmd, ("base64 -d",), sudo, 1))
-
-        for sub_c, sub_depth in sub_cmds_with_depth:
-            for sub_dec in extract_base64_payloads(sub_c):
-                reason = f"Base64-encoded command payload detected ({sub_dec!r})"
-                if reason not in obfuscation_reasons:
-                    obfuscation_reasons.append(reason)
-                work_queue.append((sub_dec, ("subshell", "base64 -d"), sudo, sub_depth + 1))
-            sub_segs, sub_p, sub_b = cls._tokenize_top_level_segments(sub_c)
-            has_pipes = has_pipes or sub_p
-            has_bg = has_bg or sub_b
-            for s_item in sub_segs:
-                work_queue.append((s_item, ("subshell",), sudo, sub_depth))
+        has_pipes, has_bg, has_subshells = cls._enqueue_inline_payloads(
+            raw,
+            work_queue,
+            base_wrappers=(),
+            inherited_sudo=sudo,
+            obfuscation_reasons=obfuscation_reasons,
+            has_pipes=has_pipes,
+            has_bg=has_bg,
+            has_subshells=has_subshells,
+            pre_sub_cmds=sub_cmds_with_depth,
+        )
 
         var_table: dict[str, str] = {}
         observed_max_depth = 0
-        idx = 0
-        while idx < len(work_queue):
-            seg_str, inherited_wrappers, inherited_sudo, depth = work_queue[idx]
-            idx += 1
-            observed_max_depth = max(observed_max_depth, depth)
-            if depth > eff_max_depth:
-                complexity_exceeded = True
-                continue
-
-            parsed_atoms, nested_cmds, inline_flag = cls._parse_single_segment(
-                seg_str,
-                inherited_wrappers=inherited_wrappers,
-                inherited_sudo=inherited_sudo,
+        has_pipes, has_bg, has_subshells, has_inline_script, complexity_exceeded, observed_max_depth = (
+            cls._drain_posix_queue(
+                work_queue,
+                ts_result=ts_result,
+                eff_max_depth=eff_max_depth,
                 var_table=var_table,
+                atomic_list=atomic_list,
                 obfuscation_reasons=obfuscation_reasons,
-                subshell_depth=depth,
+                syntax_errors=syntax_errors,
+                has_pipes=has_pipes,
+                has_bg=has_bg,
+                has_subshells=has_subshells,
+                has_inline_script=has_inline_script,
+                complexity_exceeded=complexity_exceeded,
+                observed_max_depth=observed_max_depth,
             )
-            if inline_flag:
-                has_inline_script = True
-            atomic_list.extend(parsed_atoms)
-            for nested_cmd_str, nested_wrap, nested_sudo in nested_cmds:
-                if ts_result is not None:
-                    nested_ts = extract_bash_grammar(nested_cmd_str, max_depth=max(1, eff_max_depth - depth))
-                    if nested_ts is not None:
-                        has_pipes = has_pipes or nested_ts.has_pipes
-                        has_bg = has_bg or nested_ts.has_background_ops
-                        has_subshells = has_subshells or nested_ts.has_subshells
-                        for err_msg in nested_ts.syntax_errors:
-                            if err_msg not in syntax_errors:
-                                syntax_errors.append(err_msg)
-                        for n_seg, n_wraps, n_dep in nested_ts.segments:
-                            work_queue.append((n_seg, (*nested_wrap, *n_wraps), nested_sudo, depth + 1 + n_dep))
-                        for n_sub, n_sdep in nested_ts.subshell_commands:
-                            work_queue.append((n_sub, (*nested_wrap, "subshell"), nested_sudo, depth + 1 + n_sdep))
-                        continue
-                sub_segs, sub_pipes, sub_bg = cls._tokenize_top_level_segments(nested_cmd_str)
-                has_pipes = has_pipes or sub_pipes
-                has_bg = has_bg or sub_bg
-                for s_item in sub_segs:
-                    work_queue.append((s_item, nested_wrap, nested_sudo, depth + 1))
-
+        )
         # Если в команде есть интерпретатор (sh/bash/python/perl/ruby/...) и heredoc-тело,
         # разбираем содержимое heredoc как исполняемый вложенный код (закрывает `bash << 'EOF'`).
         if heredoc_payloads and any(_is_interpreter_binary(a.executable) for a in atomic_list):
             has_inline_script = True
             heredoc_sudo = sudo or any(a.is_sudo for a in atomic_list if _is_interpreter_binary(a.executable))
+            hd_queue: list[tuple[str, tuple[str, ...], bool, int]] = []
+            seen_hd_subs: set[str] = {s for s, _ in sub_cmds_with_depth}
             for hd_body in heredoc_payloads:
                 if _INLINE_DESTRUCTIVE_RE.search(hd_body):
                     hd_msg = "Inline destructive script payload inside interpreter heredoc detected"
                     if hd_msg not in obfuscation_reasons:
                         obfuscation_reasons.append(hd_msg)
+                has_pipes, has_bg, has_subshells = cls._enqueue_inline_payloads(
+                    hd_body,
+                    hd_queue,
+                    base_wrappers=("heredoc",),
+                    inherited_sudo=heredoc_sudo,
+                    obfuscation_reasons=obfuscation_reasons,
+                    has_pipes=has_pipes,
+                    has_bg=has_bg,
+                    has_subshells=has_subshells,
+                    seen_subshells=seen_hd_subs,
+                )
                 hd_segs, hd_p, hd_b = cls._tokenize_top_level_segments(hd_body)
                 has_pipes = has_pipes or hd_p
                 has_bg = has_bg or hd_b
-                for hd_seg in hd_segs[:eff_max_segments]:
-                    hd_atoms, _, hd_inl = cls._parse_single_segment(
-                        hd_seg,
-                        inherited_wrappers=("heredoc",),
-                        inherited_sudo=heredoc_sudo,
-                        var_table=var_table,
-                        obfuscation_reasons=obfuscation_reasons,
-                        subshell_depth=1,
-                    )
-                    if hd_inl:
-                        has_inline_script = True
-                    atomic_list.extend(hd_atoms)
+                if len(hd_segs) > eff_max_segments:
+                    complexity_exceeded = True
+                    hd_segs = hd_segs[:eff_max_segments]
+                for hd_seg in hd_segs:
+                    hd_queue.append((hd_seg, ("heredoc",), heredoc_sudo, 1))
+            if hd_queue:
+                (
+                    has_pipes,
+                    has_bg,
+                    has_subshells,
+                    has_inline_script,
+                    complexity_exceeded,
+                    observed_max_depth,
+                ) = cls._drain_posix_queue(
+                    hd_queue,
+                    ts_result=ts_result,
+                    eff_max_depth=eff_max_depth,
+                    var_table=var_table,
+                    atomic_list=atomic_list,
+                    obfuscation_reasons=obfuscation_reasons,
+                    syntax_errors=syntax_errors,
+                    has_pipes=has_pipes,
+                    has_bg=has_bg,
+                    has_subshells=has_subshells,
+                    has_inline_script=has_inline_script,
+                    complexity_exceeded=complexity_exceeded,
+                    observed_max_depth=observed_max_depth,
+                )
 
         if len(atomic_list) > eff_max_segments:
             complexity_exceeded = True
@@ -297,6 +300,160 @@ class CommandASTParser:
             parser_backend=parser_backend,
             syntax_errors=tuple(syntax_errors),
         )
+
+    @classmethod
+    def _enqueue_inline_payloads(
+        cls,
+        text: str,
+        queue: list[tuple[str, tuple[str, ...], bool, int]],
+        *,
+        base_wrappers: tuple[str, ...],
+        inherited_sudo: bool,
+        obfuscation_reasons: list[str],
+        has_pipes: bool,
+        has_bg: bool,
+        has_subshells: bool,
+        pre_sub_cmds: list[tuple[str, int]] | None = None,
+        seen_subshells: set[str] | None = None,
+    ) -> tuple[bool, bool, bool]:
+        """Извлечь и поставить в очередь анализа base64-пейлоады и подстановки ``$(...)``/бэктиков."""
+        for dec_cmd in extract_base64_payloads(text):
+            reason = f"Base64-encoded command payload detected ({dec_cmd!r})"
+            if reason not in obfuscation_reasons:
+                obfuscation_reasons.append(reason)
+            queue.append((dec_cmd, (*base_wrappers, "base64 -d"), inherited_sudo, 1))
+
+        sub_items = (
+            pre_sub_cmds
+            if pre_sub_cmds is not None
+            else cls._extract_subshell_commands(text, base_depth=1)
+        )
+        for sub_c, sub_depth in sub_items:
+            if seen_subshells is not None:
+                if sub_c in seen_subshells:
+                    continue
+                seen_subshells.add(sub_c)
+                has_subshells = True
+            for sub_dec in extract_base64_payloads(sub_c):
+                reason = f"Base64-encoded command payload detected ({sub_dec!r})"
+                if reason not in obfuscation_reasons:
+                    obfuscation_reasons.append(reason)
+                queue.append((sub_dec, (*base_wrappers, "subshell", "base64 -d"), inherited_sudo, sub_depth + 1))
+            sub_segs, sub_p, sub_b = cls._tokenize_top_level_segments(sub_c)
+            has_pipes = has_pipes or sub_p
+            has_bg = has_bg or sub_b
+            for s_item in sub_segs:
+                queue.append((s_item, (*base_wrappers, "subshell"), inherited_sudo, sub_depth))
+        return has_pipes, has_bg, has_subshells
+
+    @staticmethod
+    def _build_standalone_priv_atom(
+        wrappers: tuple[str, ...] | list[str],
+        *,
+        subshell_depth: int,
+        arguments: tuple[str, ...] = (),
+        env_assignments: dict[str, str] | None = None,
+        redirects: tuple[str, ...] = (),
+        is_obfuscated: bool = False,
+    ) -> AtomicCommand | None:
+        priv_candidates = [
+            w.split(" ", 1)[0]
+            for w in wrappers
+            if w.split(" ", 1)[0] in _PRIVILEGE_ESCALATION_BINARIES
+        ]
+        if not priv_candidates:
+            return None
+        priv_exec = priv_candidates[-1]
+        return AtomicCommand(
+            executable=priv_exec,
+            raw_executable=priv_exec,
+            arguments=arguments,
+            env_assignments=env_assignments or {},
+            redirects=redirects,
+            wrappers=tuple(wrappers),
+            is_sudo=True,
+            is_obfuscated=is_obfuscated,
+            subshell_depth=subshell_depth,
+        )
+
+    @classmethod
+    def _drain_posix_queue(
+        cls,
+        queue: list[tuple[str, tuple[str, ...], bool, int]],
+        *,
+        ts_result: object | None,
+        eff_max_depth: int,
+        var_table: dict[str, str],
+        atomic_list: list[AtomicCommand],
+        obfuscation_reasons: list[str],
+        syntax_errors: list[str],
+        has_pipes: bool,
+        has_bg: bool,
+        has_subshells: bool,
+        has_inline_script: bool,
+        complexity_exceeded: bool,
+        observed_max_depth: int,
+    ) -> tuple[bool, bool, bool, bool, bool, int]:
+        """Разобрать очередь сегментов и рекурсивно развернуть вложенные команды с учётом глубины."""
+        idx = 0
+        while idx < len(queue):
+            seg_str, inherited_wrappers, inherited_sudo, depth = queue[idx]
+            idx += 1
+            observed_max_depth = max(observed_max_depth, depth)
+            if depth > eff_max_depth:
+                complexity_exceeded = True
+                continue
+
+            parsed_atoms, nested_cmds, inline_flag = cls._parse_single_segment(
+                seg_str,
+                inherited_wrappers=inherited_wrappers,
+                inherited_sudo=inherited_sudo,
+                var_table=var_table,
+                obfuscation_reasons=obfuscation_reasons,
+                subshell_depth=depth,
+            )
+            if inline_flag:
+                has_inline_script = True
+            if not parsed_atoms and not nested_cmds and inherited_sudo:
+                fallback_atom = cls._build_standalone_priv_atom(
+                    inherited_wrappers,
+                    subshell_depth=depth,
+                )
+                if fallback_atom is not None:
+                    parsed_atoms = [fallback_atom]
+            atomic_list.extend(parsed_atoms)
+            for nested_cmd_str, nested_wrap, nested_sudo in nested_cmds:
+                queue_before = len(queue)
+                nested_ts = (
+                    extract_bash_grammar(nested_cmd_str, max_depth=max(1, eff_max_depth - depth))
+                    if ts_result is not None
+                    else None
+                )
+                if nested_ts is not None:
+                    has_pipes = has_pipes or nested_ts.has_pipes
+                    has_bg = has_bg or nested_ts.has_background_ops
+                    has_subshells = has_subshells or nested_ts.has_subshells
+                    for err_msg in nested_ts.syntax_errors:
+                        if err_msg not in syntax_errors:
+                            syntax_errors.append(err_msg)
+                    for n_seg, n_wraps, n_dep in nested_ts.segments:
+                        queue.append((n_seg, (*nested_wrap, *n_wraps), nested_sudo, depth + 1 + n_dep))
+                    for n_sub, n_sdep in nested_ts.subshell_commands:
+                        queue.append((n_sub, (*nested_wrap, "subshell"), nested_sudo, depth + 1 + n_sdep))
+                else:
+                    sub_segs, sub_pipes, sub_bg = cls._tokenize_top_level_segments(nested_cmd_str)
+                    has_pipes = has_pipes or sub_pipes
+                    has_bg = has_bg or sub_bg
+                    for s_item in sub_segs:
+                        queue.append((s_item, nested_wrap, nested_sudo, depth + 1))
+                if not parsed_atoms and nested_sudo and len(queue) == queue_before:
+                    fallback_nested = cls._build_standalone_priv_atom(
+                        nested_wrap,
+                        subshell_depth=depth,
+                    )
+                    if fallback_nested is not None:
+                        atomic_list.append(fallback_nested)
+        return has_pipes, has_bg, has_subshells, has_inline_script, complexity_exceeded, observed_max_depth
 
     @staticmethod
     def _flag_pipe_to_interpreter(
@@ -344,18 +501,31 @@ class CommandASTParser:
         n = len(tokens)
         wrappers.append(base_tok)
         idx += 1
+        seen_user = False
+        has_user_opt = False
         while idx < n:
             cur = tokens[idx]
-            if cur in ("-c", "--command") and idx + 1 < n:
-                return idx, (tokens[idx + 1], (*wrappers, f"{base_tok} -c"), True)
-            if cur.startswith("--command="):
-                return idx, (cur.split("=", 1)[1], (*wrappers, f"{base_tok} -c"), True)
+            if cur in ("-c", "--command", "--session-command") and idx + 1 < n:
+                cmd_payload = tokens[idx + 1]
+                if cmd_payload.strip():
+                    return idx, (cmd_payload, (*wrappers, f"{base_tok} -c"), True)
+                idx += 2
+                continue
+            if cur.startswith(("--command=", "--session-command=")):
+                cmd_payload = cur.split("=", 1)[1]
+                if cmd_payload.strip():
+                    return idx, (cmd_payload, (*wrappers, f"{base_tok} -c"), True)
+                idx += 1
+                continue
             if cur == "--":
                 return idx + 1, None
             if cur.startswith("-"):
-                idx += 2 if cur in ("-s", "--shell", "-u", "-g", "-G") and idx + 1 < n else 1
+                if cur in ("-u", "--user") or cur.startswith("--user="):
+                    has_user_opt = True
+                idx += 2 if cur in ("-s", "--shell", "-u", "--user", "-g", "-G") and idx + 1 < n else 1
                 continue
-            if idx + 1 < n and tokens[idx + 1].startswith("-"):
+            if not has_user_opt and not seen_user:
+                seen_user = True
                 idx += 1
                 continue
             break
@@ -721,6 +891,29 @@ class CommandASTParser:
 
         remaining = tokens[idx:]
         if not remaining or remaining[0] in _SHELL_CONTROL_SKIP_KEYWORDS:
+            if effective_sudo:
+                priv_candidates = [w for w in wrappers if w in _PRIVILEGE_ESCALATION_BINARIES]
+                if priv_candidates:
+                    priv_exec = priv_candidates[-1]
+                    priv_pos = max(
+                        (
+                            pos
+                            for pos, tok in enumerate(tokens[:idx])
+                            if os.path.basename(tok).lower() == priv_exec
+                        ),
+                        default=-1,
+                    )
+                    priv_args = tuple(tokens[priv_pos + 1 : idx]) if priv_pos != -1 else ()
+                    atom = cls._build_standalone_priv_atom(
+                        wrappers,
+                        subshell_depth=subshell_depth,
+                        arguments=priv_args,
+                        env_assignments=env_assignments,
+                        redirects=tuple(redirects),
+                        is_obfuscated=segment_obf,
+                    )
+                    if atom is not None:
+                        return [atom], [], False
             return [], [], False
 
         if remaining[0].startswith("(") and remaining[-1].endswith(")"):
@@ -940,6 +1133,7 @@ __all__ = [
     "CommandASTParser",
     "ParsedCommandAST",
     "PowerShellASTParser",
+    "has_privilege_escalation",
     "is_powershell_command",
     "is_treesitter_available",
     "normalize_target_path",

@@ -25,14 +25,14 @@ from tenacity import (
 )
 
 from .._logging import log_context, log_event
-from ..exceptions import CircuitOpenError, ConnectionError, ExecutionError, TimeoutError
+from ..exceptions import AuthenticationError, ConnectionError, ExecutionError, TimeoutError
 from ..result import DiagnosticSummary, Result
 from .auto_diagnostics import (
     DiagnosticStrategy,
     PassiveDiagnosticStrategy,
     resolve_diagnostic_strategy,
 )
-from .resilience import CircuitBreaker, RateLimiter
+from .resilience import CircuitBreaker, RateLimiter, is_transient_connection_error
 
 if TYPE_CHECKING:
     from .connection import Connection
@@ -925,7 +925,7 @@ class CircuitBreakerMiddleware:
             TimeoutError,
             builtins.TimeoutError,
         ) as exc:
-            if not isinstance(exc, CircuitOpenError):
+            if is_transient_connection_error(exc):
                 cb.record_failure()
             raise
         else:
@@ -999,6 +999,8 @@ class RetryMiddleware:
                 await self._conn.transport.connect()
             try:
                 return await call_next(request)
+            except AuthenticationError:
+                raise
             except (ConnectionError, TimeoutError, builtins.TimeoutError) as exc:
                 if not _is_ssh_channel_limit_error(exc):
                     await self._disconnect_safely(request, log_failures=False)
@@ -1021,7 +1023,7 @@ class RetryMiddleware:
         result: Result | None = None
 
         def _should_retry_exc(exc: BaseException) -> bool:
-            if not isinstance(exc, (ConnectionError, TimeoutError, builtins.TimeoutError)):
+            if not is_transient_connection_error(exc):
                 return False
             return not (is_adaptive_pool_conn and _is_ssh_channel_limit_error(exc))
 
@@ -1036,6 +1038,8 @@ class RetryMiddleware:
                     if not self._conn.transport.is_connected:
                         await self._conn.transport.connect()
                     result = await call_next(request)
+                except AuthenticationError:
+                    raise
                 except (
                     ConnectionError,
                     TimeoutError,

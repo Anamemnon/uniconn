@@ -55,12 +55,15 @@ class ExpectStateMachine:
         accumulated = initial_buffer
         cursor = 0
         matched_indices: set[int] = set()
+        zero_width_matched: set[tuple[int, int]] = set()
 
         while True:
             candidates: list[tuple[bool, int, int, int, re.Match[str], str]] = []
             for idx, (pat_re, resp_text) in enumerate(self.compiled_patterns):
                 m = pat_re.search(accumulated, cursor)
                 if m is not None:
+                    if m.end() == cursor and (idx in matched_indices or (idx, cursor) in zero_width_matched):
+                        continue
                     candidates.append(
                         (
                             idx in matched_indices,
@@ -74,7 +77,11 @@ class ExpectStateMachine:
             if candidates:
                 candidates.sort(key=lambda item: item[:4])
                 _, _, _, win_idx, win_m, win_resp = candidates[0]
-                if win_idx not in matched_indices or self.final_re is not None:
+                if win_idx not in matched_indices or (
+                    self.final_re is not None and win_m.end() > cursor
+                ):
+                    if win_m.end() == cursor:
+                        zero_width_matched.add((win_idx, cursor))
                     cursor = win_m.end()
                     matched_indices.add(win_idx)
                     if win_resp:

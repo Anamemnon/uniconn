@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict
 
 from ..core._hitl_contracts import register_default_hitl_provider
+from ._ast_models import _PRIVILEGE_ESCALATION_BINARIES, has_privilege_escalation
 from ._risk_rules import (
     _ALL_PS_DISPATCH_BINARIES,
     _AWK_BINARIES,
@@ -48,6 +49,24 @@ from .ast_parser import (
     _SHELL_BINARIES,
     CommandASTParser,
     normalize_target_path,
+)
+
+_SUDO_PRIVILEGED_INSPECT_BINS: frozenset[str] = frozenset(
+    {
+        "cat",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "strings",
+        "env",
+        "printenv",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "get-content",
+    }
 )
 
 if TYPE_CHECKING:
@@ -217,11 +236,13 @@ class ActionRiskClassifier:
                 "Command exceeds AST complexity threshold (opaque script)",
             )
 
-        if sudo and max_tier == ActionRiskTier.TIER_1_MUTATING and is_production:
+        effective_sudo = bool(sudo or has_privilege_escalation(ast_obj))
+        if effective_sudo and max_tier == ActionRiskTier.TIER_1_MUTATING and is_production:
             max_tier = ActionRiskTier.TIER_2_DESTRUCTIVE
             reasons.append("Privileged (sudo=True) mutating command on a production host")
-        elif sudo and max_tier == ActionRiskTier.TIER_0_SAFE and not reasons:
-            reasons.append("Read-only inspection command executed with sudo")
+        elif effective_sudo and max_tier == ActionRiskTier.TIER_0_SAFE:
+            max_tier = ActionRiskTier.TIER_2_DESTRUCTIVE if is_production else ActionRiskTier.TIER_1_MUTATING
+            reasons.append("Privileged execution (sudo=True) cannot be classified as SAFE")
 
         if not reasons:
             reasons.append(f"Classified as {max_tier.value}")
@@ -241,6 +262,31 @@ class ActionRiskClassifier:
             requires_approval=requires_appr,
         )
 
+    @staticmethod
+    def _pick_atomic_tier(
+        best_tier: ActionRiskTier,
+        reasons: list[str],
+        tier: ActionRiskTier,
+        msg: str,
+        *,
+        base_bin: str,
+        effective_sudo: bool,
+    ) -> tuple[ActionRiskTier, list[str]]:
+        """Выбрать наивысший риск с учётом редиректов и повышения привилегий (sudo)."""
+        out_tier = best_tier if best_tier.severity > tier.severity else tier
+        out_reasons = reasons if best_tier.severity > tier.severity else ([msg] if msg else reasons)
+        if effective_sudo and out_tier == ActionRiskTier.TIER_0_SAFE:
+            elevated_tier = (
+                ActionRiskTier.TIER_2_DESTRUCTIVE
+                if base_bin in _SUDO_PRIVILEGED_INSPECT_BINS
+                else ActionRiskTier.TIER_1_MUTATING
+            )
+            return elevated_tier, [
+                *out_reasons,
+                f"Privileged execution (sudo) of {base_bin!r} is not SAFE",
+            ]
+        return out_tier, out_reasons
+
     @classmethod
     def _classify_powershell_atomic(
         cls,
@@ -255,11 +301,18 @@ class ActionRiskClassifier:
         sub = str(sub_raw).lower() if sub_raw else None
         args_lower = [str(a).lower() for a in atom.arguments]
         flags_lower = {k.lower(): v for k, v in atom.flags.items()}
+        effective_sudo = bool(atom.is_sudo or inherited_sudo)
 
         def _pick(tier: ActionRiskTier, msg: str) -> tuple[ActionRiskTier, list[str]]:
-            if best_tier.severity > tier.severity:
-                return best_tier, reasons
-            return tier, [msg] if msg else reasons
+            return cls._pick_atomic_tier(
+                best_tier, reasons, tier, msg, base_bin=base_bin, effective_sudo=effective_sudo
+            )
+
+        if base_bin in _PRIVILEGE_ESCALATION_BINARIES:
+            return _pick(
+                ActionRiskTier.TIER_2_DESTRUCTIVE,
+                f"Standalone or interactive privilege escalation ({base_bin})",
+            )
 
         if base_bin in _PS_FORBIDDEN_CMDLETS:
             return _pick(
@@ -478,9 +531,15 @@ class ActionRiskClassifier:
         effective_sudo = bool(atom.is_sudo or inherited_sudo)
 
         def _pick(tier: ActionRiskTier, msg: str) -> tuple[ActionRiskTier, list[str]]:
-            if best_tier.severity > tier.severity:
-                return best_tier, reasons
-            return tier, [msg] if msg else reasons
+            return cls._pick_atomic_tier(
+                best_tier, reasons, tier, msg, base_bin=base_bin, effective_sudo=effective_sudo
+            )
+
+        if base_bin in _PRIVILEGE_ESCALATION_BINARIES:
+            return _pick(
+                ActionRiskTier.TIER_2_DESTRUCTIVE,
+                f"Standalone or interactive privilege escalation ({base_bin})",
+            )
 
         if base_bin == "rm":
             has_recursive = any(k in flags_dict for k in ("-r", "-R", "--recursive"))

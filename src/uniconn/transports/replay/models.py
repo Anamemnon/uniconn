@@ -37,8 +37,11 @@ _TOKEN_RE = re.compile(
     r"(?i)\b(?:bearer\s+[a-zA-Z0-9_\-\.]{8,}|(?:ghp|glpat|token|password|secret|api[_-]?key)[=:\s]+[a-zA-Z0-9_\-\.]{6,})"
 )
 _POSIX_MARKER_CMD_RE = re.compile(
-    r"^(.*);\s*echo\s+\"\\n(__UNICONN_[0-9a-f]+__)\$\?\"\s*$",
+    r"^(.*)(?:\nprintf\s+'\\n|;\s*echo\s+\"\\n)(__UNICONN_[0-9a-f]+__)(?:%d\\n'\s+\$\?|\$\?\")\s*$",
     re.DOTALL,
+)
+_POSIX_MARKER_TRAILER_RE = re.compile(
+    r"^printf\s+'\\n(__UNICONN_[0-9a-f]+__)%d\\n'\s+\$\?\s*$"
 )
 _POSIX_MARKER_OUT_RE = re.compile(r"\r?\n?__UNICONN_[0-9a-f]+__(\d+)\r?\n?")
 _SUDO_WRAPPER_RE = re.compile(r"^sudo\s+-[Sn]\b")
@@ -679,6 +682,7 @@ __all__ = [
     "_ERROR_MAP",
     "_POSIX_MARKER_CMD_RE",
     "_POSIX_MARKER_OUT_RE",
+    "_POSIX_MARKER_TRAILER_RE",
     "_SUDO_WRAPPER_RE",
     "CapabilityKind",
     "Cassette",

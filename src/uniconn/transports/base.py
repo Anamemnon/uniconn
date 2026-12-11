@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import inspect
 import os
@@ -15,6 +16,7 @@ from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any, Protocol, Self, TypedDict, TypeVar, runtime_checkable
 
+from .._utils import IncrementalUTF8Decoder
 from ..config.models import ConnectionConfig
 from ..exceptions import CapabilityNotSupportedError
 from ..result import Result
@@ -604,6 +606,52 @@ async def _save_chunk_stream_to_file(
     finally:
         if fp is not None or tmp_dst is not None:
             await asyncio.to_thread(_cleanup_staged_writer_sync, fp, tmp_dst)
+
+
+class _AsyncUTF8StdoutAdapter:
+    """Адаптер потокового текстового чтения с инкрементальным UTF-8 декодированием."""
+
+    def __init__(self, reader: Any) -> None:
+        self._reader = reader
+        self._utf8_decoder = IncrementalUTF8Decoder(errors="replace")
+
+    async def read(self, n: int = 4096) -> str:
+        chunk = await self._reader.read(n)
+        if isinstance(chunk, (bytes, bytearray, memoryview)):
+            return self._utf8_decoder.decode(chunk, final=(len(chunk) == 0))
+        return chunk or ""
+
+
+async def terminate_subprocess_on_abort(
+    proc: Any,
+    *,
+    wait_timeout: float = 0.5,
+    close_transport: bool = True,
+) -> None:
+    """Принудительно завершить asyncio-подпроцесс при таймауте или отмене задачи."""
+    if proc is None:
+        return
+    try:
+        if getattr(proc, "returncode", None) is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            wait_fn = getattr(proc, "wait", None)
+            if callable(wait_fn):
+                with contextlib.suppress(
+                    builtins.TimeoutError,
+                    asyncio.CancelledError,
+                    ProcessLookupError,
+                    OSError,
+                ):
+                    wait_res = wait_fn()
+                    if inspect.isawaitable(wait_res):
+                        await asyncio.wait_for(wait_res, timeout=wait_timeout)
+    finally:
+        if close_transport:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                with contextlib.suppress(Exception):
+                    transport.close()
 
 
 __all__ = [

@@ -1202,3 +1202,202 @@ async def test_h2_grpc_concurrent_connect_and_cancelled_close_cleanup(
     bad_writer_holder[0].close.assert_called_once()
     assert bad_client._writer is None
     assert bad_client._h2 is None
+
+
+@pytest.mark.asyncio
+async def test_aud08_restconf_netconf_pve_virsh_cancellation_and_no_recursion() -> None:
+    """AUD-08: Отмена connect/execute очищает ресурсы Restconf/Netconf/Pve/Virsh, а discover_root без рекурсии."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from uniconn.config.models import ConnectionConfig
+    from uniconn.transports.network.netconf import NetconfTransport
+    from uniconn.transports.network.restconf import RestconfClient
+    from uniconn.transports.virtualization.pve_client import PveHttpClient
+    from uniconn.transports.virtualization.qga_protocol import VirshCommandChannel
+
+    # 1. RestconfClient discover_root=True без RecursionError и с очисткой при CancelledError
+    xrd_xml = (
+        '<XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0">'
+        '<Link rel="restconf" href="/restconf"/></XRD>'
+    )
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.text = xrd_xml
+    ok_resp.content = xrd_xml.encode("utf-8")
+    ok_resp.headers = {"Content-Type": "application/xrd+xml"}
+
+    ok_session = MagicMock()
+    ok_session.request = AsyncMock(return_value=ok_resp)
+    ok_session.close = AsyncMock()
+    rc_ok = RestconfClient("https://router.local:8443", discover_root=True, verify_ssl=False)
+    rc_ok._build_session = MagicMock(return_value=ok_session)  # type: ignore[method-assign]
+    await rc_ok.connect()
+    assert rc_ok.is_connected is True
+    assert rc_ok.root == "/restconf"
+    await rc_ok.close()
+
+    rc_started = asyncio.Event()
+
+    async def _hanging_request(*_args: object, **_kwargs: object) -> object:
+        rc_started.set()
+        await asyncio.sleep(5.0)
+        return ok_resp
+
+    cancel_session = MagicMock()
+    cancel_session.request = AsyncMock(side_effect=_hanging_request)
+    cancel_session.close = AsyncMock()
+    rc_cancel = RestconfClient("https://router.local:8443", discover_root=True, verify_ssl=False)
+    rc_cancel._build_session = MagicMock(return_value=cancel_session)  # type: ignore[method-assign]
+    rc_task = asyncio.create_task(rc_cancel.connect())
+    await rc_started.wait()
+    rc_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await rc_task
+    assert rc_cancel.is_connected is False
+    assert rc_cancel.session is None
+    cancel_session.close.assert_awaited_once()
+
+    # 2. NetconfTransport.connect CancelledError закрывает process и ssh_conn
+    nc_started = asyncio.Event()
+
+    async def _hanging_stdout_read(_n: int = 65536) -> bytes:
+        nc_started.set()
+        await asyncio.sleep(5.0)
+        return b""
+
+    nc_proc = MagicMock()
+    nc_proc.stdin = MagicMock()
+    nc_proc.stdin.write = MagicMock()
+    nc_proc.stdin.drain = AsyncMock()
+    nc_proc.stdout = MagicMock()
+    nc_proc.stdout.read = AsyncMock(side_effect=_hanging_stdout_read)
+    nc_proc.close = MagicMock()
+    nc_proc.wait_closed = AsyncMock()
+
+    nc_ssh = MagicMock()
+    nc_ssh.create_process = AsyncMock(return_value=nc_proc)
+    nc_ssh.close = MagicMock()
+    nc_ssh.wait_closed = AsyncMock()
+
+    nc = NetconfTransport(
+        ConnectionConfig(
+            transport="netconf",
+            host="10.0.0.2",
+            port=830,
+            username="netops",
+            options={"verify_host_key": False},
+        )
+    )
+    with patch("asyncssh.connect", AsyncMock(return_value=nc_ssh)):
+        nc_task = asyncio.create_task(nc.connect())
+        await nc_started.wait()
+        nc_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await nc_task
+    assert nc.is_connected is False
+    assert nc._process is None
+    assert nc._ssh_conn is None
+    nc_proc.close.assert_called_once()
+    nc_ssh.close.assert_called_once()
+
+    # 3. PveHttpClient.connect CancelledError закрывает AsyncSession
+    pve_started = asyncio.Event()
+
+    async def _hanging_post(*_args: object, **_kwargs: object) -> object:
+        pve_started.set()
+        await asyncio.sleep(5.0)
+        return MagicMock()
+
+    pve_session = MagicMock()
+    pve_session.post = AsyncMock(side_effect=_hanging_post)
+    pve_session.close = AsyncMock()
+    pve = PveHttpClient(
+        base_url="https://pve.local:8006",
+        vmid=100,
+        node="pve",
+        username="root",
+        password="secret",
+        verify=False,
+    )
+    pve.create_async_session = MagicMock(return_value=pve_session)  # type: ignore[method-assign]
+    pve_task = asyncio.create_task(pve.connect())
+    await pve_started.wait()
+    pve_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pve_task
+    assert pve.session is None
+    assert pve.ticket is None
+    pve_session.close.assert_awaited_once()
+
+    # 4. VirshCommandChannel.execute CancelledError убивает subprocess
+    virsh_started = asyncio.Event()
+
+    async def _hanging_communicate(_input: bytes | None = None) -> tuple[bytes, bytes]:
+        virsh_started.set()
+        await asyncio.sleep(5.0)
+        return b"", b""
+
+    virsh_proc = MagicMock()
+    virsh_proc.returncode = None
+    virsh_proc.communicate = AsyncMock(side_effect=_hanging_communicate)
+    virsh_proc.kill = MagicMock()
+    virsh_proc.wait = AsyncMock(return_value=-9)
+    virsh_proc._transport = MagicMock()
+    virsh_proc._transport.close = MagicMock()
+
+    ch = VirshCommandChannel(domain="vm-test")
+    ch._open = True
+    with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=virsh_proc)):
+        virsh_task = asyncio.create_task(ch.execute("guest-ping", timeout=5.0))
+        await virsh_started.wait()
+        virsh_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await virsh_task
+    virsh_proc.kill.assert_called_once()
+    virsh_proc.wait.assert_awaited()
+    virsh_proc._transport.close.assert_called_once()
+
+    # 5. VirshCommandChannel.execute при успешном завершении также закрывает _transport (без Pipe-утечки)
+    virsh_ok_proc = MagicMock()
+    virsh_ok_proc.returncode = 0
+    virsh_ok_proc.communicate = AsyncMock(return_value=(b'{"return":{}}', b""))
+    virsh_ok_proc._transport = MagicMock()
+    virsh_ok_proc._transport.close = MagicMock()
+    with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=virsh_ok_proc)):
+        ok_res = await ch.execute("guest-ping", timeout=5.0)
+    assert ok_res == {}
+    virsh_ok_proc._transport.close.assert_called_once()
+
+    # 6. QgaTransport.connect CancelledError во время get_osinfo вызывает disconnect() и сбрасывает _connected
+    from uniconn.transports.virtualization.qga import QgaTransport
+    from uniconn.transports.virtualization.qga_protocol import QgaProtocolClient
+
+    fake_ch = MagicMock()
+    fake_ch.is_open = False
+    fake_ch.open = AsyncMock()
+    fake_ch.close = AsyncMock()
+    fake_ch.execute = AsyncMock(return_value={})
+    qga_tr = QgaTransport(ConnectionConfig(transport="qga", host="127.0.0.1"), channel=fake_ch)
+    osinfo_started = asyncio.Event()
+
+    async def _hanging_osinfo(_self: object, *, timeout: float = 5.0) -> dict[str, Any]:
+        _ = timeout
+        osinfo_started.set()
+        await asyncio.sleep(5.0)
+        return {}
+
+    with (
+        patch.object(QgaProtocolClient, "connect", AsyncMock()),
+        patch.object(QgaProtocolClient, "disconnect", AsyncMock()) as mock_qga_disc,
+        patch.object(QgaProtocolClient, "get_osinfo", _hanging_osinfo),
+    ):
+        qga_task = asyncio.create_task(qga_tr.connect())
+        await osinfo_started.wait()
+        qga_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await qga_task
+    assert qga_tr.is_connected is False
+    assert qga_tr.client is None
+    mock_qga_disc.assert_awaited_once()
+
+

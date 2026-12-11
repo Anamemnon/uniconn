@@ -171,14 +171,18 @@ class QgaTransport(GuestAgentTransportBase):
             return
         channel = self._build_channel()
         self.client = QgaProtocolClient(channel, poll_interval=self.poll_interval)
-        await self.client.connect(timeout=self.config.timeout)
-        self._connected = True
+        try:
+            await self.client.connect(timeout=self.config.timeout)
+            self._connected = True
 
-        if self.os_type == "auto":
-            with contextlib.suppress(Exception):
-                osinfo = await self.client.get_osinfo(timeout=5.0)
-                if isinstance(osinfo, dict):
-                    self._apply_osinfo(osinfo)
+            if self.os_type == "auto":
+                with contextlib.suppress(Exception):
+                    osinfo = await self.client.get_osinfo(timeout=5.0)
+                    if isinstance(osinfo, dict):
+                        self._apply_osinfo(osinfo)
+        except BaseException:
+            await self.disconnect()
+            raise
 
     async def disconnect(self) -> None:
         """Закрыть подключение к QEMU Guest Agent."""

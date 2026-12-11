@@ -283,11 +283,11 @@ class SSHTransport(BaseTransport):
                 f"SSH connection error: {e}",
                 host=self.config.host,
             ) from e
+        except BaseException:
+            await self._close_tunnel_conns()
+            raise
 
-    async def disconnect(self) -> None:
-        """Закрыть SSH подключение, SFTP-сессию, активные shell-процессы и proxy-подключения."""
-        if self.__dict__.get("_sftp_inst") is not None:
-            await self._sftp.close()
+    def _close_shell_procs_sync(self) -> None:
         while self._shell_procs:
             proc = self._shell_procs.pop()
             with contextlib.suppress(Exception):
@@ -296,12 +296,30 @@ class SSHTransport(BaseTransport):
                 close_fn = getattr(proc, "close", None)
                 if callable(close_fn):
                     close_fn()
-        if self._conn:
-            self._conn.close()
-            await self._conn.wait_closed()
-            self._conn = None
-        await self._close_tunnel_conns()
-        self._connected = False
+
+    async def disconnect(self) -> None:
+        """Закрыть SSH подключение, SFTP-сессию, активные shell-процессы и proxy-подключения."""
+        try:
+            if self.__dict__.get("_sftp_inst") is not None:
+                with contextlib.suppress(Exception):
+                    await self._sftp.close()
+            self._close_shell_procs_sync()
+            if self._conn:
+                conn = self._conn
+                self._conn = None
+                with contextlib.suppress(Exception):
+                    conn.close()
+                    await conn.wait_closed()
+        finally:
+            self._close_shell_procs_sync()
+            if self._conn is not None:
+                with contextlib.suppress(Exception):
+                    self._conn.close()
+                self._conn = None
+            try:
+                await self._close_tunnel_conns()
+            finally:
+                self._connected = False
 
     async def ping(self, timeout: float | None = None) -> bool:
         """Проверить живость SSH подключения через лёгкую команду ``true``."""

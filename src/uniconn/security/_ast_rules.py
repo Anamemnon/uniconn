@@ -8,13 +8,11 @@ import binascii
 import posixpath
 import re
 
+from ._ast_models import _PRIVILEGE_ESCALATION_BINARIES
+
 _WRAPPER_BINARIES: frozenset[str] = frozenset(
     {
-        "sudo",
-        "doas",
-        "pkexec",
-        "su",
-        "runuser",
+        *_PRIVILEGE_ESCALATION_BINARIES,
         "chroot",
         "nsenter",
         "watch",
@@ -256,11 +254,14 @@ _ANSI_C_QUOTE_RE = re.compile(r"\$'([^']*)'")
 _VAR_CONCAT_EXEC_RE = re.compile(r"^(?:\$\{?[A-Za-z_]\w*\}?){2,}$|^\$\{?[A-Za-z_]\w*\}?$")
 _GLOB_OBFUSCATED_BIN_RE = re.compile(r"^/(?:usr/)?(?:s?bin)/.*[?*\[\]].*$")
 _INLINE_DESTRUCTIVE_RE = re.compile(
-    r"\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|system|popen|exec\w*|spawn\w*)"
+    r"\b(?:"
+    r"(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|system|popen|exec\w*|spawn\w*)"
     r"|subprocess\.(?:run|Popen|call|check_call|check_output)"
     r"|pty\.spawn|pathlib\.Path\([^)]*\)\.unlink|FileUtils\.rm_rf"
     r"|fs\.(?:rmSync|unlinkSync|rmdirSync)|child_process\.exec"
-    r"|system\s*\(|exec\s*\(|eval\s*\(|base64\.b64decode)\b"
+    r"|base64\.b64decode)\b"
+    r"|(?:system|exec|eval)\s*\("
+    r")"
 )
 _SQL_DESTRUCTIVE_RE = re.compile(
     r"\b(?:DROP\s+(?:DATABASE|TABLE|SCHEMA)|TRUNCATE\s+TABLE|DELETE\s+FROM)\b",

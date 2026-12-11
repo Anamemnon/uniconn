@@ -910,7 +910,10 @@ class TestTelnetPosixAndCliModes:
     @pytest.mark.asyncio
     async def test_telnet_auto_detects_posix_and_returns_real_exit_codes(self) -> None:
         """В режиме auto пробник подтверждает POSIX, после чего run() возвращает реальный exit_code."""
-        marker_cmd_re = re.compile(r'^(.*);\s*echo\s+"\\n(__UNICONN_[0-9a-f]+__)\$\?"$')
+        marker_cmd_re = re.compile(
+            r"^(.*)(?:\nprintf\s+'\\n|;\s*echo\s+\"\\n)(__UNICONN_[0-9a-f]+__)(?:%d\\n'\s+\$\?|\$\?\")$",
+            re.DOTALL,
+        )
 
         def _posix_handler(data: str, peer: _DuplexTelnetPeer) -> None:
             cmd_line = data.strip()
@@ -1130,7 +1133,10 @@ class TestTelnetPosixAndCliModes:
     @pytest.mark.asyncio
     async def test_telnet_posix_split_packets_and_following_stream(self) -> None:
         """Разбитый на пакеты промпт в POSIX-режиме не протекает в stdout и не ломает последующий stream()."""
-        marker_cmd_re = re.compile(r'^(.*);\s*echo\s+"\\n(__UNICONN_[0-9a-f]+__)\$\?"$')
+        marker_cmd_re = re.compile(
+            r"^(.*)(?:\nprintf\s+'\\n|;\s*echo\s+\"\\n)(__UNICONN_[0-9a-f]+__)(?:%d\\n'\s+\$\?|\$\?\")$",
+            re.DOTALL,
+        )
 
         def _split_posix_handler(data: str, peer: _DuplexTelnetPeer) -> None:
             cmd_line = data.strip()
@@ -1213,3 +1219,12 @@ class TestTelnetPosixAndCliModes:
                 assert peer.sent.count(" ") == 1
             finally:
                 await transport.disconnect()
+
+
+def test_telnet_clean_posix_output_strips_prompt_and_ps2_echo() -> None:
+    """_clean_posix_output удаляет эхо wrapped-команды с промптом и PS2 '>' продолжением."""
+    transport = TelnetTransport(ConnectionConfig(transport="telnet", host="t1"))
+    wrapped = "echo hi\nprintf '\\n__UNICONN_0123456789ab__%d\\n' $?\n"
+    raw = "user@box:~$ echo hi\r\n> printf '\\n__UNICONN_0123456789ab__%d\\n' $?\r\nhello\r\n"
+    assert transport._clean_posix_output(raw, "echo hi", wrapped, strip_ansi=False) == "hello"
+

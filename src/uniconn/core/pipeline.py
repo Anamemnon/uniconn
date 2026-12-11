@@ -8,7 +8,6 @@ lifecycle-хуки, маскирование секретов, dry-run, логи
 
 from __future__ import annotations
 
-import builtins
 import dataclasses
 import inspect
 import time
@@ -17,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import SecretStr
 
-from ..exceptions import CircuitOpenError, ConnectionError, TimeoutError
+from ..exceptions import CircuitOpenError
 from ..result import Result
 from ._middlewares import (
     _ACTIVE_DIAGNOSTIC_PROBE as _ACTIVE_DIAGNOSTIC_PROBE,
@@ -47,7 +46,7 @@ from ._middlewares import (
     format_command,
     prepare_sudo_command,
 )
-from .resilience import CircuitBreaker, RateLimiter
+from .resilience import CircuitBreaker, RateLimiter, is_transient_connection_error
 
 if TYPE_CHECKING:
     from .connection import Connection
@@ -263,11 +262,7 @@ class CommandPipeline:
                     yield SecretMaskingFilter._mask_string(line)
             completed_normally = True
         except Exception as exc:
-            if (
-                cb is not None
-                and isinstance(exc, (ConnectionError, TimeoutError, builtins.TimeoutError))
-                and not isinstance(exc, CircuitOpenError)
-            ):
+            if cb is not None and is_transient_connection_error(exc):
                 cb.record_failure()
             await self._invoke_on_error(exc, cmd_label)
             raise

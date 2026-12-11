@@ -154,6 +154,10 @@ class _PoolFanOutDictDescriptor(Generic[P, R]):
         self._conn_attr = conn_attr
         functools.update_wrapper(self, async_fn)
 
+    def __set_name__(self, owner: type[Any], name: str) -> None:
+        self._method_name = name
+        self.__name__ = name
+
     @overload
     def __get__(
         self, instance: None, owner: type | None = None

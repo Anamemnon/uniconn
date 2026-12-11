@@ -427,3 +427,68 @@ def test_python_worker_reusable_across_multiple_asyncio_run_loops() -> None:
     assert asyncio.run(_run_pass(5)) == 16
 
 
+@pytest.mark.asyncio
+async def test_aud07_worker_cancellation_resets_shell_and_local_procs_without_stale_leak() -> None:
+    """AUD-07: Отмена (CancelledError) во время RPC сбрасывает воркер и не пропускает устаревший ответ."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn.core.python_worker import RemotePythonWorker
+
+    # 1. Remote shell worker: отмена _send_over_pipe вызывает _abort_worker_sync и очищает буфер
+    conn_ssh = Connection.from_uri("ssh://user@host")
+    worker = RemotePythonWorker(conn_ssh)
+
+    read_started = asyncio.Event()
+    unblock_read = asyncio.Event()
+
+    async def _blocking_read(_n: int = 65536) -> bytes:
+        read_started.set()
+        await unblock_read.wait()
+        return b'{"id": 1, "ok": true, "result": "stale"}\n'
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdin.write = MagicMock()
+    fake_proc.stdin.drain = AsyncMock()
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.read = AsyncMock(side_effect=_blocking_read)
+    fake_proc.close = MagicMock()
+    fake_proc.wait_closed = AsyncMock()
+
+    worker._shell_proc = fake_proc
+    worker._active = True
+    worker._shell_rx_buf.extend(b"partial-stale-")
+
+    rpc_task = asyncio.create_task(worker._send_over_pipe({"id": 1, "op": "call"}, timeout=5.0))
+    await read_started.wait()
+    rpc_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await rpc_task
+
+    assert worker._shell_proc is None
+    assert worker.is_running is False
+    assert len(worker._shell_rx_buf) == 0
+    fake_proc.close.assert_called()
+
+    # 2. Local worker: отмена run_python завершает старый процесс, следующий вызов стартует заново
+    async with Connection.from_uri("local://") as local_conn:
+        pid_before = await local_conn.run_python(lambda: os.getpid())
+        assert local_conn.python_worker.is_running is True
+
+        slow_task = asyncio.create_task(
+            local_conn.run_python(lambda: __import__("time").sleep(5.0))
+        )
+        await asyncio.sleep(0.05)
+        slow_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await slow_task
+
+        assert local_conn.python_worker.is_running is False
+
+        fresh_res = await local_conn.run_python(lambda: ("fresh", os.getpid()))
+        assert fresh_res[0] == "fresh"
+        assert fresh_res[1] != pid_before
+
+
+

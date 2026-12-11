@@ -27,7 +27,12 @@ from typing import TYPE_CHECKING, Any, cast
 from ..exceptions import CapabilityNotSupportedError, ConnectionError, ExecutionError, TimeoutError
 from ..result import Result
 from ..services.facts_models import HostFacts
-from ..transports.base import ShellCapableTransport, ShellProcessProtocol, supports_capability
+from ..transports.base import (
+    ShellCapableTransport,
+    ShellProcessProtocol,
+    supports_capability,
+    terminate_subprocess_on_abort,
+)
 from ._worker_runtime import (
     _SERIALIZED_CODE_CACHE as _SERIALIZED_CODE_CACHE,
 )
@@ -97,17 +102,8 @@ class RemotePythonWorker:
                 with contextlib.suppress(OSError, RuntimeError):
                     transport.close()
 
-    def _invalidate_stale_loop_worker(self) -> None:
-        """Синхронно отвязать процессы воркера, если объект переиспользуется в новом event loop."""
-        if self._worker_loop_ref is None:
-            return
-        try:
-            current_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        bound_loop = self._worker_loop_ref()
-        if bound_loop is current_loop:
-            return
+    def _abort_worker_sync(self) -> None:
+        """Синхронно деактивировать воркер, убить процесс и закрыть транспорт без блокировки."""
         self._active = False
         self._shell_rx_buf.clear()
         self._shell_eof = False
@@ -120,7 +116,24 @@ class RemotePythonWorker:
             sproc = self._shell_proc
             self._shell_proc = None
             with contextlib.suppress(OSError, RuntimeError, ConnectionError):
+                term_fn = getattr(sproc, "terminate", None)
+                if callable(term_fn):
+                    term_fn()
+            with contextlib.suppress(OSError, RuntimeError, ConnectionError):
                 sproc.close()
+
+    def _invalidate_stale_loop_worker(self) -> None:
+        """Синхронно отвязать процессы воркера, если объект переиспользуется в новом event loop."""
+        if self._worker_loop_ref is None:
+            return
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        bound_loop = self._worker_loop_ref()
+        if bound_loop is current_loop:
+            return
+        self._abort_worker_sync()
 
     @property
     def is_active(self) -> bool:
@@ -248,6 +261,7 @@ class RemotePythonWorker:
         if self._local_proc is not None and self._local_proc.returncode is None:
             return True
 
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
@@ -264,15 +278,7 @@ class RemotePythonWorker:
             raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
             line = raw_line.decode("utf-8", errors="replace").strip()
             if WORKER_READY_MARKER not in line:
-                with contextlib.suppress(OSError, ProcessLookupError, RuntimeError):
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                    proc.kill()
-                    await proc.wait()
-                transport = getattr(proc, "_transport", None)
-                if transport is not None:
-                    with contextlib.suppress(OSError, RuntimeError):
-                        transport.close()
+                await terminate_subprocess_on_abort(proc)
                 self._unavailable = True
                 return False
             self._local_proc = proc
@@ -280,9 +286,15 @@ class RemotePythonWorker:
             self._active = True
             return True
         except (OSError, builtins.TimeoutError, ExecutionError, RuntimeError, ValueError) as exc:
+            if proc is not None:
+                await terminate_subprocess_on_abort(proc)
             logger.debug("Failed to start local Python worker: %s", exc)
             self._unavailable = True
             return False
+        except BaseException:
+            if proc is not None:
+                await terminate_subprocess_on_abort(proc)
+            raise
 
     def _build_remote_shell_launch_command(self) -> str:
         """Сформировать строку запуска воркера в интерактивном shell (POSIX / Windows)."""
@@ -367,18 +379,20 @@ class RemotePythonWorker:
         if not supports_capability(tr, ShellCapableTransport):
             return False
 
+        proc: ShellProcessProtocol | None = None
         try:
-            proc = await tr.open_shell(term_type="dumb", term_size=(200, 24))
+            opened_proc = await tr.open_shell(term_type="dumb", term_size=(200, 24))
+            proc = opened_proc
             self._shell_rx_buf.clear()
             self._shell_eof = False
             launch_line = self._build_remote_shell_launch_command()
-            proc.stdin.write(launch_line)
-            await proc.stdin.drain()
+            opened_proc.stdin.write(launch_line)
+            await opened_proc.stdin.drain()
 
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 line = await self._read_shell_line(
-                    proc,
+                    opened_proc,
                     deadline=deadline,
                     read_size=4096,
                     timeout_msg=f"Remote Python worker timed out starting after {timeout}s",
@@ -388,21 +402,35 @@ class RemotePythonWorker:
                 if line is None:
                     break
                 if WORKER_READY_MARKER in line:
-                    self._shell_proc = proc
+                    self._shell_proc = opened_proc
                     self._worker_loop_ref = weakref.ref(asyncio.get_running_loop())
                     self._active = True
                     return True
             self._shell_rx_buf.clear()
             self._shell_eof = False
             with contextlib.suppress(OSError, RuntimeError, builtins.TimeoutError, ConnectionError):
-                proc.close()
-                await proc.wait_closed()
+                opened_proc.close()
+                wait_closed = getattr(opened_proc, "wait_closed", None)
+                if callable(wait_closed):
+                    res_wc = wait_closed()
+                    if inspect.isawaitable(res_wc):
+                        await res_wc
             return False
         except (OSError, builtins.TimeoutError, ExecutionError, ConnectionError, RuntimeError) as exc:
             self._shell_rx_buf.clear()
             self._shell_eof = False
+            if proc is not None:
+                with contextlib.suppress(OSError, RuntimeError, ConnectionError):
+                    proc.close()
             logger.debug("Failed to start remote shell Python worker: %s", exc)
             return False
+        except BaseException:
+            self._shell_rx_buf.clear()
+            self._shell_eof = False
+            if proc is not None and self._shell_proc is not proc:
+                with contextlib.suppress(OSError, RuntimeError, ConnectionError):
+                    proc.close()
+            raise
 
     async def ensure_started(self, timeout: float | None = None) -> bool:
         """Гарантировать, что постоянный воркер запущен (возвращает True при успехе)."""
@@ -475,71 +503,79 @@ class RemotePythonWorker:
                     "Local Python worker pipes are not attached",
                     host=self._conn.config.host,
                 )
-            self._local_proc.stdin.write(req_line.encode("utf-8"))
-            await self._local_proc.stdin.drain()
+            try:
+                self._local_proc.stdin.write(req_line.encode("utf-8"))
+                await self._local_proc.stdin.drain()
 
-            deadline = time.monotonic() + eff_timeout
-            while True:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    await self._reset_worker()
-                    raise TimeoutError(
-                        f"Python worker timed out after {eff_timeout}s",
-                        host=self._conn.config.host,
+                deadline = time.monotonic() + eff_timeout
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        await self._reset_worker()
+                        raise TimeoutError(
+                            f"Python worker timed out after {eff_timeout}s",
+                            host=self._conn.config.host,
+                        )
+                    try:
+                        raw = await asyncio.wait_for(
+                            self._local_proc.stdout.readline(), timeout=rem
+                        )
+                    except builtins.TimeoutError as exc:
+                        await self._reset_worker()
+                        raise TimeoutError(
+                            f"Python worker timed out after {eff_timeout}s",
+                            host=self._conn.config.host,
+                        ) from exc
+                    except (ValueError, asyncio.LimitOverrunError) as exc:
+                        await self._reset_worker()
+                        raise ExecutionError(
+                            f"Python worker response exceeded {self._max_response_bytes} bytes: {exc}",
+                            host=self._conn.config.host,
+                        ) from exc
+                    if not raw:
+                        await self._reset_worker()
+                        raise ExecutionError(
+                            "Python worker process closed stdout unexpectedly",
+                            host=self._conn.config.host,
+                        )
+                    parsed = await self._parse_rpc_line(
+                        raw.decode("utf-8", errors="replace"),
+                        source_label="Python worker",
+                        reset_on_error=True,
                     )
-                try:
-                    raw = await asyncio.wait_for(
-                        self._local_proc.stdout.readline(), timeout=rem
-                    )
-                except builtins.TimeoutError as exc:
-                    await self._reset_worker()
-                    raise TimeoutError(
-                        f"Python worker timed out after {eff_timeout}s",
-                        host=self._conn.config.host,
-                    ) from exc
-                except (ValueError, asyncio.LimitOverrunError) as exc:
-                    await self._reset_worker()
-                    raise ExecutionError(
-                        f"Python worker response exceeded {self._max_response_bytes} bytes: {exc}",
-                        host=self._conn.config.host,
-                    ) from exc
-                if not raw:
-                    await self._reset_worker()
-                    raise ExecutionError(
-                        "Python worker process closed stdout unexpectedly",
-                        host=self._conn.config.host,
-                    )
-                parsed = await self._parse_rpc_line(
-                    raw.decode("utf-8", errors="replace"),
-                    source_label="Python worker",
-                    reset_on_error=True,
-                )
-                if parsed is not None:
-                    return parsed
+                    if parsed is not None:
+                        return parsed
+            except BaseException:
+                self._abort_worker_sync()
+                raise
 
         if self._shell_proc is not None:
-            self._shell_proc.stdin.write(req_line)
-            await self._shell_proc.stdin.drain()
+            try:
+                self._shell_proc.stdin.write(req_line)
+                await self._shell_proc.stdin.drain()
 
-            deadline = time.monotonic() + eff_timeout
-            while True:
-                line = await self._read_shell_line(
-                    self._shell_proc,
-                    deadline=deadline,
-                    read_size=65536,
-                    timeout_msg=f"Remote Python worker timed out after {eff_timeout}s",
-                    eof_msg="Remote Python worker closed shell stream unexpectedly",
-                    raise_on_eof=True,
-                )
-                if line is None:
-                    continue
-                parsed = await self._parse_rpc_line(
-                    line,
-                    source_label="remote Python worker",
-                    reset_on_error=True,
-                )
-                if parsed is not None:
-                    return parsed
+                deadline = time.monotonic() + eff_timeout
+                while True:
+                    line = await self._read_shell_line(
+                        self._shell_proc,
+                        deadline=deadline,
+                        read_size=65536,
+                        timeout_msg=f"Remote Python worker timed out after {eff_timeout}s",
+                        eof_msg="Remote Python worker closed shell stream unexpectedly",
+                        raise_on_eof=True,
+                    )
+                    if line is None:
+                        continue
+                    parsed = await self._parse_rpc_line(
+                        line,
+                        source_label="remote Python worker",
+                        reset_on_error=True,
+                    )
+                    if parsed is not None:
+                        return parsed
+            except BaseException:
+                self._abort_worker_sync()
+                raise
 
         raise ExecutionError("Python worker pipe is not connected", host=self._conn.config.host)
 
@@ -823,12 +859,15 @@ class RemotePythonWorker:
             proc = self._local_proc
             self._local_proc = None
             self._close_local_proc_sync(proc, close_transport=False)
-            with contextlib.suppress(OSError, ProcessLookupError, RuntimeError):
-                await proc.wait()
             transport = getattr(proc, "_transport", None)
+            try:
+                with contextlib.suppress(OSError, ProcessLookupError, RuntimeError):
+                    await proc.wait()
+            finally:
+                if transport is not None:
+                    with contextlib.suppress(OSError, RuntimeError):
+                        transport.close()
             if transport is not None:
-                with contextlib.suppress(OSError, RuntimeError):
-                    transport.close()
                 with contextlib.suppress(RuntimeError):
                     await asyncio.sleep(0)
         if self._shell_proc is not None:
@@ -846,18 +885,22 @@ class RemotePythonWorker:
         """Корректно остановить постоянный Python-воркер и закрыть пайпы."""
         async with self._lock:
             self._invalidate_stale_loop_worker()
-            if self._local_proc is not None and self._local_proc.returncode is None:
-                with contextlib.suppress(OSError, ProcessLookupError, RuntimeError, builtins.TimeoutError):
-                    if self._local_proc.stdin is not None:
-                        self._local_proc.stdin.write(b'{"id": 0, "op": "exit"}\n')
-                        await self._local_proc.stdin.drain()
-                        self._local_proc.stdin.close()
-                    await asyncio.wait_for(self._local_proc.wait(), timeout=1.0)
-            if self._shell_proc is not None:
-                with contextlib.suppress(OSError, RuntimeError, builtins.TimeoutError, ConnectionError):
-                    self._shell_proc.stdin.write('{"id": 0, "op": "exit"}\n')
-                    await self._shell_proc.stdin.drain()
-            await self._reset_worker()
+            try:
+                if self._local_proc is not None and self._local_proc.returncode is None:
+                    with contextlib.suppress(OSError, ProcessLookupError, RuntimeError, builtins.TimeoutError):
+                        if self._local_proc.stdin is not None:
+                            self._local_proc.stdin.write(b'{"id": 0, "op": "exit"}\n')
+                            await self._local_proc.stdin.drain()
+                            self._local_proc.stdin.close()
+                        await asyncio.wait_for(self._local_proc.wait(), timeout=1.0)
+                if self._shell_proc is not None:
+                    with contextlib.suppress(OSError, RuntimeError, builtins.TimeoutError, ConnectionError):
+                        self._shell_proc.stdin.write('{"id": 0, "op": "exit"}\n')
+                        await self._shell_proc.stdin.drain()
+                await self._reset_worker()
+            except BaseException:
+                self._abort_worker_sync()
+                raise
 
 
 async def run_python(

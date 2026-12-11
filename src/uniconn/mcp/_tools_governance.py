@@ -318,9 +318,10 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             max_depth=self.policy.guardrails.max_ast_depth,
             max_pipeline_length=self.policy.guardrails.max_pipeline_length,
         )
+        effective_sudo = self._resolve_effective_sudo(sudo, parsed_ast)
         assessment = ActionRiskClassifier.classify_command(
             command,
-            sudo=sudo,
+            sudo=effective_sudo,
             is_production=is_prod,
             policy=self.policy.hitl,
             ast=parsed_ast,
@@ -333,7 +334,7 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             risk_reasons=assessment.reasons,
             command=command,
             ast=parsed_ast,
-            sudo=sudo,
+            sudo=effective_sudo,
             cwd=cwd_str,
             agent_id=str(agent_id) if agent_id else None,
             role=str(raw_role) if raw_role else None,
@@ -346,9 +347,9 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             risk_tier=assessment.risk_tier,
             risk_reasons=tuple(merged_reasons),
             command=command,
-            sudo=sudo,
+            sudo=effective_sudo,
             cwd=cwd_str,
-            parameters={"command": command, "sudo": sudo, "cwd": cwd_str or ""},
+            parameters={"command": command, "sudo": effective_sudo, "cwd": cwd_str or ""},
             agent_id=eff_agent_id,
             tenant_id=eff_tenant_id,
         )
@@ -444,9 +445,10 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             max_depth=self.policy.guardrails.max_ast_depth,
             max_pipeline_length=self.policy.guardrails.max_pipeline_length,
         )
+        effective_sudo = self._resolve_effective_sudo(sudo, parsed_ast)
         assessment = ActionRiskClassifier.classify_command(
             command,
-            sudo=sudo,
+            sudo=effective_sudo,
             is_production=is_prod,
             policy=self.policy.hitl,
             ast=parsed_ast,
@@ -459,7 +461,7 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             risk_reasons=assessment.reasons,
             command=command,
             ast=parsed_ast,
-            sudo=sudo,
+            sudo=effective_sudo,
             cwd=cwd_str,
             agent_id=agent_val,
             role=role_val,

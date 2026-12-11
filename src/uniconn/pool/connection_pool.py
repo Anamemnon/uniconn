@@ -567,11 +567,10 @@ class ConnectionPool:
             async with conn as active:
                 yield active
         except Exception as exc:
-            from ..exceptions import ConnectionError as UniconnConnectionError
-            from ..exceptions import TimeoutError as UniconnTimeoutError
+            from ..core.resilience import is_transient_connection_error
 
-            if isinstance(cb, CircuitBreaker) and isinstance(
-                exc, UniconnConnectionError | UniconnTimeoutError | OSError
+            if isinstance(cb, CircuitBreaker) and is_transient_connection_error(
+                exc, include_os_error=True
             ):
                 cb.record_failure()
             raise

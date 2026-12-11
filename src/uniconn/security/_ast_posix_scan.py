@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 
-_HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_.-]+))")
+_HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|\\([A-Za-z0-9_.-]+)|([A-Za-z0-9_.-]+))")
 
 
 def _scan_paren_inner(text: str, start: int) -> tuple[str, int]:
@@ -278,7 +278,7 @@ def extract_builtin_heredocs(command: str) -> list[str]:
         line = lines[idx]
         match = _HEREDOC_START_RE.search(line)
         if match and "<<<" not in line:
-            delim = match.group(1) or match.group(2) or match.group(3)
+            delim = next((g for g in match.groups() if g), None)
             if delim:
                 body_lines: list[str] = []
                 idx += 1

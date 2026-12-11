@@ -314,3 +314,64 @@ class TestPowerShellASTAndRiskClassifier:
 
             assessment = ActionRiskClassifier.classify_command(cmd)
             assert assessment.risk_tier == ActionRiskTier.TIER_3_FORBIDDEN
+
+
+class TestAud02Aud03InlineEvalAndHeredoc:
+    """AUD-02 и AUD-03: eval/exec/system без word-boundary бага и разбор quoted/nested heredoc."""
+
+    def test_aud02_inline_eval_exec_system_detected_and_identifier_safe(self) -> None:
+        from uniconn.security._ast_rules import _INLINE_DESTRUCTIVE_RE
+
+        for dangerous in (
+            "python3 -c \"eval('__import__(\\\"os\\\").system(\\\"id\\\")')\"",
+            "perl -e \"system('rm -rf /tmp/x')\"",
+            "python3 -c \"exec('import os; os.system(\\\"id\\\")')\"",
+        ):
+            assert _INLINE_DESTRUCTIVE_RE.search(dangerous) is not None, dangerous
+            assessment = ActionRiskClassifier.classify_command(dangerous)
+            assert assessment.risk_tier in (
+                ActionRiskTier.TIER_2_DESTRUCTIVE,
+                ActionRiskTier.TIER_3_FORBIDDEN,
+            ), dangerous
+
+        safe_cmd = "python3 -c \"def my_eval(x): return x; print(my_eval('ok'))\""
+        assert _INLINE_DESTRUCTIVE_RE.search(safe_cmd) is None
+        assert ActionRiskClassifier.classify_command(safe_cmd).risk_tier != ActionRiskTier.TIER_3_FORBIDDEN
+
+    def test_aud03_backslash_quoted_heredoc_and_nested_wrapper_expansion(self) -> None:
+        cmd = "bash <<\\EOF\nrm -rf /var/data\nEOF"
+        for backend in ("builtin", "auto"):
+            ast_obj = CommandASTParser.parse(cmd, backend=backend)
+            assert "rm" in ast_obj.executables
+            assessment = ActionRiskClassifier.classify_command(cmd)
+            assert assessment.risk_tier in (
+                ActionRiskTier.TIER_2_DESTRUCTIVE,
+                ActionRiskTier.TIER_3_FORBIDDEN,
+            )
+
+        nested_cmd = (
+            "bash <<'EOF'\n"
+            "sh -c \"rm -rf /var/data\"\n"
+            "find /tmp -exec rm {} \\;\n"
+            "EOF"
+        )
+        nested_ast = CommandASTParser.parse(nested_cmd, backend="builtin")
+        assert "rm" in nested_ast.executables
+        nested_risk = ActionRiskClassifier.classify_command(nested_cmd)
+        assert nested_risk.risk_tier in (
+            ActionRiskTier.TIER_2_DESTRUCTIVE,
+            ActionRiskTier.TIER_3_FORBIDDEN,
+        )
+
+    def test_aud03_heredoc_exceeding_max_pipeline_length_marks_complexity_exceeded(self) -> None:
+        big_heredoc = (
+            "bash <<'EOF'\n"
+            "# comment line\n"
+            "echo one\n"
+            "echo two\n"
+            "rm -rf /var/data\n"
+            "EOF"
+        )
+        ast_obj = CommandASTParser.parse(big_heredoc, max_pipeline_length=2)
+        assert ast_obj.complexity_exceeded is True
+

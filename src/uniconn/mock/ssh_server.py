@@ -10,6 +10,7 @@ from typing import Any
 import asyncssh
 
 from ..transports.replay.models import (
+    _POSIX_MARKER_TRAILER_RE,
     Cassette,
     RecordedExecInteraction,
     RecordedShellInteraction,
@@ -305,6 +306,19 @@ class MockSSHServerSession(asyncssh.SSHServerSession[Any]):
         )
         self._chan.exit(interaction.exit_code)
 
+    @staticmethod
+    def _pop_line(buffer: str) -> tuple[str, str] | None:
+        sep_n = buffer.find("\n")
+        sep_r = buffer.find("\r")
+        if sep_n == -1 and sep_r == -1:
+            return None
+        idx = sep_r if sep_n == -1 else (sep_n if sep_r == -1 else min(sep_n, sep_r))
+        line = buffer[:idx]
+        rest = buffer[idx + 1 :]
+        if rest.startswith("\n") and buffer[idx] == "\r":
+            rest = rest[1:]
+        return line, rest
+
     def data_received(self, data: str | bytes, datatype: asyncssh.DataType) -> None:
         """Обработать входящие данные в интерактивной PTY/shell или SFTP сессии."""
         if self._sftp_stream is not None:
@@ -318,20 +332,16 @@ class MockSSHServerSession(asyncssh.SSHServerSession[Any]):
             return
 
         self._line_buffer += text
-        while "\n" in self._line_buffer or "\r" in self._line_buffer:
-            sep_n = self._line_buffer.find("\n")
-            sep_r = self._line_buffer.find("\r")
-            if sep_n == -1:
-                idx = sep_r
-            elif sep_r == -1:
-                idx = sep_n
-            else:
-                idx = min(sep_n, sep_r)
-
-            line = self._line_buffer[:idx]
-            rest = self._line_buffer[idx + 1 :]
-            if rest.startswith("\n") and self._line_buffer[idx] == "\r":
-                rest = rest[1:]
+        while (popped := self._pop_line(self._line_buffer)) is not None:
+            line, rest = popped
+            if line.strip() and "__UNICONN_" not in line:
+                next_popped = self._pop_line(rest)
+                if next_popped is not None:
+                    next_line, after_next = next_popped
+                    if _POSIX_MARKER_TRAILER_RE.match(next_line.strip()):
+                        self._line_buffer = after_next
+                        self._handle_shell_line(f"{line}\n{next_line.strip()}")
+                        continue
             self._line_buffer = rest
             self._handle_shell_line(line)
 
@@ -344,11 +354,18 @@ class MockSSHServerSession(asyncssh.SSHServerSession[Any]):
             self._chan.exit(0)
             return
 
-        out_text, _code, _matched = self.matcher.resolve_shell_input(
+        trailer_m = _POSIX_MARKER_TRAILER_RE.match(stripped)
+        if trailer_m is not None:
+            last_code = getattr(self, "_last_shell_exit_code", 0)
+            self._write_out(f"\n{trailer_m.group(1)}{last_code}\n")
+            return
+
+        out_text, code, _matched = self.matcher.resolve_shell_input(
             line,
             self._shell_interaction,
             self._consumed_steps,
         )
+        self._last_shell_exit_code = code
         if out_text:
             self._write_out(out_text)
 

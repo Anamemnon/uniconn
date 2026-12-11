@@ -353,3 +353,68 @@ class TestSSHPing:
         transport = SSHTransport(ssh_config)
         await transport.connect()
         assert await transport.ping() is False
+
+
+@pytest.mark.asyncio
+async def test_aud08_ssh_connect_cancellation_and_disconnect_partial_failure() -> None:
+    """AUD-08: Отмена SSHTransport.connect закрывает туннели, а disconnect дозакрывает ресурсы при сбое SFTP."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from uniconn.config.models import ConnectionConfig
+    from uniconn.transports._ssh import SSHTransport
+
+    # 1. Отмена SSHTransport.connect закрывает уже открытые tunnel_conns
+    cfg = ConnectionConfig(transport="ssh", host="10.0.0.10", username="ops", port=22)
+    transport = SSHTransport(cfg)
+    tunnel_conn = MagicMock()
+    tunnel_conn.close = MagicMock()
+    tunnel_conn.wait_closed = AsyncMock()
+    transport._tunnel_conns.append(tunnel_conn)
+
+    connect_started = asyncio.Event()
+
+    async def _blocking_connect(**_kwargs: object) -> object:
+        connect_started.set()
+        await asyncio.sleep(5.0)
+        return MagicMock()
+
+    with patch("asyncssh.connect", AsyncMock(side_effect=_blocking_connect)):
+        task = asyncio.create_task(transport.connect())
+        await connect_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert transport.is_connected is False
+    tunnel_conn.close.assert_called_once()
+    assert transport._tunnel_conns == []
+
+    # 2. Частичный сбой при закрытии SFTP в disconnect() не мешает закрыть conn, shell и туннели
+    t2 = SSHTransport(cfg)
+    t2._connected = True
+    conn_mock = MagicMock()
+    conn_mock.close = MagicMock()
+    conn_mock.wait_closed = AsyncMock()
+    shell_mock = MagicMock()
+    shell_mock.close = MagicMock()
+    tunnel_mock = MagicMock()
+    tunnel_mock.close = MagicMock()
+    tunnel_mock.wait_closed = AsyncMock()
+
+    t2._sftp.close = AsyncMock(side_effect=RuntimeError("sftp close error"))  # type: ignore[method-assign]
+    t2._conn = conn_mock
+    t2._shell_procs.append(shell_mock)
+    t2._tunnel_conns.append(tunnel_mock)
+
+    await t2.disconnect()
+
+    assert t2.is_connected is False
+    assert t2._conn is None
+    assert len(t2._shell_procs) == 0
+    assert t2._tunnel_conns == []
+    t2._sftp.close.assert_awaited_once()
+    shell_mock.close.assert_called_once()
+    conn_mock.close.assert_called_once()
+    tunnel_mock.close.assert_called_once()
+

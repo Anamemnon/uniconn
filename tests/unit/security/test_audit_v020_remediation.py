@@ -388,3 +388,74 @@ class TestSec12NoRuntimeAssertsInLibrary:
                 if isinstance(node, ast.Assert):
                     found.append(f"{py_file.relative_to(src_root)}:{node.lineno}")
         assert found == [], f"Runtime assert statements found in src/uniconn: {found}"
+
+
+class TestAud01PrivilegeEscalationRisk:
+    """AUD-01: Классификация и AST-разбор привилегированных и standalone sudo/su-команд."""
+
+    def test_privileged_inspect_and_standalone_escalation_not_safe(self) -> None:
+        from uniconn.security._ast_models import has_privilege_escalation
+        from uniconn.security.ast_parser import CommandASTParser
+        from uniconn.security.risk import ActionRiskClassifier, ActionRiskTier
+
+        for cmd in (
+            "sudo env",
+            "sudo cat /root/.bash_history",
+            "sudo grep root /etc/passwd",
+            "sudo -i",
+            "sudo -s",
+            "su -",
+            "doas id",
+            "env FOO=1 sudo -i",
+        ):
+            ast_obj = CommandASTParser.parse(cmd)
+            assert has_privilege_escalation(ast_obj) is True, cmd
+            assessment = ActionRiskClassifier.classify_command(cmd)
+            assert assessment.risk_tier != ActionRiskTier.TIER_0_SAFE, cmd
+
+    def test_env_prefixed_sudo_interactive_preserves_sudo_args(self) -> None:
+        from uniconn.security._ast_models import has_privilege_escalation
+        from uniconn.security.ast_parser import CommandASTParser
+
+        ast_obj = CommandASTParser.parse("env FOO=1 sudo -i")
+        assert has_privilege_escalation(ast_obj) is True
+        assert any(
+            cmd.executable == "sudo" and cmd.args == ("-i",) and cmd.is_sudo
+            for cmd in ast_obj.commands
+        )
+
+    def test_su_positional_user_and_empty_command_not_bypassed(self) -> None:
+        from uniconn.security._ast_models import has_privilege_escalation
+        from uniconn.security.ast_parser import CommandASTParser
+        from uniconn.security.risk import ActionRiskClassifier, ActionRiskTier
+
+        for standalone in (
+            "su - root",
+            "su alice",
+            "su - ls",
+            "su - root -c ''",
+            "su - root -c '# only comment'",
+            "runuser -u root",
+        ):
+            for backend in ("builtin", "auto"):
+                ast_obj = CommandASTParser.parse(standalone, backend=backend)
+                assert has_privilege_escalation(ast_obj) is True, (standalone, backend)
+            risk = ActionRiskClassifier.classify_command(standalone)
+            assert risk.risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE, standalone
+
+        for nested_forbidden in (
+            "su alice /bin/sh -c 'rm -rf /'",
+            "su - root --session-command='rm -rf /'",
+        ):
+            ast_obj = CommandASTParser.parse(nested_forbidden)
+            assert "rm" in ast_obj.executables, nested_forbidden
+            assert has_privilege_escalation(ast_obj) is True, nested_forbidden
+            risk = ActionRiskClassifier.classify_command(nested_forbidden)
+            assert risk.risk_tier == ActionRiskTier.TIER_3_FORBIDDEN, nested_forbidden
+
+        runuser_ast = CommandASTParser.parse("runuser -u ops id")
+        assert "id" in runuser_ast.executables
+        assert has_privilege_escalation(runuser_ast) is True
+        assert ActionRiskClassifier.classify_command("runuser -u ops id").risk_tier != ActionRiskTier.TIER_0_SAFE
+
+
