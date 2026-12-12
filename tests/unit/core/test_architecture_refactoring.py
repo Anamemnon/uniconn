@@ -218,6 +218,21 @@ def test_event_loop_portal_and_sync_context_bridge() -> None:
             assert val == "cm-value"
             assert state == ["enter"]
         assert state == ["enter", "exit"]
+
+        class SuppressingAsyncCM:
+            async def __aenter__(self) -> str:
+                return "ok"
+
+            async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+                return exc_type is ValueError
+
+        with SyncContextBridge(portal, SuppressingAsyncCM()) as val:
+            assert val == "ok"
+            raise ValueError("suppressed")
+
+        with pytest.raises(RuntimeError, match="propagated"):
+            with SyncContextBridge(portal, SuppressingAsyncCM()):
+                raise RuntimeError("propagated")
     finally:
         portal.close()
         assert portal.closed

@@ -455,5 +455,89 @@ async def test_aud08_local_exec_cancellation_kills_subprocess_and_shell_decodes_
     await transport.disconnect()
 
 
+@pytest.mark.asyncio
+async def test_local_transport_upload_and_download_require_recurse_for_directory(tmp_path: Path) -> None:
+    """LocalTransport.upload/download требуют recurse=True для директории и отклоняют recurse=False."""
+    from uniconn.exceptions import FileTransferError
+
+    src_dir = tmp_path / "src_dir"
+    src_dir.mkdir()
+    (src_dir / "item.txt").write_text("payload", encoding="utf-8")
+    dst_dir = tmp_path / "dst_dir"
+    dl_dir = tmp_path / "dl_dir"
+
+    transport = LocalTransport(ConnectionConfig(transport="local", host="localhost"))
+    await transport.connect()
+    try:
+        with pytest.raises(FileTransferError, match="recurse=True"):
+            await transport.upload(str(src_dir), str(dst_dir))
+
+        with pytest.raises(FileTransferError, match="recurse=True"):
+            await transport.download(str(src_dir), str(dl_dir))
+
+        await transport.upload(str(src_dir), str(dst_dir), recurse=True)
+        assert (dst_dir / "item.txt").read_text(encoding="utf-8") == "payload"
+
+        await transport.download(str(dst_dir), str(dl_dir), recurse=True)
+        assert (dl_dir / "item.txt").read_text(encoding="utf-8") == "payload"
+    finally:
+        await transport.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_local_transport_posix_omits_creationflags_and_stream_cleans_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """На POSIX creationflags не передаётся; отмена stream() завершает подпроцесс через terminate_subprocess_on_abort."""
+    import sys
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    transport = LocalTransport(ConnectionConfig(transport="local", host="localhost"))
+    orig_platform = sys.platform
+    monkeypatch.setattr(sys, "platform", "linux")
+    _, _, posix_kw, _, _ = transport._prepare_subprocess_call("echo hi")
+    assert "creationflags" not in posix_kw
+    monkeypatch.setattr(sys, "platform", orig_platform)
+
+    await transport.connect()
+    fake_proc = MagicMock()
+    fake_proc.returncode = None
+    fake_proc.stdin = None
+    started = asyncio.Event()
+
+    async def _blocking_readline() -> bytes:
+        started.set()
+        await asyncio.sleep(5.0)
+        return b""
+
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.readline = AsyncMock(side_effect=_blocking_readline)
+    fake_proc.terminate = MagicMock()
+    fake_proc.kill = MagicMock()
+    fake_proc.wait = AsyncMock(return_value=0)
+    fake_proc._transport = MagicMock()
+    fake_proc._transport.close = MagicMock()
+
+    with (
+        patch("asyncio.create_subprocess_shell", AsyncMock(return_value=fake_proc)),
+        patch("asyncio.create_subprocess_exec", AsyncMock(return_value=fake_proc)),
+    ):
+        async def _consume() -> None:
+            async for _ in transport.stream("sleep 5"):
+                pass
+
+        task = asyncio.create_task(_consume())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    fake_proc.kill.assert_called_once()
+    fake_proc._transport.close.assert_called_once()
+    await transport.disconnect()
+
+
+
+
 
 

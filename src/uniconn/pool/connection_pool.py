@@ -224,6 +224,7 @@ class ConnectionPool:
         *,
         group: str | None = None,
         host: str | None = None,
+        base_dir: str | Path | None = None,
         max_concurrent: int = 10,
         retry_attempts: int = 3,
         logger: logging.Logger | None = None,
@@ -245,6 +246,7 @@ class ConnectionPool:
             group=group,
             dry_run=dry_run,
             auto_diagnostics=auto_diagnostics,
+            base_dir=base_dir,
         )
         return cls(
             conns,

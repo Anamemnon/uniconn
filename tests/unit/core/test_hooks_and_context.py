@@ -21,8 +21,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import SecretStr
 
-from uniconn import Connection, ConnectionConfig, SecretMaskingFilter
+from uniconn import Connection, ConnectionConfig, Result, SecretMaskingFilter
 from uniconn.exceptions import ExecutionError
+from uniconn.hooks import blocklist_hook
 from uniconn.transports._ssh import SSHTransport
 
 # ─── 1. Безопасность: sudo, passphrase, sensitive ───────────────────────
@@ -335,8 +336,14 @@ async def test_dry_run_mode_skips_execution_and_triggers_hooks(tmp_path: Path):
         assert raw == b""
 
     from uniconn.core.connection import format_command
+
     expected_cmd = format_command(["touch", str(marker_file)])
-    assert hook_calls == [f"before:{expected_cmd}", "after:0"]
+    assert hook_calls == [
+        f"before:{expected_cmd}",
+        "after:0",
+        "before:echo bytes",
+        "after:0",
+    ]
 
 
 # ─── 4. Файловые операции в памяти (read_file, write_file) и run_bytes ──
@@ -1041,4 +1048,64 @@ async def test_aud09_reentrant_shared_context_manager() -> None:
     assert conn.current_env == {}
     assert conn._cwd_stack == []
     assert conn._env_stack == []
+
+
+@pytest.mark.asyncio
+async def test_run_bytes_dry_run_executes_pipeline_hooks_and_returns_empty() -> None:
+    """run_bytes(..., dry_run=True) проходит через CommandPipeline (before_run/after_run/DryRun)."""
+    seen_before: list[str] = []
+    seen_after: list[Result] = []
+    conn = Connection.from_uri("local://", dry_run=True)
+    conn.add_hook("before_run", lambda cmd, _host, _kw: seen_before.append(cmd))
+    conn.add_hook("before_run", blocklist_hook(["rm -rf *"]))
+    conn.add_hook("after_run", lambda res: seen_after.append(res))
+
+    with pytest.raises(PermissionError):
+        await conn.run_bytes("rm -rf /tmp/forbidden")
+
+    out = await conn.run_bytes("echo hello")
+    assert out == b""
+    assert seen_before == ["rm -rf /tmp/forbidden", "echo hello"]
+    assert len(seen_after) == 1
+    assert seen_after[0]._dry_run is True
+
+
+@pytest.mark.asyncio
+async def test_sensitive_redacts_timeout_and_connection_errors_and_stream_sudo_nopasswd() -> None:
+    """sensitive=True маскирует TimeoutError/ConnectionError.command; sudo_nopasswd=True в stream пропускает sudo -S."""
+    from uniconn.exceptions import ConnectionError as UniconnConnectionError
+    from uniconn.exceptions import TimeoutError as UniconnTimeoutError
+
+    conn = Connection.from_uri("ssh://admin@host.example?sudo_password=stream_secret", retry_attempts=1)
+    conn._transport._connected = True
+    conn._transport._conn = MagicMock()
+    conn._transport.connect = AsyncMock()  # type: ignore[method-assign]
+    conn._transport.run = AsyncMock(
+        side_effect=UniconnTimeoutError("timed out", command="curl -H 'Bearer secret123'", host="host.example")
+    )  # type: ignore[method-assign]
+
+    with pytest.raises(UniconnTimeoutError) as exc_to:
+        await conn.run("curl -H 'Bearer secret123'", sensitive=True)
+    assert exc_to.value.command == "***REDACTED***"
+    assert "secret123" not in str(exc_to.value)
+
+    conn._transport.run = AsyncMock(
+        side_effect=UniconnConnectionError("lost", command="echo top_secret_cmd", host="host.example")
+    )  # type: ignore[method-assign]
+    with pytest.raises(UniconnConnectionError) as exc_conn:
+        await conn.run("echo top_secret_cmd", sensitive=True)
+    assert exc_conn.value.command == "***REDACTED***"
+    assert "top_secret_cmd" not in str(exc_conn.value)
+
+    stream_calls: list[tuple[object, object]] = []
+
+    async def fake_stream(cmd: object, timeout: float | None = None, **kwargs: object):
+        stream_calls.append((cmd, kwargs.get("input")))
+        yield "ok"
+
+    conn._transport.stream = fake_stream  # type: ignore[method-assign]
+    lines = [line async for line in conn.stream("tail -n 1 /var/log/syslog", sudo=True, sudo_nopasswd=True)]
+    assert lines == ["ok"]
+    assert stream_calls == [("sudo -n -- sh -c 'tail -n 1 /var/log/syslog'", None)]
+
 

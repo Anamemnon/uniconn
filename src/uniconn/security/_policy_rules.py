@@ -225,21 +225,27 @@ def rule_least_privilege_system_paths(ctx: AuthContext) -> PolicyRuleResult | No
 
     for target in targets:
         norm = normalize_target_path(target).rstrip("/") or "/"
-        for prefix in _SYSTEM_PROTECTED_PREFIXES:
-            if norm == prefix or norm.startswith(prefix + "/"):
-                return PolicyRuleResult(
-                    decision=PolicyDecision.DENY,
-                    rule_id="least_privilege_system_paths",
-                    rule_name="System Directory Least-Privilege Guard",
-                    message=(
-                        f"Role {ctx.subject.role!r} is not permitted to modify or delete protected "
-                        f"system path {target!r} (requires 'lead_sre' or 'admin')"
-                    ),
-                    remediation_hint=(
-                        "Operate within application directories (/tmp, /var/log, /opt) or escalate "
-                        "with an authorized 'lead_sre' role."
-                    ),
-                )
+        norm_lower = norm.lower()
+        is_ssh_path = (
+            norm_lower == ".ssh"
+            or norm_lower.startswith(".ssh/")
+            or "/.ssh/" in norm_lower
+            or norm_lower.endswith("/.ssh")
+        )
+        if is_ssh_path or any(norm == prefix or norm.startswith(prefix + "/") for prefix in _SYSTEM_PROTECTED_PREFIXES):
+            return PolicyRuleResult(
+                decision=PolicyDecision.DENY,
+                rule_id="least_privilege_system_paths",
+                rule_name="System Directory Least-Privilege Guard",
+                message=(
+                    f"Role {ctx.subject.role!r} is not permitted to modify or delete protected "
+                    f"system path {target!r} (requires 'lead_sre' or 'admin')"
+                ),
+                remediation_hint=(
+                    "Operate within application directories (/tmp, /var/log, /opt) or escalate "
+                    "with an authorized 'lead_sre' role."
+                ),
+            )
     return None
 
 

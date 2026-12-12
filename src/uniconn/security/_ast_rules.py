@@ -252,7 +252,7 @@ _BASE64_HERESTRING_RE = re.compile(
 _HEX_ESCAPE_RE = re.compile(r"\\x[0-9a-fA-F]{2}|\\[0-7]{3}")
 _ANSI_C_QUOTE_RE = re.compile(r"\$'([^']*)'")
 _VAR_CONCAT_EXEC_RE = re.compile(r"^(?:\$\{?[A-Za-z_]\w*\}?){2,}$|^\$\{?[A-Za-z_]\w*\}?$")
-_GLOB_OBFUSCATED_BIN_RE = re.compile(r"^/(?:usr/)?(?:s?bin)/.*[?*\[\]].*$")
+_GLOB_OBFUSCATED_BIN_RE = re.compile(r"(?:[?*]|\[[^\]\s]+\])")
 _INLINE_DESTRUCTIVE_RE = re.compile(
     r"\b(?:"
     r"(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|system|popen|exec\w*|spawn\w*)"

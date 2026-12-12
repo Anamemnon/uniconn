@@ -115,12 +115,15 @@ class TempDirContext:
         prefix: str = "uniconn_",
         suffix: str = "",
         dir: str | os.PathLike[str] | None = None,
+        *,
+        dry_run: bool | None = None,
     ) -> None:
         """Инициализировать контекстный менеджер временной директории."""
         self._conn = conn
         self._prefix = prefix
         self._suffix = suffix
         self._dir = os.fspath(dir) if dir is not None else None
+        self._dry_run = dry_run
         self._path: str | None = None
 
     async def __aenter__(self) -> str:
@@ -129,13 +132,14 @@ class TempDirContext:
             prefix=self._prefix,
             suffix=self._suffix,
             dir=self._dir,
+            dry_run=self._dry_run,
         )
         return self._path
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Удалить временную директорию на хосте."""
         if self._path:
-            await self._conn._remove_temp_dir(self._path)
+            await self._conn._remove_temp_dir(self._path, dry_run=self._dry_run)
             self._path = None
 
 

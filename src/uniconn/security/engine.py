@@ -225,12 +225,15 @@ class EmbeddedPolicyEngine:
 def create_policy_engine(config: PolicyGuardrailConfig | None = None) -> EmbeddedPolicyEngine | OPAPolicyEngine:
     """Создать экземпляр движка политик по объекту ``PolicyGuardrailConfig``."""
     cfg = config or PolicyGuardrailConfig()
+    engine_kind = cfg.engine.strip().lower()
     embedded = EmbeddedPolicyEngine(
         preset=cfg.preset,
         rules_path=cfg.rules_path or cfg.policy_file,
         cache_ttl_seconds=cfg.cache_ttl_seconds,
     )
-    if cfg.engine.strip().lower() == "opa" and cfg.opa_url:
+    if engine_kind == "opa":
+        if not (cfg.opa_url and cfg.opa_url.strip()):
+            raise ConfigurationError("PolicyGuardrailConfig.engine='opa' requires a non-empty 'opa_url'")
         return OPAPolicyEngine(
             opa_url=cfg.opa_url,
             timeout_seconds=cfg.opa_timeout_seconds,
@@ -240,6 +243,8 @@ def create_policy_engine(config: PolicyGuardrailConfig | None = None) -> Embedde
             cache_ttl_seconds=cfg.cache_ttl_seconds,
             fallback_embedded=embedded,
         )
+    if engine_kind and engine_kind != "embedded":
+        raise ConfigurationError(f"Unsupported policy engine: {cfg.engine!r}")
     return embedded
 
 
@@ -327,7 +332,11 @@ class PolicyGuardrailMiddleware:
         """Разобрать AST команды, проверить политику безопасности и при необходимости вызвать HITL."""
         from ..core.pipeline import _ACTIVE_DIAGNOSTIC_PROBE
 
-        if not self._config.enabled or request.dry_run or _ACTIVE_DIAGNOSTIC_PROBE.get():
+        if (
+            not self._config.enabled
+            or (request.dry_run and not self._config.evaluate_dry_run)
+            or _ACTIVE_DIAGNOSTIC_PROBE.get()
+        ):
             return await call_next(request)
 
         from .risk import ActionRiskClassifier, ActionRiskTier

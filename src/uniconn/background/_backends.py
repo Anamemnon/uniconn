@@ -690,16 +690,49 @@ def is_windows_background_conn(conn: Connection) -> bool:
     t_name = getattr(conn, "transport_name", None)
     if isinstance(t_name, str) and t_name in ("winrm", "wsman"):
         return True
-    cfg = getattr(conn, "config", None)
-    cfg_t = getattr(cfg, "transport", None)
-    if isinstance(cfg_t, str) and cfg_t in ("winrm", "wsman"):
-        return True
-    opts = getattr(cfg, "options", None)
-    if isinstance(opts, dict):
-        os_fam = opts.get("os_family")
-        if isinstance(os_fam, str) and os_fam.strip().lower() == "windows":
+    for cfg in (
+        getattr(conn, "config", None),
+        getattr(getattr(conn, "_transport", None), "config", None),
+    ):
+        cfg_t = getattr(cfg, "transport", None)
+        if isinstance(cfg_t, str) and cfg_t in ("winrm", "wsman"):
             return True
+        opts = getattr(cfg, "options", None)
+        if isinstance(opts, dict):
+            os_fam = opts.get("os_family")
+            if isinstance(os_fam, str) and os_fam.strip().lower() == "windows":
+                return True
     return False
+
+
+async def create_private_posix_runtime_dir(
+    conn: Connection,
+    raw_identifier: str,
+    *,
+    error_cls: type[Exception] = RuntimeError,
+    error_prefix: str = "Failed to create private runtime directory",
+) -> str:
+    """Создать приватную директорию ``0700`` (``$XDG_RUNTIME_DIR`` или ``mktemp -d``) без /tmp-fallback."""
+    safe_name = "".join(
+        ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in raw_identifier
+    )
+    cmd = (
+        "umask 077; "
+        'if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] '
+        '&& [ -O "$XDG_RUNTIME_DIR" ] && [ ! -L "$XDG_RUNTIME_DIR" ]; then '
+        f'd="$XDG_RUNTIME_DIR/uniconn_{safe_name}"; '
+        'if [ -L "$d" ]; then exit 1; fi; '
+        'mkdir -p -m 0700 "$d" && chmod 0700 "$d" && printf "%s" "$d"; '
+        "else "
+        f'mktemp -d "${{TMPDIR:-/tmp}}/uniconn_{safe_name}_XXXXXX"; '
+        "fi"
+    )
+    res = await conn.run(cmd, raise_on_error=False)
+    resolved = res.stdout.strip().splitlines()[-1].strip() if res.ok and res.stdout.strip() else ""
+    if not res.ok or not resolved:
+        detail = res.stderr.strip() or "empty path returned"
+        raise error_cls(f"{error_prefix}: {detail}")
+    return resolved
 
 
 _is_windows_remote_conn = is_windows_background_conn
@@ -748,6 +781,7 @@ __all__ = [
     "ScreenBackend",
     "TmuxBackend",
     "WindowsJobBackend",
+    "create_private_posix_runtime_dir",
     "get_backend_by_name",
     "resolve_backend",
 ]

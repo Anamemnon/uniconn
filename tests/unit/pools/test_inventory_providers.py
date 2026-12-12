@@ -473,3 +473,34 @@ class TestMCPHostRegistryDynamicProvider:
         escape_reg = await MCPHostRegistry.from_provider(escape_inv, base_dir=secrets_dir)
         with pytest.raises(ConfigurationError, match="escapes allowed base_dir"):
             escape_reg.for_tenant("acme").create_connection("bad-node")
+
+        # Connection.from_file / from_inventory / ConnectionPool.from_file / SyncConnectionPool.from_file
+        from uniconn import Connection
+
+        upper_inv = tmp_path / "UPPER.YAML"
+        upper_inv.write_text(
+            "hosts:\n"
+            "  ok-node:\n"
+            "    uri: ssh://deploy:file://allowed.pw@10.0.0.1\n",
+            encoding="utf-8",
+        )
+        c_file = Connection.from_file(upper_inv, base_dir=secrets_dir, rate_limit=5.0, circuit_breaker=True)[0]
+        assert c_file.config.password is not None
+        assert c_file.config.password.get_secret_value() == "ok_secret"
+        assert c_file.rate_limiter is not None
+        assert c_file.circuit_breaker is not None
+
+        c_inv = Connection.from_inventory(upper_inv, host="ok-node", base_dir=secrets_dir, rate_limit=2.0)
+        assert c_inv.config.password is not None
+        assert c_inv.config.password.get_secret_value() == "ok_secret"
+        assert c_inv.rate_limiter is not None
+
+        pool_file = ConnectionPool.from_file(upper_inv, base_dir=secrets_dir)
+        assert pool_file.targets[0].config.password.get_secret_value() == "ok_secret"  # type: ignore[union-attr]
+
+        sync_pool_file = SyncConnectionPool.from_file(upper_inv, base_dir=secrets_dir)
+        try:
+            assert sync_pool_file._async_pool.targets[0].config.password.get_secret_value() == "ok_secret"  # type: ignore[union-attr]
+        finally:
+            sync_pool_file.close()
+

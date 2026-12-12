@@ -30,6 +30,7 @@ from urllib.parse import ParseResult, parse_qs, quote, unquote, urlparse
 
 from .._utils import parse_bool
 from ..exceptions import ConfigurationError
+from .models import _is_secret_option_key
 
 if TYPE_CHECKING:
     from .models import ConnectionConfig
@@ -114,8 +115,11 @@ class URIParser:
 
         from .models import _RESOLVE_SECRETS_VAR, _SECRET_BASE_DIR_VAR
 
-        normalized_uri = cls._normalize_inline_secret_in_userinfo(uri)
-        parsed = urlparse(normalized_uri)
+        try:
+            normalized_uri = cls._normalize_inline_secret_in_userinfo(uri)
+            parsed = urlparse(normalized_uri)
+        except ValueError as exc:
+            raise ConfigurationError(f"Некорректный URI: {uri}") from exc
 
         if not parsed.scheme:
             raise ConfigurationError(
@@ -473,7 +477,8 @@ class URIParser:
         options: dict[str, Any] = {}
 
         for key, values in parsed.items():
-            options[key] = cls._convert_type(values[-1])
+            raw_val = values[-1]
+            options[key] = raw_val if _is_secret_option_key(key) else cls._convert_type(raw_val)
 
         return options
 
@@ -580,7 +585,7 @@ class URIParser:
                 auth = f"{quote(username, safe='@!')}@"
             port_str = f":{port}" if port else ""
             vmid_suffix = f"/{vmid}" if vmid is not None else ""
-            uri = f"pve://{auth}{host or ''}{port_str}{vmid_suffix}"
+            uri = f"pve://{auth}{_format_uri_host(host)}{port_str}{vmid_suffix}"
             if opts:
                 uri = f"{uri}?{cls._build_query_string(opts)}"
             return uri
@@ -602,7 +607,7 @@ class URIParser:
 
         port_str = f":{port}" if port else ""
 
-        uri = f"{transport}://{auth}{host or ''}{port_str}{path_suffix}"
+        uri = f"{transport}://{auth}{_format_uri_host(host)}{port_str}{path_suffix}"
 
         if opts:
             uri = f"{uri}?{cls._build_query_string(opts)}"

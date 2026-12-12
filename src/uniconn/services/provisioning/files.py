@@ -510,7 +510,7 @@ async def _ensure_file_absent(
             dry_run=False,
         )
     else:
-        await svc._conn.files.remove_file(path_str)
+        await svc._conn.files.remove_file(path_str, dry_run=is_dry_run)
 
     return EnsureResult(
         target=path_str,
@@ -771,20 +771,15 @@ async def _ensure_file_present(
 
     if content_changed:
         write_payload: str | bytes = content if content is not None else ""
-        if sudo and svc._conn.transport_name != "local":
-            async with svc._conn.temp_dir(prefix="uniconn_stage_") as stage_dir:
-                staged = f"{stage_dir.rstrip('/')}/staged"
-                await svc._conn.files.write_file(staged, write_payload, mode=parsed_mode, encoding=encoding)
-                await svc._conn.run(
-                    f"mv -f {shlex.quote(staged)} {shlex.quote(path_str)}",
-                    sudo=True,
-                    raise_on_error=True,
-                    dry_run=False,
-                )
-        else:
-            await svc._conn.files.write_file(
-                path_str, write_payload, mode=parsed_mode, encoding=encoding, atomic=atomic
-            )
+        await svc._conn.files.write_file(
+            path_str,
+            write_payload,
+            mode=parsed_mode,
+            encoding=encoding,
+            atomic=atomic,
+            sudo=sudo and svc._conn.transport_name != "local",
+            dry_run=is_dry_run,
+        )
 
     if mode_changed and parsed_mode is not None:
         if sudo and svc._conn.transport_name != "local":
@@ -795,7 +790,7 @@ async def _ensure_file_present(
                 dry_run=False,
             )
         else:
-            await svc._conn.files.chmod(path_str, parsed_mode)
+            await svc._conn.files.chmod(path_str, parsed_mode, dry_run=is_dry_run)
 
     if owner_changed:
         await svc._apply_owner_group(path_str, owner=owner, group=group, sudo=sudo)
@@ -1012,7 +1007,9 @@ async def ensure_directory(
                 dry_run=False,
             )
         else:
-            await svc._conn.files.mkdir(path_str, parents=True, exist_ok=True, mode=parsed_mode)
+            await svc._conn.files.mkdir(
+                path_str, parents=True, exist_ok=True, mode=parsed_mode, dry_run=is_dry_run
+            )
 
     if mode_changed and parsed_mode is not None:
         if (sudo and svc._conn.transport_name != "local") or recurse:
@@ -1024,7 +1021,7 @@ async def ensure_directory(
                 dry_run=False,
             )
         else:
-            await svc._conn.files.chmod(path_str, parsed_mode)
+            await svc._conn.files.chmod(path_str, parsed_mode, dry_run=is_dry_run)
 
     if owner_changed:
         await svc._apply_owner_group(

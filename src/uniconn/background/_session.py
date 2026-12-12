@@ -11,6 +11,7 @@ from ._backends import (
     BackgroundBackendStrategy,
     BackgroundBackendType,
     WindowsJobBackend,
+    create_private_posix_runtime_dir,
     is_windows_background_conn,
     resolve_backend,
 )
@@ -82,27 +83,12 @@ class BackgroundSession:
         cur = self._artifact_dir()
         if cur != "/tmp":
             return cur
-        safe_sid = "".join(
-            ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in self._session_id
+        self._runtime_dir = await create_private_posix_runtime_dir(
+            self._connection,
+            self._session_id,
+            error_cls=BackgroundBackendError,
+            error_prefix=f"Не удалось создать приватную директорию артефактов для {self._session_id!r}",
         )
-        cmd = (
-            "umask 077; "
-            'if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] '
-            '&& [ -O "$XDG_RUNTIME_DIR" ] && [ ! -L "$XDG_RUNTIME_DIR" ]; then '
-            f'd="$XDG_RUNTIME_DIR/uniconn_{safe_sid}"; '
-            'if [ -L "$d" ]; then exit 1; fi; '
-            'mkdir -p -m 0700 "$d" && chmod 0700 "$d" && printf "%s" "$d"; '
-            "else "
-            f'mktemp -d "${{TMPDIR:-/tmp}}/uniconn_{safe_sid}_XXXXXX"; '
-            "fi"
-        )
-        res = await self._connection.run(cmd, raise_on_error=False)
-        if not res.ok:
-            raise BackgroundBackendError(
-                f"Не удалось создать приватную директорию артефактов для {self._session_id!r}: {res.stderr.strip()}"
-            )
-        resolved = res.stdout.strip().splitlines()[-1].strip() if res.stdout.strip() else ""
-        self._runtime_dir = resolved or f"/tmp/uniconn_{safe_sid}"
         return self._runtime_dir
 
     def _join_artifact(self, filename: str) -> str:

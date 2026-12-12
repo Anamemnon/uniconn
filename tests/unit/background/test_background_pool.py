@@ -46,10 +46,23 @@ def default_handler(command: str, **kwargs) -> Result:
 
 def make_pool(handler=default_handler, **kwargs) -> BackgroundPool:
     """BackgroundPool с подменённым подключением."""
-    conn = make_connection(handler)
+    import inspect
+
+    pool_ref: list[BackgroundPool] = []
+
+    async def _wrapped(command: str, **kw) -> Result:
+        res = handler(command, **kw)
+        if inspect.isawaitable(res):
+            res = await res
+        if str(command).startswith("umask 077;") and res.ok and not res.stdout.strip() and pool_ref:
+            return make_result(f"/tmp/uniconn_{pool_ref[0].pool_id}\n", command=command)
+        return res
+
+    conn = make_connection(_wrapped)
     with patch("uniconn.background._pool.Connection") as mock_cls:
         mock_cls.from_uri.return_value = conn
         pool = BackgroundPool("ssh://user@host", **kwargs)
+    pool_ref.append(pool)
     pool._connection = conn
     return pool
 
@@ -395,3 +408,26 @@ class TestCleanup:
         assert pool.sessions == {}
         conn.close.assert_awaited_once()
         assert pool._cleanup_manager._installed is False
+
+    async def test_cleanup_closes_connection_and_uninstalls_hooks_on_rm_failure(self):
+        """Даже при сбое rm -f BackgroundPool.cleanup() закрывает conn и снимает хуки."""
+        pool = make_pool()
+        conn = pool._connection
+        await pool.start("cmd", name="c1")
+
+        orig_run = conn.run
+
+        async def _fail_rm(command: str, **kwargs):
+            if str(command).startswith("rm -f"):
+                raise RuntimeError("rm failed")
+            return await orig_run(command, **kwargs)
+
+        conn.run = AsyncMock(side_effect=_fail_rm)
+        with pytest.raises(RuntimeError, match="rm failed"):
+            await pool.cleanup()
+
+        conn.close.assert_awaited_once()
+        assert pool._connection is None
+        assert pool._collector is None
+        assert pool._cleanup_manager._installed is False
+

@@ -230,9 +230,27 @@ class OPAPolicyEngine:
             if str(r_str) not in reasons:
                 reasons.append(str(r_str))
 
+        has_allow = "allow" in reg_res and reg_res.get("allow") is not None
+        raw_allow = reg_res.get("allow")
+        allow_is_bool = isinstance(raw_allow, bool)
+        explicit_allow_true = has_allow and allow_is_bool and raw_allow is True
+        explicit_allow_false = has_allow and (not allow_is_bool or raw_allow is False)
+
+        has_req_appr = "require_approval" in reg_res and reg_res.get("require_approval") is not None
+        raw_req_appr = reg_res.get("require_approval")
+        req_appr_is_bool = isinstance(raw_req_appr, bool)
+        req_appr_flag = has_req_appr and req_appr_is_bool and raw_req_appr is True
+
         explicit_dec_str = str(reg_res.get("decision") or "").strip().upper()
-        req_appr = bool(reg_res.get("require_approval", False)) or explicit_dec_str == "REQUIRE_APPROVAL"
-        allow_flag = bool(reg_res.get("allow", False)) or explicit_dec_str == "ALLOW"
+        invalid_decision = bool(explicit_dec_str and explicit_dec_str not in ("ALLOW", "DENY", "REQUIRE_APPROVAL"))
+        invalid_types = (has_allow and not allow_is_bool) or (has_req_appr and not req_appr_is_bool)
+        contradiction = (
+            (explicit_allow_false and explicit_dec_str == "ALLOW")
+            or (explicit_allow_true and explicit_dec_str == "DENY")
+            or (req_appr_flag and explicit_dec_str == "ALLOW")
+        )
+        req_appr = req_appr_flag or explicit_dec_str == "REQUIRE_APPROVAL"
+        allow_flag = explicit_allow_true or (explicit_dec_str == "ALLOW" and not explicit_allow_false)
 
         for idx, item in enumerate(deny_items):
             if isinstance(item, Mapping):
@@ -255,8 +273,14 @@ class OPAPolicyEngine:
             if v.message not in reasons:
                 reasons.append(v.message)
 
-        if violations or explicit_dec_str == "DENY":
+        if invalid_decision or invalid_types or contradiction or violations or explicit_dec_str == "DENY":
             decision = PolicyDecision.DENY
+            if invalid_decision:
+                reasons.append(f"Invalid OPA decision value: {explicit_dec_str!r}")
+            if invalid_types:
+                reasons.append("OPA response contains non-boolean 'allow' or 'require_approval' field")
+            if contradiction:
+                reasons.append("Conflicting OPA decision fields (fail-closed DENY)")
             if not violations:
                 msg = reasons[0] if reasons else "Denied by OPA Rego policy"
                 violations.append(

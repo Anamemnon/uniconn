@@ -319,6 +319,7 @@ class PolicyGuardrailConfig(BaseModel):
     maintenance_window_active: bool | None = None
     default_agent_id: str = "uniconn-agent"
     default_role: str = "agent"
+    evaluate_dry_run: bool = True
     max_ast_depth: int = Field(default=6, ge=1)
     max_pipeline_length: int = Field(default=64, ge=1)
 

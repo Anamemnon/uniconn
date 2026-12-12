@@ -443,6 +443,8 @@ class DirectorySynchronizer:
 
             kept_dirs: list[str] = []
             for d in dirs:
+                if (Path(root) / d).is_symlink():
+                    continue
                 d_rel = f"{rel_dir}/{d}" if rel_dir else d
                 if not self.is_excluded(d_rel, d, patterns, compiled_exclude):
                     kept_dirs.append(d)
@@ -450,10 +452,12 @@ class DirectorySynchronizer:
             dirs[:] = kept_dirs
 
             for fname in files:
+                full_local = Path(root) / fname
+                if full_local.is_symlink():
+                    continue
                 f_rel = f"{rel_dir}/{fname}" if rel_dir else fname
                 if self.is_excluded(f_rel, fname, patterns, compiled_exclude):
                     continue
-                full_local = Path(root) / fname
                 st = full_local.stat()
                 local_files[f_rel] = (
                     full_local,

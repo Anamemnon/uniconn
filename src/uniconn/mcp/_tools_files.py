@@ -380,7 +380,7 @@ class MCPFileToolsMixin(MCPServerGatesMixin):
             return None
         if st.get("is_dir"):
             raise IsADirectoryError(f"Path {path!r} is a directory, not a regular file")
-        if not st.get("is_file", True) and not st.get("is_symlink", False):
+        if st.get("is_symlink", False) or not st.get("is_file", True):
             raise PermissionError(forbid_msg)
         raw_sz = st.get("size")
         if isinstance(raw_sz, int) and not isinstance(raw_sz, bool) and raw_sz >= 0:

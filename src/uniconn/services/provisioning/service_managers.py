@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
 
 from ...result import EnsureResult
+from ._plan import can_inspect_in_dry_run
 
 if TYPE_CHECKING:
     from .facade import StateManagementService
@@ -269,7 +270,7 @@ async def ensure_service(
         )
 
     is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
-    if svc._conn.dry_run:
+    if is_dry_run and not can_inspect_in_dry_run(svc._conn):
         return EnsureResult(
             target=service,
             state=state,
@@ -323,7 +324,7 @@ async def ensure_service(
             dry_run=True,
         )
 
-    act_res = await svc._conn.run(" && ".join(commands_to_run), sudo=sudo, raise_on_error=False)
+    act_res = await svc._conn.run(" && ".join(commands_to_run), sudo=sudo, raise_on_error=False, dry_run=is_dry_run)
     return EnsureResult(
         target=service,
         state=state,

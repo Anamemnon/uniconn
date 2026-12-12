@@ -25,7 +25,8 @@ from tenacity import (
 )
 
 from .._logging import log_context, log_event
-from ..exceptions import AuthenticationError, ConnectionError, ExecutionError, TimeoutError
+from .._utils import parse_bool
+from ..exceptions import AuthenticationError, ConnectionError, ExecutionError, TimeoutError, UniconnError
 from ..result import DiagnosticSummary, Result
 from .auto_diagnostics import (
     DiagnosticStrategy,
@@ -481,8 +482,12 @@ class SudoMiddleware:
         has_pwd = self._has_sudo_password(request)
         cache = _get_sudo_nopasswd_cache(self._conn)
         cached = cache.get(request.sudo_user)
+        sudo_nopasswd_opt = request.transport_kwargs.pop("sudo_nopasswd", None)
+        if sudo_nopasswd_opt is None:
+            sudo_nopasswd_opt = self._conn.config.options.get("sudo_nopasswd")
+        force_nopasswd = parse_bool(sudo_nopasswd_opt, default=False)
 
-        if not has_pwd or cached is True:
+        if not has_pwd or cached is True or force_nopasswd:
             self._apply_prepared_sudo(request, nopasswd=True)
             return await call_next(request)
 
@@ -644,10 +649,12 @@ class ObservabilityMiddleware:
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
-                if request.sensitive and isinstance(exc, ExecutionError):
+                if request.sensitive and isinstance(exc, UniconnError):
                     exc.command = "***REDACTED***"
-                    exc.stdout = "***REDACTED***"
-                    exc.stderr = "***REDACTED***"
+                    if isinstance(exc, ExecutionError) or exc.stdout is not None:
+                        exc.stdout = "***REDACTED***"
+                    if isinstance(exc, ExecutionError) or exc.stderr is not None:
+                        exc.stderr = "***REDACTED***"
                     exc.diagnostic = None
                 log_event(
                     self._conn.logger,

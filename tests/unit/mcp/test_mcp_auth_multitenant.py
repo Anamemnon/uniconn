@@ -1375,3 +1375,45 @@ async def test_mtls_intermediate_chain_and_strict_x509_extensions() -> None:
         validator.validate_scope({"client_cert_der": ca_as_leaf_der}, {})
 
 
+@pytest.mark.asyncio
+async def test_mtls_direct_without_ca_fails_closed_and_agent_id_source_strict() -> None:
+    """Прямой mTLS без CA отклоняется (401), а agent_id_source не откатывается к CN при отсутствии поля."""
+    from uniconn.mcp._auth_mtls import MCPAuthError, MTLSClientCertValidator
+
+    _, _, ca_pem, der_bytes, _, _ = _make_ca_and_client_cert(
+        cn="fallback-cn",
+        ou="sre",
+        org="acme",
+        spiffe_uri=None,
+    )
+
+    no_ca_direct = MTLSClientCertValidator(
+        MTLSConfig(role_source="ou", tenant_source="o", agent_id_source="cn")
+    )
+    with pytest.raises(MCPAuthError, match="requires a configured CA"):
+        no_ca_direct.validate_scope({"client_cert_der": der_bytes}, {})
+
+    unverified_ok = MTLSClientCertValidator(
+        MTLSConfig(
+            role_source="ou",
+            tenant_source="o",
+            agent_id_source="cn",
+            verify_direct_cert_chain=False,
+        )
+    )
+    ident_unverified = unverified_ok.validate_scope({"client_cert_der": der_bytes}, {})
+    assert ident_unverified.agent_id == "fallback-cn"
+
+    strict_spiffe = MTLSClientCertValidator(
+        MTLSConfig(
+            ca_cert_pem=ca_pem,
+            role_source="ou",
+            tenant_source="o",
+            agent_id_source="spiffe_sa",
+        )
+    )
+    with pytest.raises(MCPAuthError, match="agent_id_source='spiffe_sa'"):
+        strict_spiffe.validate_scope({"client_cert_der": der_bytes}, {})
+
+
+

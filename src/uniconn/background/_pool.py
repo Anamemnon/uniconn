@@ -530,18 +530,24 @@ class BackgroundPool:
 
     async def cleanup(self) -> None:
         """Остановить все сессии и удалить артефакты пула на сервере."""
-        await self.stop_all(graceful=True)
-        if self._connection is not None:
-            q_sentinel = shlex.quote(self._cleanup_manager.sentinel_path)
-            q_cleanup = shlex.quote(self._cleanup_manager.cleanup_script_path)
-            rt_dir = self._cleanup_manager.runtime_dir
-            rmdir_part = (
-                f" && rmdir {shlex.quote(rt_dir)} 2>/dev/null || true"
-                if rt_dir and rt_dir != "/tmp"
-                else ""
-            )
-            await self._connection.run(f"rm -f {q_sentinel} {q_cleanup}{rmdir_part}")
-            await self._connection.close()
+        try:
+            await self.stop_all(graceful=True)
+            if self._connection is not None:
+                q_sentinel = shlex.quote(self._cleanup_manager.sentinel_path)
+                q_cleanup = shlex.quote(self._cleanup_manager.cleanup_script_path)
+                rt_dir = self._cleanup_manager.runtime_dir
+                rmdir_part = (
+                    f" && rmdir {shlex.quote(rt_dir)} 2>/dev/null || true"
+                    if rt_dir and rt_dir != "/tmp"
+                    else ""
+                )
+                await self._connection.run(f"rm -f {q_sentinel} {q_cleanup}{rmdir_part}")
+        finally:
+            conn = self._connection
             self._connection = None
             self._collector = None
-        self._cleanup_manager.uninstall()
+            try:
+                if conn is not None:
+                    await conn.close()
+            finally:
+                self._cleanup_manager.uninstall()

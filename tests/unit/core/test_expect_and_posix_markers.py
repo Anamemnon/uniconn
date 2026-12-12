@@ -520,3 +520,39 @@ class TestCLIAndDashboardV070:
         with pytest.raises(SystemExit) as exc_exp:
             cli.main()
         assert exc_exp.value.code == 0
+
+    @pytest.mark.asyncio
+    async def test_template_auto_engine_no_silent_fallback_and_portable_temp_suffix(self) -> None:
+        """engine='auto' не возвращает сырой Jinja2 при отсутствии jinja2; mktemp поддерживает суффикс без XXXXXX."""
+        from typing import Any
+
+        from uniconn.exceptions import OptionalDependencyError
+        from uniconn.services.templates import TemplateEngine
+
+        with patch.dict("sys.modules", {"jinja2": None}):
+            with pytest.raises(OptionalDependencyError, match=r"uniconn\[templates\]"):
+                TemplateEngine.render("host={{ host }}", {"host": "n1"}, engine="auto")
+
+        ssh_conn = Connection.from_uri("ssh://ops@host.example")
+        ssh_conn._transport._connected = True
+        calls: list[Any] = []
+
+        async def fake_run(cmd: Any, **kwargs: Any) -> Any:
+            from uniconn import Result
+
+            calls.append(cmd)
+            return Result(exit_code=0, stdout="/tmp/uniconn_abc.d\n", stderr="", duration=0.01, command=str(cmd))
+
+        ssh_conn.run = AsyncMock(side_effect=fake_run)  # type: ignore[method-assign]
+        res_plain = await ssh_conn._create_temp_dir(prefix="u_", suffix="")
+        assert res_plain == "/tmp/uniconn_abc.d"
+        assert calls[-1] == ["mktemp", "-d", "/tmp/u_XXXXXX"]
+
+        res_suf = await ssh_conn._create_temp_dir(prefix="u_", suffix=".d")
+        assert res_suf == "/tmp/uniconn_abc.d"
+        assert isinstance(calls[-1], str) and "mktemp -d /tmp/u_XXXXXX" in calls[-1] and 'out="${d}".d' in calls[-1]
+
+        res_spaced = await ssh_conn._create_temp_dir(prefix="u_", suffix=" .tmp")
+        assert res_spaced == "/tmp/uniconn_abc.d"
+        assert isinstance(calls[-1], str) and "' .tmp'" in calls[-1]
+

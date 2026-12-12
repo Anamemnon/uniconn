@@ -155,8 +155,9 @@ class InventoryLoader:
 
         filepath = Path(path)
         content = filepath.read_text(encoding="utf-8")
+        suffix = filepath.suffix.lower()
 
-        if filepath.suffix in (".yaml", ".yml"):
+        if suffix in (".yaml", ".yml"):
             try:
                 import yaml
 
@@ -164,9 +165,9 @@ class InventoryLoader:
                 raw_data = yaml.load(content, Loader=loader_cls)
             except ImportError:
                 raise ImportError("PyYAML not installed. Run: pip install pyyaml") from None
-        elif filepath.suffix == ".json":
+        elif suffix == ".json":
             raw_data = json.loads(content)
-        elif filepath.suffix == ".toml":
+        elif suffix == ".toml":
             import tomllib
 
             raw_data = tomllib.loads(content)

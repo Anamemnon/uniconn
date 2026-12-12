@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..exceptions import ConnectionError, ExecutionError, TimeoutError
+from ..exceptions import ConnectionError, ExecutionError, FileTransferError, TimeoutError
 from ..result import Result
 from .base import (
     BaseTransport,
@@ -459,7 +459,6 @@ class LocalTransport(BaseTransport):
         elif isinstance(input_data, bytes):
             stdin_bytes = input_data
 
-        creation_flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         proc_kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
             "stderr": (
@@ -469,8 +468,9 @@ class LocalTransport(BaseTransport):
             ),
             "env": final_env,
             "cwd": kwargs.get("cwd"),
-            "creationflags": creation_flags,
         }
+        if sys.platform == "win32":
+            proc_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         if stdin_bytes is not None:
             proc_kwargs["stdin"] = asyncio.subprocess.PIPE
 
@@ -638,15 +638,32 @@ class LocalTransport(BaseTransport):
         }
 
     @staticmethod
-    def _upload_sync(local_path: str, remote_path: str, need_total: bool) -> int | None:
+    def _upload_sync(
+        local_path: str,
+        remote_path: str,
+        need_total: bool,
+        *,
+        recurse: bool = False,
+    ) -> int | None:
         import shutil
 
         src = Path(local_path)
         dst = Path(remote_path)
         if src.is_dir():
-            shutil.copytree(src, dst, dirs_exist_ok=True)
+            if not recurse:
+                raise FileTransferError(
+                    f"Source path {local_path!r} is a directory; pass recurse=True to copy directories",
+                    host="localhost",
+                )
+            shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=True)
             if need_total:
-                return int(sum(p.stat().st_size for p in src.rglob("*") if p.is_file()))
+                return int(
+                    sum(
+                        p.stat().st_size
+                        for p in src.rglob("*")
+                        if not p.is_symlink() and p.is_file()
+                    )
+                )
             return None
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
@@ -763,6 +780,7 @@ class LocalTransport(BaseTransport):
         self,
         local_path: str,
         remote_path: str,
+        recurse: bool = False,
         **kwargs: Any,
     ) -> None:
         """Скопировать локальный файл или директорию."""
@@ -770,7 +788,11 @@ class LocalTransport(BaseTransport):
         need_total = callable(progress_callback)
         try:
             total = await asyncio.to_thread(
-                self._upload_sync, local_path, remote_path, need_total
+                self._upload_sync,
+                local_path,
+                remote_path,
+                need_total,
+                recurse=recurse,
             )
             if callable(progress_callback) and total is not None:
                 progress_callback(total, total)
@@ -784,10 +806,11 @@ class LocalTransport(BaseTransport):
         self,
         remote_path: str,
         local_path: str,
+        recurse: bool = False,
         **kwargs: Any,
     ) -> None:
         """Скопировать локальный файл или директорию в назначение."""
-        await self.upload(remote_path, local_path, **kwargs)
+        await self.upload(remote_path, local_path, recurse=recurse, **kwargs)
 
     async def open_shell(
         self,
@@ -869,11 +892,7 @@ class LocalTransport(BaseTransport):
             else:
                 await proc.wait()
         except builtins.TimeoutError as exc:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    await proc.wait()
+            await terminate_subprocess_on_abort(proc, close_transport=False)
             raise TimeoutError(
                 f"Local stream timed out after {timeout}s",
                 command=raw_cmd_str,
@@ -881,14 +900,6 @@ class LocalTransport(BaseTransport):
             ) from exc
         finally:
             if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.terminate()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
-                except builtins.TimeoutError:
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        proc.kill()
-                    with contextlib.suppress(Exception):
-                        await proc.wait()
+                await terminate_subprocess_on_abort(proc, close_transport=False)
             await self._close_process_transport(proc)
 

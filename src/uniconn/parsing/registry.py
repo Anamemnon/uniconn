@@ -142,7 +142,7 @@ class ParsingRegistry:
         if callable(spec):
             try:
                 return spec(clean_text)
-            except ParsingError:
+            except (OptionalDependencyError, ParsingError):
                 raise
             except Exception as exc:
                 raise ParsingError(
@@ -212,7 +212,7 @@ class ParsingRegistry:
             if self._textfsm_engine.is_available() and self._textfsm_engine.has_ntc_templates():
                 try:
                     return self._textfsm_engine.parse(clean_text, spec, **kwargs)
-                except ParsingError:
+                except (OptionalDependencyError, ParsingError):
                     if not self._builtin_engine.can_parse(spec):
                         raise
             if self._builtin_engine.can_parse(spec):

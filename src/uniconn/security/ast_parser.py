@@ -713,7 +713,7 @@ class CommandASTParser:
             for vk, vv in var_table.items():
                 resolved_exec = resolved_exec.replace(f"${{{vk}}}", vv).replace(f"${vk}", vv)
 
-        if _GLOB_OBFUSCATED_BIN_RE.match(raw_exec):
+        if raw_exec not in ("[", "[[") and _GLOB_OBFUSCATED_BIN_RE.search(raw_exec):
             segment_obf = True
             msg = f"Wildcard glob obfuscation in system executable path ({raw_exec!r})"
             if msg not in obfuscation_reasons:

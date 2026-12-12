@@ -279,3 +279,34 @@ class TestUriSafeProperties:
         assert cfg_pwd.uri_safe == "ssh://alice@host1:2222"
         assert "secret" not in cfg_pwd.uri_safe
 
+
+class TestStage3UriHardening:
+    """Тесты Stage 3: malformed IPv6 URI, сохранение строк секретов и IPv6 build round-trip."""
+
+    def test_malformed_ipv6_raises_configuration_error_not_raw_value_error(self) -> None:
+        from uniconn.exceptions import ConfigurationError
+
+        with pytest.raises(ConfigurationError, match="Некорректный URI"):
+            URIParser.parse("ssh://[invalid-ipv6")
+
+    def test_secret_query_options_preserve_exact_string_values(self) -> None:
+        cfg = URIParser.parse("ssh://deploy@host1?sudo_password=0000&token=1234&enable_password=true&timeout=15")
+        assert cfg.options["sudo_password"] == "0000"
+        assert cfg.options["token"] == "1234"
+        assert cfg.options["enable_password"] == "true"
+        assert cfg.options["timeout"] == 15
+
+    def test_build_brackets_ipv6_hosts_for_ssh_and_pve(self) -> None:
+        ssh_uri = URIParser.build("ssh", host="::1", port=2222, username="ops")
+        assert ssh_uri == "ssh://ops@[::1]:2222"
+        reparsed_ssh = URIParser.parse(ssh_uri)
+        assert reparsed_ssh.host == "::1"
+        assert reparsed_ssh.port == 2222
+
+        pve_uri = URIParser.build("pve", host="2001:db8::1", port=8006, username="root@pam")
+        assert pve_uri == "pve://root@pam@[2001:db8::1]:8006"
+        reparsed_pve = URIParser.parse(pve_uri)
+        assert reparsed_pve.host == "2001:db8::1"
+        assert reparsed_pve.port == 8006
+
+

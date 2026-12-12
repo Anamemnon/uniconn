@@ -10,7 +10,12 @@ from typing import Any
 
 from ...config.models import ConnectionConfig
 from ...exceptions import ConfigurationError
-from .config_parser import OpenSSHConfigParser
+from .config_parser import (
+    OpenSSHConfigParser,
+    apply_ssh_agent_and_passphrase_options,
+    extract_secret_str,
+    resolve_ssh_encoding_errors,
+)
 
 
 class SSHJumpChainManager:
@@ -84,18 +89,23 @@ class SSHJumpChainManager:
             host=host,
         )
 
+        opts = self.config.options
         proxy_kwargs: dict[str, Any] = {
             "host": host,
             "port": port,
             "username": username,
             "known_hosts": known_hosts,
             "connect_timeout": self.config.timeout,
+            **resolve_ssh_encoding_errors(opts),
         }
 
         if tunnel is not None:
             proxy_kwargs["tunnel"] = tunnel
 
-        if self.config.password:
+        raw_proxy_pw = opts.get("proxy_password")
+        if raw_proxy_pw is not None:
+            proxy_kwargs["password"] = extract_secret_str(raw_proxy_pw)
+        elif self.config.password:
             proxy_kwargs["password"] = self.config.password.get_secret_value()
 
         if self.config.key_file:
@@ -103,6 +113,8 @@ class SSHJumpChainManager:
 
         if self.config.passphrase:
             proxy_kwargs["passphrase"] = self.config.passphrase.get_secret_value()
+
+        apply_ssh_agent_and_passphrase_options(self.config, proxy_kwargs)
 
         return await asyncssh_mod.connect(**proxy_kwargs)
 

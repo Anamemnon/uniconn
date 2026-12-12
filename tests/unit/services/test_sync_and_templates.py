@@ -1432,4 +1432,62 @@ class TestStreamingChecksumAndSyncDirArchive:
             assert file_delta >= inline_delta + 1
 
 
+class TestStage4FileSyncAndChecksumHardening:
+    """Тесты Stage 4: пропуск симлинков в _scan_local_tree и строгий checksum fallback."""
+
+    def test_scan_local_tree_skips_symlink_files_and_dirs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "real.txt").write_text("ok", encoding="utf-8")
+        (src / "bad_link").write_text("target", encoding="utf-8")
+        (src / "link_dir").mkdir()
+        (src / "link_dir" / "inner.txt").write_text("hidden", encoding="utf-8")
+
+        orig_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(self: Path) -> bool:
+            if self.name in ("bad_link", "link_dir"):
+                return True
+            return orig_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+
+        conn = Connection.from_uri("local://")
+        files_map, dirs_set = conn.files._synchronizer._scan_local_tree(src, [], None)
+        assert list(files_map.keys()) == ["real.txt"]
+        assert "link_dir" not in dirs_set
+
+    @pytest.mark.asyncio
+    async def test_checksum_ignores_non_digest_exit0_stdout_and_streams_fallback(self) -> None:
+        import hashlib
+
+        conn = Connection.from_uri("ssh://ops@node")
+        conn._transport._connected = True
+        conn._python_worker = None
+        data = b"verified-chunk"
+        expected = hashlib.sha256(data).hexdigest().lower()
+
+        conn.run = AsyncMock(  # type: ignore[method-assign]
+            return_value=Result(
+                exit_code=0,
+                stdout="WARNING: sha256sum unavailable",
+                stderr="",
+                duration=0.01,
+                command="sha256sum",
+                host="node",
+            )
+        )
+
+        async def fake_iter(path: str, chunk_size: int = 65536):
+            _ = (path, chunk_size)
+            yield data
+
+        conn._transport.iter_file_chunks = fake_iter  # type: ignore[method-assign]
+        digest = await conn.files.checksum("/opt/app.bin", algorithm="sha256")
+        assert digest == expected
+
+
+
 

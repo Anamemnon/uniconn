@@ -523,9 +523,9 @@ class SyncContextBridge(Generic[T]):
         val = self._portal.call(self._async_cm.__aenter__())
         return self._cast_fn(val) if self._cast_fn is not None else val
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """Выйти из контекстного менеджера синхронно."""
-        self._portal.call(self._async_cm.__aexit__(exc_type, exc_val, exc_tb))
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        """Выйти из контекстного менеджера синхронно, сохраняя подавление исключений."""
+        return bool(self._portal.call(self._async_cm.__aexit__(exc_type, exc_val, exc_tb)))
 
 
 from ._descriptors import (  # noqa: E402

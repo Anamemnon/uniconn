@@ -418,3 +418,71 @@ async def test_aud08_ssh_connect_cancellation_and_disconnect_partial_failure() -
     conn_mock.close.assert_called_once()
     tunnel_mock.close.assert_called_once()
 
+
+@pytest.mark.asyncio
+async def test_stage5_ssh_utf8_replace_multi_cfg_priority_and_proxy_options(
+    tmp_path: Path, asyncssh_mock: object
+) -> None:
+    """Stage 5: encoding/errors='replace' в connect/run/stream, first-match в ssh_config и proxy options."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    cfg1 = tmp_path / "cfg1"
+    cfg2 = tmp_path / "cfg2"
+    cfg1.write_text("Host alias1\n  HostName first.internal\n  User firstuser\n  Port 2201\n", encoding="utf-8")
+    cfg2.write_text("Host alias1\n  HostName second.internal\n  User seconduser\n  Port 2202\n", encoding="utf-8")
+
+    hop_conn = _make_conn()
+    target_conn = _make_conn()
+    cm, _proc = _make_proc(stdout=b"bad-\xff-utf8\n", stderr=b"err-\xfe\n")
+    target_conn.create_process = MagicMock(return_value=cm)
+    asyncssh_mock.connect = AsyncMock(side_effect=[hop_conn, target_conn])
+
+    cfg = ConnectionConfig(
+        transport="ssh",
+        host="alias1",
+        options={
+            "known_hosts": "no",
+            "ssh_config": [str(cfg1), str(cfg2)],
+            "proxy": "jumpuser@bastion",
+            "proxy_password": "jump_only_secret",
+            "use_agent": False,
+        },
+    )
+    transport = SSHTransport(cfg)
+    await transport.connect()
+
+    proxy_kw = asyncssh_mock.connect.await_args_list[0].kwargs
+    target_kw = asyncssh_mock.connect.await_args_list[1].kwargs
+    assert proxy_kw["password"] == "jump_only_secret"
+    assert proxy_kw["agent_path"] is None
+    assert proxy_kw["encoding"] == "utf-8"
+    assert proxy_kw["errors"] == "replace"
+    assert target_kw["host"] == "first.internal"
+    assert target_kw["username"] == "firstuser"
+    assert target_kw["port"] == 2201
+    assert target_kw["encoding"] == "utf-8"
+    assert target_kw["errors"] == "replace"
+
+    res = await transport.run("echo test")
+    assert "\ufffd" in res.stdout
+    assert "\ufffd" in res.stderr
+
+    # stream() decodes bytes input safely without TypeError
+    cm2, proc2 = _make_proc()
+    written_inputs: list[object] = []
+    proc2.stdin.write = MagicMock(side_effect=lambda d: written_inputs.append(d))
+
+    class _Lines:
+        def __aiter__(self):
+            async def _g():
+                yield "ok\n"
+
+            return _g()
+
+    proc2.stdout = _Lines()
+    target_conn.create_process = MagicMock(return_value=cm2)
+    out_lines = [line async for line in transport.stream("cat", input=b"raw-bytes")]
+    assert out_lines == ["ok"]
+    assert written_inputs == ["raw-bytes"]
+
+

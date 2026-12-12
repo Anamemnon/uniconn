@@ -14,7 +14,11 @@ from types import FrameType
 from typing import Any
 
 from ..core.connection import Connection
-from ._backends import WindowsJobBackend, is_windows_background_conn
+from ._backends import (
+    WindowsJobBackend,
+    create_private_posix_runtime_dir,
+    is_windows_background_conn,
+)
 from ._session import BackgroundSession
 
 logger = logging.getLogger(__name__)
@@ -49,6 +53,7 @@ class BackgroundCleanupManager:
         self._installed = False
         self._previous_handlers: dict[int, signal.Handlers | Callable | int | None] = {}
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+        self._signal_chain_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def stale_ttl_seconds(self) -> float | None:
@@ -80,27 +85,12 @@ class BackgroundCleanupManager:
         """Создать или проверить приватную POSIX-директорию ``0700`` для артефактов пула."""
         if self._runtime_dir:
             return self._runtime_dir
-        safe_pool = "".join(
-            ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in self._pool_id
+        self._runtime_dir = await create_private_posix_runtime_dir(
+            connection,
+            self._pool_id,
+            error_cls=RuntimeError,
+            error_prefix=f"Failed to create private runtime directory for pool {self._pool_id}",
         )
-        cmd = (
-            "umask 077; "
-            'if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] '
-            '&& [ -O "$XDG_RUNTIME_DIR" ] && [ ! -L "$XDG_RUNTIME_DIR" ]; then '
-            f'd="$XDG_RUNTIME_DIR/uniconn_{safe_pool}"; '
-            'if [ -L "$d" ]; then exit 1; fi; '
-            'mkdir -p -m 0700 "$d" && chmod 0700 "$d" && printf "%s" "$d"; '
-            "else "
-            f'mktemp -d "${{TMPDIR:-/tmp}}/uniconn_{safe_pool}_XXXXXX"; '
-            "fi"
-        )
-        res = await connection.run(cmd, raise_on_error=False)
-        resolved = res.stdout.strip().splitlines()[-1].strip() if res.ok and res.stdout.strip() else ""
-        if not res.ok:
-            raise RuntimeError(
-                f"Failed to create private runtime directory for pool {self._pool_id}: {res.stderr.strip()}"
-            )
-        self._runtime_dir = resolved or f"/tmp/uniconn_{safe_pool}"
         return self._runtime_dir
 
     @property
@@ -141,19 +131,8 @@ class BackgroundCleanupManager:
         self._previous_handlers.clear()
         self._installed = False
 
-    def _on_signal(self, signum: int, frame: FrameType | None) -> None:
-        """Обработчик SIGINT/SIGTERM: очистка, затем проброс сигнала дальше."""
-        self._signal_count += 1
-        force = self._signal_count >= 2
-        if force:
-            self._logger.warning(
-                "Повторный сигнал %s — принудительное завершение сессий", signum
-            )
-        else:
-            self._logger.info(
-                "Сигнал %s — graceful остановка фоновых сессий", signum
-            )
-        self.cleanup_local(force=force)
+    def _chain_previous_signal(self, signum: int, frame: FrameType | None) -> None:
+        """Передать сигнал предыдущему обработчику (вне фазы deferred cleanup)."""
         previous = self._previous_handlers.get(signum)
         if callable(previous):
             previous(signum, frame)
@@ -161,8 +140,67 @@ class BackgroundCleanupManager:
             signal.signal(signum, signal.SIG_DFL)
             signal.raise_signal(signum)
 
+    @staticmethod
+    def _session_has_closed_loop(session: BackgroundSession) -> bool:
+        """Проверить, не привязан ли транспорт сессии к уже закрытому event loop."""
+        conn = getattr(session, "_connection", None)
+        transport = getattr(conn, "transport", None)
+        for obj in (transport, getattr(transport, "_conn", None)):
+            loop = getattr(obj, "_loop", None)
+            if loop is not None and callable(getattr(loop, "is_closed", None)) and loop.is_closed():
+                return True
+        return False
+
+    def _on_signal(self, signum: int, frame: FrameType | None) -> None:
+        """Обработчик SIGINT/SIGTERM: планирует очистку без вызовов logging."""
+        self._signal_count += 1
+        force = self._signal_count >= 2
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        self.cleanup_local(force=force)
+
+        if not force and running_loop is not None and not running_loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                running_loop.call_soon_threadsafe(
+                    self._schedule_signal_chain_after_cleanup,
+                    running_loop,
+                    signum,
+                    frame,
+                )
+            return
+
+        self._chain_previous_signal(signum, frame)
+
+    def _schedule_signal_chain_after_cleanup(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        signum: int,
+        frame: FrameType | None,
+    ) -> None:
+        """Дождаться задач cleanup на event loop и затем передать сигнал прежнему обработчику."""
+        if loop.is_closed():
+            return
+
+        async def _wait_and_chain() -> None:
+            self._logger.info("Сигнал %s — graceful остановка фоновых сессий", signum)
+            pending = list(self._cleanup_tasks)
+            if pending:
+                with contextlib.suppress(TimeoutError, Exception):
+                    await asyncio.wait_for(
+                        asyncio.gather(*pending, return_exceptions=True),
+                        timeout=15.0,
+                    )
+            self._chain_previous_signal(signum, frame)
+
+        task = loop.create_task(_wait_and_chain())
+        self._signal_chain_tasks.add(task)
+        task.add_done_callback(self._signal_chain_tasks.discard)
+
     def cleanup_local(self, force: bool = False, timeout: float = 30.0) -> None:
-        """Синхронная очистка всех сессий (вызывается из atexit/signal)."""
+        """Синхронная или отложенная очистка всех сессий (вызывается из atexit/signal)."""
         del timeout
         if not self._sessions:
             return
@@ -172,17 +210,23 @@ class BackgroundCleanupManager:
             running_loop = None
 
         if running_loop is None:
+            if any(self._session_has_closed_loop(s) for s in self._sessions.values()):
+                self._logger.warning(
+                    "Пропуск atexit-очистки фоновых сессий с уже закрытым event loop; "
+                    "используйте cleanup() до закрытия цикла или серверный cleanup-скрипт."
+                )
+                return
             try:
                 asyncio.run(self.cleanup_all(graceful=not force))
             except Exception as exc:
                 self._logger.warning(f"Ошибка cleanup при завершении процесса: {exc}")
             return
 
-        # Планируем очистку на том же event loop, которому принадлежат транспорты сессий,
-        # избегая cross-loop вызовов и блокировки текущего потока из обработчика сигнала.
         def _schedule_cleanup() -> None:
             if running_loop.is_closed():
                 return
+            if force:
+                self._logger.warning("Повторный сигнал — принудительное завершение сессий")
             task = running_loop.create_task(self.cleanup_all(graceful=not force))
             self._cleanup_tasks.add(task)
 

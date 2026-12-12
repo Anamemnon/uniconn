@@ -37,8 +37,18 @@ def make_result(stdout: str = "", exit_code: int = 0, command: str = "") -> Resu
 
 def make_connection(handler) -> MagicMock:
     """Мок Connection с маршрутизацией команд в handler."""
+    import inspect
+
+    async def _wrapped(command: str, **kwargs) -> Result:
+        res = handler(command, **kwargs)
+        if inspect.isawaitable(res):
+            res = await res
+        if str(command).startswith("umask 077;") and res.ok and not res.stdout.strip():
+            return make_result("/tmp/uniconn_s1\n", command=command)
+        return res
+
     conn = MagicMock()
-    conn.run = AsyncMock(side_effect=handler)
+    conn.run = AsyncMock(side_effect=_wrapped)
     return conn
 
 

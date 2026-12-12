@@ -159,6 +159,7 @@ exclude = [
     "public",
     ".github",
     "dist",
+    "temp_*.md",
 ]
 
 [dependency-groups]

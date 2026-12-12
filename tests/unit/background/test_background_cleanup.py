@@ -5,6 +5,8 @@ import signal
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from uniconn.background._cleanup import BackgroundCleanupManager
 from uniconn.result import Result
 
@@ -66,7 +68,10 @@ class TestInstallServerSide:
         """install_server_side: private runtime_dir (0700), sentinel printf, script printf, chmod 0700."""
         conn = MagicMock()
         conn.run = AsyncMock(
-            side_effect=lambda command, **kwargs: make_result("", command=command)
+            side_effect=lambda command, **kwargs: make_result(
+                "/tmp/uniconn_pool1_xyz\n" if str(command).startswith("umask 077;") else "",
+                command=command,
+            )
         )
         manager = BackgroundCleanupManager("pool1")
         manager.register_session(make_session("s1"))
@@ -182,4 +187,80 @@ class TestCleanupStale:
         assert "/tmp/uniconn_cleanup_pool_old.sh" in executed_cmds[1]
         assert "pool_fresh" not in executed_cmds[1]
         assert "pool_own" not in executed_cmds[1]
+
+
+class TestStage6BackgroundHardening:
+    """Тесты Stage 6: строгий runtime_dir без /tmp-fallback и безопасный _on_signal."""
+
+    async def test_ensure_posix_runtime_and_session_artifact_dir_reject_empty_stdout(self):
+        from uniconn.background._session import BackgroundSession
+        from uniconn.exceptions import BackgroundBackendError
+
+        conn = MagicMock()
+        conn.run = AsyncMock(side_effect=lambda command, **kwargs: make_result("", command=command))
+
+        mgr = BackgroundCleanupManager("pool_empty")
+        with pytest.raises(RuntimeError, match="empty path returned"):
+            await mgr.ensure_posix_runtime_dir(conn)
+
+        session = BackgroundSession(conn, "job_empty", "/tmp/job.log", backend="nohup")
+        with pytest.raises(BackgroundBackendError, match="empty path returned"):
+            await session._ensure_posix_artifact_dir()
+
+    async def test_on_signal_live_loop_avoids_logging_and_waits_for_cleanup_before_chain(self):
+        import asyncio
+        from unittest.mock import patch
+
+        manager = BackgroundCleanupManager("pool_sig")
+        fake_logger = MagicMock()
+        manager._logger = fake_logger
+
+        cleanup_finished = False
+
+        async def _slow_kill(**kwargs):
+            nonlocal cleanup_finished
+            await asyncio.sleep(0.02)
+            cleanup_finished = True
+
+        session = make_session("s1")
+        session.kill = AsyncMock(side_effect=_slow_kill)
+        manager._sessions = {"s1": session}
+
+        chain_saw_cleanup = False
+        chained = asyncio.Event()
+
+        def _prev_handler(signum, frame):
+            nonlocal chain_saw_cleanup
+            chain_saw_cleanup = cleanup_finished
+            chained.set()
+
+        manager._previous_handlers = {signal.SIGINT: _prev_handler}
+
+        with patch("signal.raise_signal") as raise_mock:
+            manager._on_signal(signal.SIGINT, None)
+            # Ни logging внутри _on_signal, ни немедленный SIG_DFL до завершения очистки не вызываются
+            fake_logger.info.assert_not_called()
+            fake_logger.warning.assert_not_called()
+            raise_mock.assert_not_called()
+            assert chain_saw_cleanup is False
+            await asyncio.wait_for(chained.wait(), timeout=2.0)
+
+        assert cleanup_finished is True
+        assert chain_saw_cleanup is True
+
+    def test_cleanup_local_skips_closed_loop_sessions_in_atexit(self):
+        import asyncio
+
+        loop = asyncio.new_event_loop()
+        loop.close()
+        session = make_session("s_closed")
+        session._connection = MagicMock()
+        session._connection.transport = MagicMock()
+        session._connection.transport._loop = loop
+
+        manager = BackgroundCleanupManager("pool_closed")
+        manager._sessions = {"s_closed": session}
+        manager.cleanup_local()
+        session.kill.assert_not_called()
+
 

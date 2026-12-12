@@ -207,6 +207,7 @@ class MTLSConfig(BaseModel):
         "X-Forwarded-Client-Cert",
     )
     verify_proxy_cert_chain: bool = True
+    verify_direct_cert_chain: bool = True
     verify_jwt_cert_thumbprint: bool = True
     require_jwt_cert_binding: bool = False
 

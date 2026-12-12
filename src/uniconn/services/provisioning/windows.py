@@ -295,7 +295,7 @@ async def ensure_windows_service(
         )
 
     is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
-    if svc._conn.dry_run:
+    if is_dry_run:
         startup_suffix = f", startup_type={startup_type}" if startup_type else ""
         return EnsureResult(
             target=svc_name,
@@ -620,7 +620,7 @@ async def ensure_registry_key(
     else:
         canonical_after = state
 
-    if svc._conn.dry_run:
+    if is_dry_run:
         diff_preview = _compute_unified_diff(
             "",
             f"{name} = {ps_type}:{canonical_after}\n" if name else f"{canonical_path} ({state})\n",
@@ -835,7 +835,7 @@ async def ensure_windows_feature(
     target_str = ", ".join(features)
     is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
 
-    if svc._conn.dry_run:
+    if is_dry_run:
         return EnsureResult(
             target=target_str,
             state=state,

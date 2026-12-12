@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from ..exceptions import UniconnError
+from ..exceptions import OptionalDependencyError
 
 
 class TemplateEngine:
@@ -33,10 +33,8 @@ class TemplateEngine:
                 import jinja2  # type: ignore[import-not-found]
                 from jinja2.sandbox import SandboxedEnvironment  # type: ignore[import-not-found]
             except ImportError as exc:
-                if engine == "auto":
-                    return string.Template(raw_template).safe_substitute(ctx)
-                raise UniconnError(
-                    "Jinja2 template engine requested, but 'jinja2' is not installed. "
+                raise OptionalDependencyError(
+                    "Jinja2 template engine required, but 'jinja2' is not installed. "
                     "Install it via 'pip install uniconn[templates]' or use engine='string'."
                 ) from exc
             env = SandboxedEnvironment(

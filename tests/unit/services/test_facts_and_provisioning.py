@@ -632,3 +632,109 @@ class TestProvisioningPackageDecomposition:
         )
         assert keys == ["ssh-ed25519 AAA1", "ssh-ed25519 AAA2", "ssh-ed25519 AAA3"]
 
+    @pytest.mark.asyncio
+    async def test_provisioning_and_file_ops_honor_dry_run_false_override(self, tmp_path: Path) -> None:
+        """Явный dry_run=False перекрывает conn.dry_run=True в ensure_package, ensure_service и conn.files."""
+        async with Connection.from_uri("local://", dry_run=True) as conn:
+            f = tmp_path / "override.txt"
+            d = tmp_path / "override_dir"
+            await conn.files.mkdir(d, dry_run=False)
+            assert d.is_dir()
+            await conn.files.write_file(f, "hello\n", dry_run=False)
+            assert f.read_text(encoding="utf-8") == "hello\n"
+            await conn.files.write_template(f, "k=$v", {"v": "ok"}, dry_run=False)
+            assert f.read_text(encoding="utf-8") == "k=ok"
+            await conn.files.remove_file(f, dry_run=False)
+            assert not f.exists()
+
+            pkg_mock = AsyncMock(
+                side_effect=[
+                    Result(exit_code=1, stdout="", stderr="", duration=0.01, command="dpkg-query"),
+                    Result(exit_code=0, stdout="installed", stderr="", duration=0.01, command="apt-get"),
+                ]
+            )
+            conn.run = pkg_mock  # type: ignore[method-assign]
+            res_pkg = await conn.state.ensure_package("htop", manager="apt", dry_run=False)
+            assert res_pkg.ok is True
+            assert res_pkg.changed is True
+            assert res_pkg.dry_run is False
+            assert pkg_mock.await_args_list[-1].kwargs["dry_run"] is False
+
+            svc_mock = AsyncMock(
+                side_effect=[
+                    Result(exit_code=3, stdout="", stderr="", duration=0.01, command="systemctl is-active"),
+                    Result(exit_code=0, stdout="", stderr="", duration=0.01, command="systemctl start"),
+                ]
+            )
+            conn.run = svc_mock  # type: ignore[method-assign]
+            res_svc = await conn.state.ensure_service("nginx", state="started", manager="systemd", dry_run=False)
+            assert res_svc.ok is True
+            assert res_svc.changed is True
+            assert res_svc.dry_run is False
+            assert svc_mock.await_args_list[-1].kwargs["dry_run"] is False
+
+    @pytest.mark.asyncio
+    async def test_ensure_file_sudo_remote_delegates_to_safe_atomic_staging(self, tmp_path: Path) -> None:
+        """ensure_file(..., sudo=True, backup=False) использует безопасный _stage_and_sudo_move (umask 077, chown 0:0)."""
+        from typing import Any
+
+        conn = Connection.from_uri("ssh://ops@app-node", dry_run=True)
+        conn._transport._connected = True
+        conn._create_temp_dir = AsyncMock(return_value="/tmp/u_stage")  # type: ignore[method-assign]
+        conn._remove_temp_dir = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        conn._transport.exists = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        conn._transport.write_file = AsyncMock()  # type: ignore[method-assign]
+        ran: list[tuple[str, bool]] = []
+
+        async def fake_run(cmd: Any, **kwargs: Any) -> Result:
+            ran.append((str(cmd), bool(kwargs.get("sudo", False))))
+            return Result(exit_code=0, stdout="", stderr="", duration=0.01, command=str(cmd))
+
+        conn.run = AsyncMock(side_effect=fake_run)  # type: ignore[method-assign]
+        res = await conn.state.ensure_file(
+            "/etc/app/service.conf",
+            content="port=9090\n",
+            mode=0o640,
+            sudo=True,
+            backup=False,
+            dry_run=False,
+        )
+        assert res.ok is True
+        assert res.changed is True
+        assert res.dry_run is False
+        assert any(
+            sudo and "umask 077" in cmd and "chown 0:0" in cmd and "mv -f" in cmd
+            for cmd, sudo in ran
+        )
+
+    @pytest.mark.asyncio
+    async def test_write_file_sudo_dry_run_false_creates_real_temp_dir(self) -> None:
+        """write_file(..., sudo=True, dry_run=False) на dry_run=True создаёт реальный staging temp_dir."""
+        from typing import Any
+
+        conn = Connection.from_uri("ssh://ops@app-node", dry_run=True)
+        conn._transport._connected = True
+        conn._transport.write_file = AsyncMock()  # type: ignore[method-assign]
+        ran: list[Any] = []
+
+        async def fake_run(cmd: Any, **kwargs: Any) -> Result:
+            ran.append((cmd, kwargs.get("dry_run")))
+            if isinstance(cmd, list) and cmd[:2] == ["mktemp", "-d"]:
+                return Result(exit_code=0, stdout="/tmp/uniconn_real123\n", stderr="", duration=0.01, command="mktemp")
+            return Result(exit_code=0, stdout="", stderr="", duration=0.01, command=str(cmd))
+
+        conn.run = AsyncMock(side_effect=fake_run)  # type: ignore[method-assign]
+        await conn.files.write_file("/etc/app/x.conf", "v=1\n", mode=0o600, sudo=True, dry_run=False)
+
+        assert any(
+            isinstance(cmd, list) and cmd[:2] == ["mktemp", "-d"] and dr is False
+            for cmd, dr in ran
+        )
+        assert conn._transport.write_file.await_args is not None
+        staged_path = conn._transport.write_file.await_args.args[0]
+        assert staged_path.startswith("/tmp/uniconn_real123/")
+        assert any(isinstance(cmd, list) and cmd == ["rm", "-rf", "/tmp/uniconn_real123"] and dr is False for cmd, dr in ran)
+
+
+
+

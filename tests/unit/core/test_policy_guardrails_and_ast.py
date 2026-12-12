@@ -14,8 +14,9 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from uniconn import CommandRequest, Result
+from uniconn import CommandRequest, Connection, Result
 from uniconn.cli.app import create_cli_app
+from uniconn.exceptions import ConfigurationError
 from uniconn.mcp import (
     ActionRiskClassifier,
     ActionRiskTier,
@@ -641,5 +642,81 @@ class TestCLIPolicyAndDashboardSandbox:
 
         quoted_ifs = CommandASTParser.parse('echo "$IFS" \'${IFS}\'')
         assert quoted_ifs.is_obfuscated is False
+
+
+class TestStage2SecurityHardening:
+    """Тесты для Stage 2: fail-closed OPA/factory/dry-run, .ssh, glob obfuscation."""
+
+    @pytest.mark.asyncio
+    async def test_create_policy_engine_fail_closed_and_dry_run_enforced(self) -> None:
+        with pytest.raises(ConfigurationError, match="opa_url"):
+            create_policy_engine(PolicyGuardrailConfig(engine="opa", opa_url=None))
+
+        with pytest.raises(ConfigurationError, match="Unsupported"):
+            create_policy_engine(PolicyGuardrailConfig(engine="nonexistent"))
+
+        async with Connection.from_uri("local://", dry_run=True) as conn:
+            PolicyGuardrailMiddleware(
+                conn,
+                config=PolicyGuardrailConfig(preset="least-privilege", default_role="readonly"),
+            ).attach()
+            with pytest.raises(PolicyViolationError):
+                await conn.run("rm -rf /tmp/nonexistent_dry_run_check")
+
+        async with Connection.from_uri("local://", dry_run=True) as conn_skip:
+            PolicyGuardrailMiddleware(
+                conn_skip,
+                config=PolicyGuardrailConfig(
+                    preset="least-privilege",
+                    default_role="readonly",
+                    evaluate_dry_run=False,
+                ),
+            ).attach()
+            res = await conn_skip.run("rm -rf /tmp/nonexistent_dry_run_check")
+            assert res.ok is True and res._dry_run is True
+
+    def test_opa_parse_mapping_rejects_contradictions_and_invalid_values(self) -> None:
+        for bad_payload in (
+            {"allow": False, "decision": "ALLOW"},
+            {"allow": "false", "decision": "ALLOW"},
+            {"allow": True, "decision": "DENY"},
+            {"require_approval": True, "decision": "ALLOW"},
+            {"allow": True, "decision": "UNKNOWN_STATE"},
+        ):
+            decision, violations, reasons, _ = OPAPolicyEngine._parse_opa_mapping(bad_payload)
+            assert decision == PolicyDecision.DENY, f"Expected DENY for {bad_payload!r}, got {decision}"
+            assert violations and reasons
+
+        ok_decision, _, _, _ = OPAPolicyEngine._parse_opa_mapping({"allow": False, "require_approval": True})
+        assert ok_decision == PolicyDecision.REQUIRE_APPROVAL
+
+    def test_least_privilege_protects_all_ssh_paths_and_broad_glob_obfuscation(self) -> None:
+        engine = EmbeddedPolicyEngine(preset="least-privilege")
+        for target_path in (
+            "/home/alice/.ssh/authorized_keys",
+            "~bob/.ssh/id_rsa",
+            ".ssh/config",
+            "~/.ssh/id_ed25519",
+        ):
+            ast_file = CommandASTParser.parse(f"tee {target_path}")
+            ctx = build_auth_context(
+                command=f"tee {target_path}",
+                ast=ast_file,
+                risk_tier="MUTATING",
+                role="operator",
+                environment="staging",
+                target_path=target_path,
+            )
+            res = engine.evaluate_sync(ctx)
+            assert res.decision == PolicyDecision.DENY, f"Expected DENY for {target_path}"
+
+        for glob_cmd in ("/usr/local/bin/r? -rf /tmp/x", "r[m] -rf /tmp/x", "./bin/c* /etc/passwd"):
+            parsed = CommandASTParser.parse(glob_cmd)
+            assert parsed.is_obfuscated is True, f"Expected obfuscation for {glob_cmd!r}"
+
+        for safe_cmd in ("[ -f /etc/passwd ]", '[[ -n "$HOME" ]]', "ls /var/log/*.log"):
+            parsed_ok = CommandASTParser.parse(safe_cmd)
+            assert parsed_ok.is_obfuscated is False, f"Unexpected obfuscation for {safe_cmd!r}"
+
 
 

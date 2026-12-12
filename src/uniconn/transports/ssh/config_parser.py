@@ -6,9 +6,11 @@ from __future__ import annotations
 import contextlib
 import fnmatch
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ..._utils import parse_bool
 from ...config.models import ConnectionConfig
 from ...exceptions import ConfigurationError, ConnectionError
 
@@ -88,14 +90,21 @@ class OpenSSHConfigParser:
             default_cfg = Path.home() / ".ssh" / "config"
             return [str(default_cfg)] if default_cfg.exists() else []
 
-        cfg_path = Path(str(opt)).expanduser()
-        if cfg_path.exists():
-            return [str(cfg_path)]
-
-        raise ConnectionError(
-            f"ssh_config file not found: {cfg_path}",
-            host=config.host,
+        raw_items = (
+            list(opt)
+            if isinstance(opt, Sequence) and not isinstance(opt, (str, bytes))
+            else [opt]
         )
+        resolved_files: list[str] = []
+        for raw_item in raw_items:
+            cfg_path = Path(str(raw_item)).expanduser()
+            if not cfg_path.exists():
+                raise ConnectionError(
+                    f"ssh_config file not found: {cfg_path}",
+                    host=config.host,
+                )
+            resolved_files.append(str(cfg_path))
+        return resolved_files
 
     @staticmethod
     def parse_file(
@@ -169,3 +178,34 @@ class OpenSSHConfigParser:
                 matched_directives["proxycommand"] = val
 
         return matched_directives
+
+
+def extract_secret_str(value: Any) -> str:
+    """Извлечь открытое значение из ``SecretStr`` или строкового поля."""
+    if hasattr(value, "get_secret_value"):
+        return str(value.get_secret_value())
+    return str(value)
+
+
+def resolve_ssh_encoding_errors(options: Mapping[str, Any]) -> dict[str, str]:
+    """Вернуть безопасные параметры декодирования каналов ``asyncssh`` (utf-8 / replace)."""
+    return {
+        "encoding": str(options.get("encoding", "utf-8")),
+        "errors": str(options.get("errors", "replace")),
+    }
+
+
+def apply_ssh_agent_and_passphrase_options(
+    config: ConnectionConfig,
+    connect_kwargs: dict[str, Any],
+) -> None:
+    """Применить общие опции SSH-агента и passphrase к ``connect_kwargs``."""
+    opts = config.options
+    if "agent_path" in opts and opts["agent_path"] is not None:
+        connect_kwargs["agent_path"] = str(opts["agent_path"])
+    elif "use_agent" in opts and not parse_bool(opts["use_agent"], default=True):
+        connect_kwargs["agent_path"] = None
+
+    if "passphrase" not in connect_kwargs and "passphrase" in opts and opts["passphrase"] is not None:
+        connect_kwargs["passphrase"] = extract_secret_str(opts["passphrase"])
+

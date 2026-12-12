@@ -391,9 +391,10 @@ class FileOperationsService:
         mode: int | None,
         *,
         sudo: bool = True,
+        dry_run: bool | None = None,
     ) -> None:
         """Записать файл через staging и атомарно переместить в целевую ФС с ``sudo``."""
-        async with self._conn.temp_dir() as tmp_dir:
+        async with self._conn.temp_dir(dry_run=dry_run) as tmp_dir:
             tmp_name = f".uniconn_tmp_{uuid.uuid4().hex[:12]}"
             staged_tmp = f"{str(tmp_dir).rstrip('/')}/{tmp_name}"
             await self._conn.transport.write_file(staged_tmp, data, mode=mode)
@@ -405,7 +406,7 @@ class FileOperationsService:
             q_staged = shlex.quote(staged_tmp)
             q_same_fs = shlex.quote(same_fs_tmp)
             q_target = shlex.quote(effective_path)
-            chmod_step = f"chmod {oct(mode)[2:]} {q_same_fs} && " if mode is not None else ""
+            chmod_step = f"chmod {mode & 0o7777:o} {q_same_fs} && " if mode is not None else ""
             chown_step = f"chown 0:0 {q_same_fs} && " if sudo else ""
             cmd = (
                 f"(umask 077 && cp -- {q_staged} {q_same_fs} && {chmod_step}{chown_step}"
@@ -435,8 +436,10 @@ class FileOperationsService:
         *,
         atomic: bool = False,
         sudo: bool = False,
+        dry_run: bool | None = None,
     ) -> None:
-        if self._conn.dry_run:
+        effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        if effective_dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping write_file to {str(remote_path)!r} on {self._conn.config.uri_safe}"
             )
@@ -452,7 +455,7 @@ class FileOperationsService:
             self._conn.transport_name != "local" and is_windows_connection(self._conn)
         )
         if sudo and not is_win_remote:
-            await self._stage_and_sudo_move(effective_path, data, mode, sudo=True)
+            await self._stage_and_sudo_move(effective_path, data, mode, sudo=True, dry_run=dry_run)
             return
 
         if not atomic:
@@ -526,6 +529,7 @@ class FileOperationsService:
         *,
         atomic: bool = False,
         sudo: bool = False,
+        dry_run: bool | None = None,
     ) -> None:
         """Записать строку или байты из памяти в файл на хосте (опционально атомарно и с ``sudo``)."""
 
@@ -543,6 +547,7 @@ class FileOperationsService:
                 encoding=encoding,
                 atomic=atomic,
                 sudo=sudo,
+                dry_run=dry_run,
             )
 
         handler = self._build_observed_handler("observe_write_file", _base_write)
@@ -597,7 +602,6 @@ class FileOperationsService:
             extracted = _extract_checksum_digest(res.stdout, algorithm)
             if extracted is not None:
                 return extracted
-            return res.stdout.strip().split()[0].lower()
 
         if not sudo:
             await self._ensure_connected("checksum")
@@ -636,9 +640,12 @@ class FileOperationsService:
         parents: bool = True,
         exist_ok: bool = True,
         mode: int | None = None,
+        *,
+        dry_run: bool | None = None,
     ) -> None:
         """Создать директорию на хосте."""
-        if self._conn.dry_run:
+        effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        if effective_dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping mkdir {str(remote_path)!r} on {self._conn.config.uri_safe}"
             )
@@ -653,9 +660,16 @@ class FileOperationsService:
             mode=mode,
         )
 
-    async def chmod(self, remote_path: str | Path, mode: int) -> None:
+    async def chmod(
+        self,
+        remote_path: str | Path,
+        mode: int,
+        *,
+        dry_run: bool | None = None,
+    ) -> None:
         """Изменить права доступа к файлу на удалённом хосте."""
-        if self._conn.dry_run:
+        effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        if effective_dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping chmod {oct(mode)} {str(remote_path)!r} "
                 f"on {self._conn.config.uri_safe}"
@@ -679,9 +693,15 @@ class FileOperationsService:
         effective_path = self._conn.context.resolve_path(remote_path)
         return await self._conn.transport.listdir(effective_path)
 
-    async def remove_file(self, remote_path: str | Path) -> None:
+    async def remove_file(
+        self,
+        remote_path: str | Path,
+        *,
+        dry_run: bool | None = None,
+    ) -> None:
         """Удалить файл на хосте."""
-        if self._conn.dry_run:
+        effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        if effective_dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping remove_file {str(remote_path)!r} on {self._conn.config.uri_safe}"
             )
@@ -703,6 +723,7 @@ class FileOperationsService:
         atomic: bool = False,
         sudo: bool = False,
         allow_file_path: bool = False,
+        dry_run: bool | None = None,
     ) -> str:
         """Отрендерить шаблон конфигурации и записать его на хост."""
         def _render_sync() -> str:
@@ -724,6 +745,7 @@ class FileOperationsService:
             encoding=encoding,
             atomic=atomic,
             sudo=sudo,
+            dry_run=dry_run,
         )
         return rendered
 

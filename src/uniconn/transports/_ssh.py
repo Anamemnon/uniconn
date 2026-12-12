@@ -19,8 +19,6 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from pydantic import SecretStr
-
 from ..config.models import ConnectionConfig
 from ..exceptions import (
     AuthenticationError,
@@ -30,7 +28,11 @@ from ..exceptions import (
 )
 from ..result import Result
 from .base import BaseTransport, FileStat
-from .ssh.config_parser import OpenSSHConfigParser
+from .ssh.config_parser import (
+    OpenSSHConfigParser,
+    apply_ssh_agent_and_passphrase_options,
+    resolve_ssh_encoding_errors,
+)
 from .ssh.sftp import SFTPClientAdapter
 from .ssh.tunnel_chain import SSHJumpChainManager
 
@@ -148,27 +150,37 @@ class SSHTransport(BaseTransport):
         ssh_cfg = self._resolve_ssh_config()
         if ssh_cfg is not None:
             connect_kwargs["config"] = ssh_cfg
+            resolved_cfg_keys: set[str] = set()
             for cfg_file in ssh_cfg:
                 parsed_cfg = self.parse_openssh_config(cfg_file, self.config.host)
                 if not parsed_cfg:
                     continue
-                if "hostname" in parsed_cfg:
+                if "hostname" in parsed_cfg and "hostname" not in resolved_cfg_keys:
                     connect_kwargs["host"] = parsed_cfg["hostname"]
-                if self.config.username is None and "user" in parsed_cfg:
+                    resolved_cfg_keys.add("hostname")
+                if (
+                    self.config.username is None
+                    and "user" in parsed_cfg
+                    and "user" not in resolved_cfg_keys
+                ):
                     connect_kwargs["username"] = parsed_cfg["user"]
-                if self.config.key_file is None and "identityfile" in parsed_cfg:
+                    resolved_cfg_keys.add("user")
+                if (
+                    self.config.key_file is None
+                    and "identityfile" in parsed_cfg
+                    and "identityfile" not in resolved_cfg_keys
+                ):
                     connect_kwargs["client_keys"] = [parsed_cfg["identityfile"]]
-                if self.config.port in (None, 22) and "port" in parsed_cfg:
+                    resolved_cfg_keys.add("identityfile")
+                if (
+                    self.config.port in (None, 22)
+                    and "port" in parsed_cfg
+                    and "port" not in resolved_cfg_keys
+                ):
                     connect_kwargs["port"] = parsed_cfg["port"]
+                    resolved_cfg_keys.add("port")
                 if "proxycommand" in parsed_cfg and self._ssh_config_proxy_command is None:
                     self._ssh_config_proxy_command = str(parsed_cfg["proxycommand"])
-
-        if "agent_path" in opts and opts["agent_path"] is not None:
-            connect_kwargs["agent_path"] = str(opts["agent_path"])
-        elif "use_agent" in opts:
-            use_agent = opts["use_agent"]
-            if use_agent is False or str(use_agent).lower() in ("false", "no", "0"):
-                connect_kwargs["agent_path"] = None
 
         client_cert = opts.get("client_cert")
         if client_cert:
@@ -180,13 +192,7 @@ class SSHTransport(BaseTransport):
                 )
             connect_kwargs["client_certs"] = [str(cert_path)]
 
-        if "passphrase" in opts and opts["passphrase"] is not None:
-            raw_pp = opts["passphrase"]
-            connect_kwargs["passphrase"] = (
-                raw_pp.get_secret_value()
-                if isinstance(raw_pp, SecretStr)
-                else str(raw_pp)
-            )
+        apply_ssh_agent_and_passphrase_options(self.config, connect_kwargs)
 
     async def _start_proxy_command(self, expanded_command: str) -> Any:
         """Запустить процесс ProxyCommand."""
@@ -214,6 +220,7 @@ class SSHTransport(BaseTransport):
                 "port": self.config.port or 22,
                 "known_hosts": self._resolve_known_hosts(),
                 "connect_timeout": self.config.timeout,
+                **resolve_ssh_encoding_errors(self.config.options),
             }
             if self.config.username is not None:
                 connect_kwargs["username"] = self.config.username
@@ -390,12 +397,7 @@ class SSHTransport(BaseTransport):
         try:
             async with self._conn.create_process(effective_cmd, env=env) as proc:
                 if input_data is not None:
-                    text_in = (
-                        input_data.decode("utf-8", errors="replace")
-                        if isinstance(input_data, bytes)
-                        else str(input_data)
-                    )
-                    proc.stdin.write(text_in)
+                    proc.stdin.write(self._coerce_text_input(input_data))
                     eof_fn = getattr(proc.stdin, "write_eof", None)
                     if callable(eof_fn):
                         eof_fn()
@@ -428,8 +430,8 @@ class SSHTransport(BaseTransport):
         exit_code = proc.returncode if proc.returncode is not None else -1
         return Result(
             exit_code=exit_code,
-            stdout=stdout if isinstance(stdout, str) else stdout.decode(),
-            stderr=stderr if isinstance(stderr, str) else stderr.decode(),
+            stdout=stdout if isinstance(stdout, str) else stdout.decode("utf-8", errors="replace"),
+            stderr=stderr if isinstance(stderr, str) else stderr.decode("utf-8", errors="replace"),
             duration=duration,
             command=command,
             host=self.config.host,
@@ -511,6 +513,13 @@ class SSHTransport(BaseTransport):
             )
         return raw_stdout
 
+    @staticmethod
+    def _coerce_text_input(input_data: Any) -> str:
+        """Безопасно привести строковый/байтовый stdin к тексту для asyncssh."""
+        if isinstance(input_data, bytes):
+            return input_data.decode("utf-8", errors="replace")
+        return str(input_data)
+
     async def stream(
         self,
         command: str,
@@ -531,7 +540,7 @@ class SSHTransport(BaseTransport):
         try:
             async with self._conn.create_process(effective_cmd, env=env) as proc:
                 if input_data is not None and getattr(proc, "stdin", None) is not None:
-                    proc.stdin.write(input_data)
+                    proc.stdin.write(self._coerce_text_input(input_data))
                     drain_fn = getattr(proc.stdin, "drain", None)
                     if callable(drain_fn):
                         res_drain = drain_fn()

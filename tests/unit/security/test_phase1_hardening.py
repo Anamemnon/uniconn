@@ -114,12 +114,20 @@ async def test_background_session_uses_private_0700_dir_and_symlink_checks() -> 
     async def _fake_run(cmd: str, **kwargs: object) -> Result:
         if "kill -0" in cmd or "tmux has-session" in cmd or "screen -ls" in cmd:
             return Result(exit_code=1, stdout="", stderr="", duration=0.01, command=cmd)
+        if cmd.startswith("umask 077;"):
+            return Result(
+                exit_code=0,
+                stdout="/tmp/uniconn_secpool_xyz\n",
+                stderr="",
+                duration=0.01,
+                command=cmd,
+            )
         return Result(exit_code=0, stdout="", stderr="", duration=0.01, command=cmd)
 
     conn.run = AsyncMock(side_effect=_fake_run)
     mgr = BackgroundCleanupManager("secpool")
     rt_dir = await mgr.ensure_posix_runtime_dir(conn)
-    assert rt_dir == "/tmp/uniconn_secpool"
+    assert rt_dir == "/tmp/uniconn_secpool_xyz"
     first_cmd = conn.run.await_args_list[0].args[0]
     assert "umask 077;" in first_cmd
     assert "[ ! -L" in first_cmd

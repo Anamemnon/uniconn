@@ -18,23 +18,10 @@ from ..config.inventory import InventoryLoader
 from ..config.models import ConnectionConfig
 from ..result import Result
 from ..transports.base import BaseTransport
+from . import factories as _factories
 from .bridge import LazyAttr, lazy_service
 from .context import CwdContext, EnvContext, ExecutionContext, TempDirContext
-from .factories import (
-    _resolve_auto_diagnostics,
-    _resolve_circuit_breaker,
-    _resolve_rate_limiter,
-    build_from_config,
-    build_from_dict,
-    build_from_file,
-    build_from_inventory,
-    build_from_uri,
-    build_local,
-    clone_connection,
-    open_cassette_context,
-    open_diagnostic_session,
-    with_overrides_connection,
-)
+from .factories import _resolve_circuit_breaker, _resolve_rate_limiter
 from .pipeline import CommandPipeline, CommandRequest, HookCallback, HookEvent, format_command
 from .python_worker import RemotePythonWorker, run_python
 from .resilience import CircuitBreaker, RateLimiter
@@ -80,7 +67,7 @@ class Connection:
         self._dry_run = dry_run
         self._rate_limiter = _resolve_rate_limiter(rate_limit, config.options)
         self._circuit_breaker = _resolve_circuit_breaker(circuit_breaker, config.options)
-        self._auto_diagnostics = _resolve_auto_diagnostics(auto_diagnostics, config.options)
+        self._auto_diagnostics = _factories._resolve_auto_diagnostics(auto_diagnostics, config.options)
         self._context = ExecutionContext()
         self._hooks: dict[HookEvent, list[HookCallback]] = {
             "before_run": list(before_run or []),
@@ -202,14 +189,14 @@ class Connection:
 
     # ─── Фабрики, клонирование и контекстные менеджеры ─────────────
 
-    from_uri = classmethod(build_from_uri)
-    from_config = classmethod(build_from_config)
-    from_dict = classmethod(build_from_dict)
-    from_file = classmethod(build_from_file)
-    from_inventory = classmethod(build_from_inventory)
-    local = classmethod(build_local)
-    copy = clone_connection
-    with_overrides = with_overrides_connection
+    from_uri = classmethod(_factories.build_from_uri)
+    from_config = classmethod(_factories.build_from_config)
+    from_dict = classmethod(_factories.build_from_dict)
+    from_file = classmethod(_factories.build_from_file)
+    from_inventory = classmethod(_factories.build_from_inventory)
+    local = classmethod(_factories.build_local)
+    copy = _factories.clone_connection
+    with_overrides = _factories.with_overrides_connection
 
     def cd(self, path: str | os.PathLike[str]) -> CwdContext:
         return self._context.cd(path)
@@ -236,7 +223,7 @@ class Connection:
     temp_dir = temp_dir
     _create_temp_dir = create_temp_dir
     _remove_temp_dir = remove_temp_dir
-    use_cassette = open_cassette_context
+    use_cassette = _factories.open_cassette_context
 
     # ─── Выполнение команд (через CommandPipeline) ─────────────────
 
@@ -269,8 +256,6 @@ class Connection:
     ) -> bytes:
         """Выполнить команду через конвейер ``CommandPipeline`` и вернуть сырой байтовый вывод (``bytes``)."""
         effective_dry_run = self._dry_run if dry_run is None else dry_run
-        if effective_dry_run:
-            return b""
         cmd_str = format_command(command)
         req = CommandRequest(
             raw_command=command, command=cmd_str, exec_command=cmd_str, timeout=timeout,
@@ -351,7 +336,7 @@ class Connection:
     expect = expect_command
     _raw_open_shell = raw_open_shell
     open_shell = open_shell_session
-    diagnostic_session = open_diagnostic_session
+    diagnostic_session = _factories.open_diagnostic_session
 
     async def gather_facts(
         self, refresh: bool = False, timeout: float | None = None,

@@ -940,6 +940,18 @@ async def test_mcp_write_file_and_propose_authorize_before_diff_and_enforce_stat
             {"target": "local", "path": str(tmp_path / "fake_dev"), "content": "x"}
         )
 
+    # 4. Симлинк (is_symlink=True, is_file=False) также отклоняется без чтения/записи цели
+    dev_conn.files.stat = AsyncMock(
+        return_value={"is_file": False, "is_dir": False, "is_symlink": True, "size": 9}
+    )
+    with pytest.raises(PermissionError, match="non-regular file or device"):
+        await op_server._tool_write_file(
+            {"target": "local", "path": str(tmp_path / "fake_symlink"), "content": "x"}
+        )
+    with pytest.raises(PermissionError, match="non-regular file or device"):
+        await op_server._tool_read_file({"target": "local", "path": str(tmp_path / "fake_symlink")})
+
+
 
 @pytest.mark.asyncio
 async def test_mcp_ping_facts_and_diff_facts_enforce_policy_and_concurrency_cap(

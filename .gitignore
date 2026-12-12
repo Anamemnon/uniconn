@@ -10,3 +10,4 @@
 public/
 logs/
 docs/_build/
+temp_*.md

@@ -270,8 +270,8 @@ class ParserNotFoundError(ParsingError, LookupError):
     """Движок парсинга или шаблон для указанной спецификации не найден."""
 
 
-class OptionalDependencyError(ParsingError, ImportError):
-    """Требуемая для парсинга опциональная библиотека не установлена (uniconn[parsing])."""
+class OptionalDependencyError(UniconnError, ImportError):
+    """Требуемая опциональная зависимость не установлена (например, ``uniconn[parsing]`` или ``uniconn[mcp-http]``)."""
 
 
 class ApprovalError(UniconnError, PermissionError):

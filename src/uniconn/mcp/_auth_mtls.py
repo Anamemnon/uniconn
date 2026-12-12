@@ -319,8 +319,12 @@ class MTLSClientCertValidator:
         self._validate_leaf_extensions(cert, x509_mod)
 
         ca_certs = self._ensure_ca_loaded(x509_mod)
-        must_verify_ca = bool(ca_certs) or (from_proxy and self.config.verify_proxy_cert_chain)
+        must_verify_ca = bool(ca_certs) or (
+            self.config.verify_proxy_cert_chain if from_proxy else self.config.verify_direct_cert_chain
+        )
         if from_proxy and not self.config.verify_proxy_cert_chain:
+            must_verify_ca = False
+        if not from_proxy and not self.config.verify_direct_cert_chain:
             must_verify_ca = False
 
         if not must_verify_ca:
@@ -328,8 +332,8 @@ class MTLSClientCertValidator:
 
         if not ca_certs:
             raise MCPAuthError(
-                "Trusted proxy mTLS certificate verification requires a configured CA "
-                "(ca_cert_path or ca_cert_pem) when verify_proxy_cert_chain=True",
+                "mTLS certificate verification requires a configured CA "
+                "(ca_cert_path or ca_cert_pem) when chain verification is enabled",
                 status_code=401,
             )
 
@@ -478,11 +482,13 @@ class MTLSClientCertValidator:
             "san_email": san_emails[0] if san_emails else None,
             "spiffe_sa": spiffe_sa,
         }
-        agent_id = agent_candidates.get(self.config.agent_id_source) or cn or spiffe_sa or (
-            san_uris[0] if san_uris else None
-        )
+        agent_id = agent_candidates.get(self.config.agent_id_source)
         if not agent_id:
-            raise MCPAuthError("Client X.509 certificate missing subject identifier", status_code=401)
+            raise MCPAuthError(
+                f"Client X.509 certificate missing required subject identifier for "
+                f"agent_id_source={self.config.agent_id_source!r}",
+                status_code=401,
+            )
 
         role_candidates = {
             "ou": ou,

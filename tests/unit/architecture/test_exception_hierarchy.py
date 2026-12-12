@@ -11,10 +11,12 @@ from uniconn import (
     ConfigurationError,
     Connection,
     ConnectionError,
+    OptionalDependencyError,
     SSHSessionPool,
     TimeoutError,
     UniconnError,
 )
+from uniconn.exceptions import ParsingError
 
 
 def test_stdlib_compatibility_for_connection_and_timeout_errors() -> None:
@@ -44,3 +46,12 @@ def test_invalid_uri_and_pool_params_raise_configuration_error() -> None:
 
     with pytest.raises(ConfigurationError):
         SSHSessionPool("ssh://host", max_sessions_per_conn=0)
+
+
+def test_optional_dependency_error_is_not_parsing_or_value_error() -> None:
+    """OptionalDependencyError наследуется от UniconnError и ImportError, но не от ParsingError/ValueError."""
+    err = OptionalDependencyError("missing optional package")
+    assert isinstance(err, UniconnError)
+    assert isinstance(err, ImportError)
+    assert not isinstance(err, ParsingError)
+    assert not isinstance(err, ValueError)

@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
 from ...result import EnsureResult, Result
+from ._plan import can_inspect_in_dry_run
 from .windows import is_windows_connection, ps_quote
 
 if TYPE_CHECKING:
@@ -370,7 +371,7 @@ async def ensure_package(
     target_str = ", ".join(pkgs)
     is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
 
-    if svc._conn.dry_run:
+    if is_dry_run and not can_inspect_in_dry_run(svc._conn):
         return EnsureResult(
             target=target_str,
             state=state,
@@ -422,7 +423,7 @@ async def ensure_package(
         )
 
     effective_sudo = False if (strategy.is_windows or is_windows_connection(svc._conn)) else sudo
-    act_res = await svc._conn.run(action_cmd, sudo=effective_sudo, raise_on_error=False)
+    act_res = await svc._conn.run(action_cmd, sudo=effective_sudo, raise_on_error=False, dry_run=is_dry_run)
     is_reboot_code = strategy.is_windows and act_res.exit_code in _WINDOWS_REBOOT_EXIT_CODES
     combined_out = f"{act_res.stdout}\n{act_res.stderr}".lower()
     reboot_required = is_reboot_code or (

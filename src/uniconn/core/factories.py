@@ -318,17 +318,29 @@ def build_from_file(
     group: str | None = None,
     dry_run: bool = False,
     auto_diagnostics: bool | None = None,
+    rate_limit: float | RateLimiter | None = None,
+    circuit_breaker: CircuitBreaker | bool | None = None,
+    before_run: Sequence[HookCallback] | None = None,
+    after_run: Sequence[HookCallback] | None = None,
+    on_error: Sequence[HookCallback] | None = None,
+    base_dir: str | Path | None = None,
 ) -> list[ConnT]:
     """Создать подключения из JSON/YAML/TOML файла (включая инвентарь с хостами и группами)."""
-    entries = InventoryLoader.load_file(path, host=host, group=group)
+    entries = InventoryLoader.load_file(path, host=host, group=group, base_dir=base_dir)
     return [
         cls.from_dict(
             data,
             retry_attempts,
             logger,
             dry_run=dry_run,
+            before_run=before_run,
+            after_run=after_run,
+            on_error=on_error,
+            rate_limit=rate_limit,
+            circuit_breaker=circuit_breaker,
             auto_diagnostics=auto_diagnostics,
             resolve_secrets=False,
+            base_dir=base_dir,
             _resolve_uri_secrets=True,
         )
         for data in entries
@@ -344,6 +356,12 @@ def build_from_inventory(
     *,
     dry_run: bool = False,
     auto_diagnostics: bool | None = None,
+    rate_limit: float | RateLimiter | None = None,
+    circuit_breaker: CircuitBreaker | bool | None = None,
+    before_run: Sequence[HookCallback] | None = None,
+    after_run: Sequence[HookCallback] | None = None,
+    on_error: Sequence[HookCallback] | None = None,
+    base_dir: str | Path | None = None,
 ) -> ConnT:
     """Создать одиночное подключение по имени хоста из инвентарного файла (YAML/JSON)."""
     conns = cls.from_file(
@@ -353,7 +371,17 @@ def build_from_inventory(
         host=host,
         dry_run=dry_run,
         auto_diagnostics=auto_diagnostics,
+        rate_limit=rate_limit,
+        circuit_breaker=circuit_breaker,
+        before_run=before_run,
+        after_run=after_run,
+        on_error=on_error,
+        base_dir=base_dir,
     )
+    if not conns:
+        from ..exceptions import ConfigurationError
+
+        raise ConfigurationError(f"Host {host!r} not found in inventory {path}")
     return conns[0]
 
 
