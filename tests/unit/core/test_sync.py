@@ -1,10 +1,13 @@
-# tests/unit/test_sync.py
+# tests/unit/core/test_sync.py
 """Тесты SyncConnection: stream (инкрементальность), close, context manager."""
 
 import asyncio
 import threading
 import time
-from unittest.mock import AsyncMock
+import warnings
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -167,7 +170,7 @@ class TestSyncShellSession:
 
     def test_sync_open_shell_execute_and_close(self):
         """SyncConnection.open_shell() позволяет выполнять stateful команды синхронно."""
-        from test_shell import FakeShellProcess
+        from tests.unit.core.test_shell import FakeShellProcess
 
         proc = FakeShellProcess()
         transport = _make_transport()
@@ -310,7 +313,7 @@ class TestEventLoopPortalStabilityAndResilience:
         assert aclose_called, "aclose() не был вызван при досрочном прерывании iter_async"
 
     def test_iter_async_yields_exception_instances_and_re_raises_real_errors(self):
-        """B-10: iter_async возвращает yield-исключения как данные, а реальные ошибки пробрасывает."""
+        """iter_async возвращает yield-исключения как данные, а реальные ошибки пробрасывает."""
         portal = EventLoopPortal(owner_name="EnvelopePortal")
         payload_err1 = ValueError("data payload 1")
         payload_err2 = RuntimeError("data payload 2")
@@ -431,7 +434,7 @@ class TestEventLoopPortalStabilityAndResilience:
 
 
 class TestEventLoopPortalOptimizations:
-    """Тесты P-03: fast-path call() без ContextVar-обёртки и SimpleQueue/Event-поток iter_async()."""
+    """Fast-path call() без ContextVar-обёртки и SimpleQueue/Event-поток iter_async()."""
 
     def test_call_skips_contextvars_wrapper_when_empty_and_preserves_when_active(
         self, monkeypatch: pytest.MonkeyPatch
@@ -561,5 +564,193 @@ class TestEventLoopPortalOptimizations:
 
         unawaited = [w for w in caught if "was never awaited" in str(w.message)]
         assert unawaited == []
+
+
+def test_sync_exists_mkdir_and_temp_dir():
+    """SyncConnection поддерживает files.exists(), files.mkdir() и контекстный менеджер temp_dir()."""
+    with Connection.from_uri("local://").to_sync() as conn:
+        with conn.temp_dir(prefix="uniconn_sync_") as tmp:
+            assert conn.files.exists(tmp) is True
+            with conn.cd(tmp):
+                conn.files.mkdir("configs")
+                conn.files.write_file("configs/app.json", '{"port": 8080}')
+                assert conn.files.exists("configs/app.json") is True
+                res = conn.run(["cat", "configs/app.json"])
+                assert res.json() == {"port": 8080}
+        assert conn.files.exists(tmp) is False
+
+
+def test_sync_connection_run_list_command() -> None:
+    """SyncConnection.run() поддерживает список аргументов."""
+    with Connection.from_uri("local://").to_sync() as conn:
+        res = conn.run(["echo", "sync list command"])
+        assert res.ok
+        assert res.stdout.strip() == "sync list command"
+
+
+class TestEventLoopPortalCoroutineCleanup:
+    """Проверка закрытия корутин в EventLoopPortal.call() при сбоях до планирования в loop."""
+
+    def test_call_closes_coroutine_when_get_loop_fails(self) -> None:
+        portal = EventLoopPortal()
+
+        async def _sample() -> int:
+            return 42
+
+        coro = _sample()
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            patch.object(portal, "get_loop", side_effect=RuntimeError("loop unavailable")),
+        ):
+            warnings.simplefilter("always", RuntimeWarning)
+            with pytest.raises(RuntimeError, match="loop unavailable"):
+                portal.call(coro)
+
+        assert coro.cr_frame is None, "Корутина должна быть закрыта при ошибке get_loop()"
+        runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warnings == []
+
+    def test_call_closes_coroutine_when_run_coroutine_threadsafe_fails(self) -> None:
+        portal = EventLoopPortal()
+        fake_loop = MagicMock()
+
+        async def _sample() -> int:
+            return 42
+
+        coro = _sample()
+
+        def _fail_schedule(wrapped: Any, loop: Any) -> Any:
+            raise RuntimeError("loop is closed")
+
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            patch.object(portal, "get_loop", return_value=fake_loop),
+            patch("uniconn.core.bridge.asyncio.run_coroutine_threadsafe", side_effect=_fail_schedule),
+        ):
+            warnings.simplefilter("always", RuntimeWarning)
+            with pytest.raises(RuntimeError, match="loop is closed"):
+                portal.call(coro)
+
+        assert coro.cr_frame is None, "Корутина должна быть закрыта при ошибке run_coroutine_threadsafe()"
+        runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warnings == []
+
+    def test_iter_async_closes_internal_coroutines_when_scheduling_fails(self) -> None:
+        portal = EventLoopPortal()
+        fake_loop = MagicMock()
+
+        async def _sample_gen():
+            yield 1
+
+        def _fail_schedule(wrapped: Any, loop: Any) -> Any:
+            raise RuntimeError("loop is closed")
+
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            patch.object(portal, "get_loop", return_value=fake_loop),
+            patch("uniconn.core.bridge.asyncio.run_coroutine_threadsafe", side_effect=_fail_schedule),
+        ):
+            warnings.simplefilter("always", RuntimeWarning)
+            with pytest.raises(RuntimeError, match="loop is closed"):
+                list(portal.iter_async(_sample_gen()))
+
+        runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert runtime_warnings == []
+
+
+def test_sync_connection_cd_and_env(tmp_path: Path) -> None:
+    """SyncConnection поддерживает with conn.cd(...) и with conn.env(...)."""
+    with (
+        Connection.from_uri("local://").to_sync() as conn,
+        conn.cd(tmp_path),
+        conn.env(SYNC_KEY="sync_val"),
+    ):
+        res = conn.run(
+            ["python3", "-c", "import os; print(os.getcwd(), os.environ['SYNC_KEY'])"]
+        )
+        cwd_out, val_out = res.stdout.strip().split()
+        assert Path(cwd_out).resolve() == tmp_path.resolve()
+        assert val_out == "sync_val"
+
+
+def test_sync_connection_read_write_and_run_bytes(tmp_path: Path) -> None:
+    """SyncConnection поддерживает files.write_file, files.read_file и run_bytes."""
+    target = tmp_path / "sync.txt"
+    with Connection.from_uri("local://").to_sync() as conn:
+        conn.files.write_file(str(target), "sync content")
+        assert conn.files.read_file(str(target)) == "sync content"
+        raw = conn.run_bytes(["python3", "-c", "import sys; sys.stdout.buffer.write(b'raw_ok')"])
+        assert raw == b"raw_ok"
+
+
+def test_event_loop_portal_and_sync_context_bridge() -> None:
+    """Проверка универсального портала EventLoopPortal и моста контекстных менеджеров."""
+    from uniconn.core.bridge import SyncContextBridge
+
+    portal = EventLoopPortal("TestPortal")
+
+    async def sample_coro(x: int) -> int:
+        return x * 2
+
+    try:
+        assert portal.call(sample_coro(21)) == 42
+
+        state: list[str] = []
+
+        class DummyAsyncCM:
+            async def __aenter__(self) -> str:
+                state.append("enter")
+                return "cm-value"
+
+            async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+                state.append("exit")
+
+        with SyncContextBridge(portal, DummyAsyncCM()) as val:
+            assert val == "cm-value"
+            assert state == ["enter"]
+        assert state == ["enter", "exit"]
+
+        class SuppressingAsyncCM:
+            async def __aenter__(self) -> str:
+                return "ok"
+
+            async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+                return exc_type is ValueError
+
+        with SyncContextBridge(portal, SuppressingAsyncCM()) as val:
+            assert val == "ok"
+            raise ValueError("suppressed")
+
+        with pytest.raises(RuntimeError, match="propagated"):
+            with SyncContextBridge(portal, SuppressingAsyncCM()):
+                raise RuntimeError("propagated")
+    finally:
+        portal.close()
+        assert portal.closed
+
+
+def test_sync_connection_factories_shared_loop_and_reentrant_context() -> None:
+    """SyncConnection поддерживает все фабрики, общий daemon-поток и повторный вход в with."""
+    from uniconn import SyncConnection
+
+    c1 = SyncConnection.from_uri("local://")
+    c2 = SyncConnection.from_dict({"transport": "local"})
+    c3 = c1.copy(dry_run=True)
+
+    with c1:
+        r1 = c1.run("echo first")
+        assert r1.text == "first"
+
+    with c1:
+        r2 = c1.run("echo second")
+        assert r2.text == "second"
+
+    with c2:
+        assert c2.run("echo dict_conn").text == "dict_conn"
+        assert c1._portal.get_loop() is c2._portal.get_loop()
+
+    with c3:
+        assert c3.dry_run is True
+        assert c3.run("echo dry").text == ""
 
 

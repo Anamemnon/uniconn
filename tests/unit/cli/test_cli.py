@@ -1,4 +1,4 @@
-# tests/unit/test_cli.py
+# tests/unit/cli/test_cli.py
 """Тесты для CLI интерфейса"""
 
 from datetime import datetime

@@ -1,3 +1,4 @@
+# tests/unit/cli/test_main_entrypoint.py
 """Unit-тесты для точки входа main.py и dev-сервера документации Sphinx."""
 
 from __future__ import annotations

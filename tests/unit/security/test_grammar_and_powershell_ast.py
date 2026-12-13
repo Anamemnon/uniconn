@@ -316,10 +316,10 @@ class TestPowerShellASTAndRiskClassifier:
             assert assessment.risk_tier == ActionRiskTier.TIER_3_FORBIDDEN
 
 
-class TestAud02Aud03InlineEvalAndHeredoc:
-    """AUD-02 и AUD-03: eval/exec/system без word-boundary бага и разбор quoted/nested heredoc."""
+class TestInlineEvalAndHeredocParsing:
+    """Проверка детекции eval/exec/system без word-boundary бага и разбора quoted/nested heredoc."""
 
-    def test_aud02_inline_eval_exec_system_detected_and_identifier_safe(self) -> None:
+    def test_inline_eval_exec_system_detected_and_identifier_safe(self) -> None:
         from uniconn.security._ast_rules import _INLINE_DESTRUCTIVE_RE
 
         for dangerous in (
@@ -338,7 +338,7 @@ class TestAud02Aud03InlineEvalAndHeredoc:
         assert _INLINE_DESTRUCTIVE_RE.search(safe_cmd) is None
         assert ActionRiskClassifier.classify_command(safe_cmd).risk_tier != ActionRiskTier.TIER_3_FORBIDDEN
 
-    def test_aud03_backslash_quoted_heredoc_and_nested_wrapper_expansion(self) -> None:
+    def test_backslash_quoted_heredoc_and_nested_wrapper_expansion(self) -> None:
         cmd = "bash <<\\EOF\nrm -rf /var/data\nEOF"
         for backend in ("builtin", "auto"):
             ast_obj = CommandASTParser.parse(cmd, backend=backend)
@@ -363,7 +363,7 @@ class TestAud02Aud03InlineEvalAndHeredoc:
             ActionRiskTier.TIER_3_FORBIDDEN,
         )
 
-    def test_aud03_heredoc_exceeding_max_pipeline_length_marks_complexity_exceeded(self) -> None:
+    def test_heredoc_exceeding_max_pipeline_length_marks_complexity_exceeded(self) -> None:
         big_heredoc = (
             "bash <<'EOF'\n"
             "# comment line\n"

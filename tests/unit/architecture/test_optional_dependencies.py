@@ -79,9 +79,10 @@ def test_optional_dependencies_contain_required_extras() -> None:
     assert any("jh2" in dep for dep in extras["gnmi"])
 
     assert "all" in extras
-    assert extras["all"] == [
-        "uniconn[bmc,pve,restconf,netconf,gnmi,serial,telnet,winrm,cli,templates,parsing,otel,security,mcp-http]"
-    ]
+    all_spec = extras["all"][0]
+    assert all_spec.startswith("uniconn[") and all_spec.endswith("]")
+    listed_extras = set(all_spec[len("uniconn[") : -1].split(","))
+    assert listed_extras == set(extras.keys()) - {"all", "dev"}
 
 
 def test_telnet_transport_missing_dependency_hint() -> None:

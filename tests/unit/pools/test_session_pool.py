@@ -1,5 +1,7 @@
-# tests/unit/test_session_pool.py
+# tests/unit/pools/test_session_pool.py
 """Тесты для SSHSessionPool."""
+
+from __future__ import annotations
 
 import asyncio
 from datetime import datetime
@@ -438,7 +440,7 @@ def test_session_pool_validation_and_stats():
 
 @pytest.mark.asyncio
 async def test_session_pool_health_check_drains_without_killing_active_slot() -> None:
-    """B-04: при health_check=True мёртвый слот с in_flight > 0 дренируется, не обрывая активную команду."""
+    """При health_check=True мёртвый слот с in_flight > 0 дренируется, не обрывая активную команду."""
     cmd1_started = asyncio.Event()
     release_cmd1 = asyncio.Event()
     created: list[AsyncMock] = []
@@ -497,7 +499,7 @@ async def test_session_pool_health_check_drains_without_killing_active_slot() ->
 
 @pytest.mark.asyncio
 async def test_session_pool_acquire_slot_balances_by_min_in_flight() -> None:
-    """B-04: _acquire_slot() выбирает открытый слот с минимальным in_flight."""
+    """_acquire_slot() выбирает открытый слот с минимальным in_flight."""
     from uniconn.pool.session_pool import _PooledConnectionSlot
 
     pool = SSHSessionPool("ssh://user@host", max_sessions_per_conn=4, max_connections=2)
@@ -518,7 +520,7 @@ async def test_session_pool_acquire_slot_balances_by_min_in_flight() -> None:
 
 @pytest.mark.asyncio
 async def test_session_pool_mass_close_isolates_close_failures() -> None:
-    """B-04: ошибка close() на одном слоте не мешает закрытию остальных в close(), resize() и check_health()."""
+    """Ошибка close() на одном слоте не мешает закрытию остальных в close(), resize() и check_health()."""
     from uniconn.pool.session_pool import _PooledConnectionSlot
 
     # 1. close() закрывает все слоты, даже если первый падает с OSError
@@ -574,7 +576,7 @@ async def test_session_pool_mass_close_isolates_close_failures() -> None:
 
 
 def test_session_pool_reusable_across_multiple_asyncio_run_loops() -> None:
-    """B-11: SSHSessionPool с ожиданием на _condition переиспользуется между разными asyncio.run()."""
+    """SSHSessionPool с ожиданием на _condition переиспользуется между разными asyncio.run()."""
 
     def _build_conn(*_args: object, **_kwargs: object):
         return make_mock_connection()
@@ -607,8 +609,8 @@ def test_session_pool_reusable_across_multiple_asyncio_run_loops() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aud04_auth_error_does_not_trip_cb_or_scale_down() -> None:
-    """AUD-04: AuthenticationError в SSHSessionPool не ретраится, не режет лимит и не открывает CB."""
+async def test_auth_error_does_not_trip_cb_or_scale_down() -> None:
+    """AuthenticationError в SSHSessionPool не ретраится, не режет лимит и не открывает CB."""
     from uniconn.core.resilience import CircuitState
     from uniconn.exceptions import AuthenticationError
     from uniconn.pool.session_pool import _PooledConnectionSlot
@@ -638,6 +640,348 @@ async def test_aud04_auth_error_does_not_trip_cb_or_scale_down() -> None:
     assert pool._circuit_breaker.state == CircuitState.CLOSED
 
     await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_session_pool_check_health_does_not_block_acquire_and_execute_exhaustion() -> None:
+    """check_health() не удерживает условие пула во время I/O, а исчерпание retry бросает ConnectionError."""
+    import asyncio
+
+    from uniconn.exceptions import ConnectionError as UniconnConnectionError
+
+    spool = SSHSessionPool("local://localhost", max_connections=2, max_sessions_per_conn=2)
+    slow_probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def slow_is_alive(timeout: float | None = None) -> bool:
+        slow_probe_started.set()
+        await release_probe.wait()
+        return True
+
+    slot, _ = await spool._acquire_slot()
+    slot.conn.is_alive = slow_is_alive  # type: ignore[method-assign]
+    await spool._release_slot(slot)
+
+    health_task = asyncio.create_task(spool.check_health(timeout=1.0))
+    await slow_probe_started.wait()
+
+    acquired = await asyncio.wait_for(spool._acquire_slot(), timeout=0.5)
+    await spool._release_slot(acquired[0])
+
+    release_probe.set()
+    assert await health_task >= 1
+    await spool.close()
+
+    spool2 = SSHSessionPool("local://localhost", max_connections=1)
+    spool2._run_on_slot = AsyncMock(return_value=(None, True))  # type: ignore[method-assign]
+    with pytest.raises(UniconnConnectionError, match="exhausted adaptive recovery"):
+        await spool2.run("uname -a")
+    await spool2.close()
+
+
+class TestSSHSessionPoolHealthCheck:
+    """Тесты проверки живости соединений в SSHSessionPool."""
+
+    @pytest.mark.asyncio
+    async def test_check_health_evicts_dead_connections(self):
+        """check_health() закрывает и удаляет мёртвые соединения из пула."""
+        pool = SSHSessionPool("ssh://user@host")
+
+        alive_conn = AsyncMock()
+        alive_conn.is_alive = AsyncMock(return_value=True)
+        alive_conn.close = AsyncMock()
+
+        dead_conn = AsyncMock()
+        dead_conn.is_alive = AsyncMock(return_value=False)
+        dead_conn.close = AsyncMock()
+
+        pool._connections = [alive_conn, dead_conn]
+        pool._semaphores = [asyncio.Semaphore(2), asyncio.Semaphore(2)]
+
+        remaining = await pool.check_health(timeout=2.0)
+        assert remaining == 1
+        assert pool._connections == [alive_conn]
+        dead_conn.close.assert_awaited_once()
+        alive_conn.close.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_health_check_flag_closes_dead_connection_before_run(self):
+        """При health_check=True мёртвое соединение закрывается перед выполнением run()."""
+        conn = AsyncMock()
+        conn._transport = MagicMock(is_connected=True)
+        conn.is_alive = AsyncMock(return_value=False)
+        conn.close = AsyncMock()
+        conn.run = AsyncMock(
+            return_value=Result(
+                exit_code=0,
+                stdout="reconnected",
+                stderr="",
+                duration=0.1,
+                command="uptime",
+                host="host",
+            )
+        )
+
+        with patch("uniconn.pool.session_pool.Connection.from_uri", return_value=conn):
+            pool = SSHSessionPool("ssh://user@host", health_check=True)
+            res = await pool.run("uptime")
+
+        assert res.text == "reconnected"
+        conn.is_alive.assert_awaited_once()
+        conn.close.assert_awaited_once()
+        conn.run.assert_awaited_once()
+
+
+class TestSSHSessionPoolAtomicSlotInit:
+    """Проверка отсутствия double-connect гонок и корректного пробуждения ожидающих корутин."""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_callers_connect_single_slot_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from uniconn import Connection, ConnectionConfig
+
+        connect_calls = 0
+        run_calls = 0
+        connect_started = asyncio.Event()
+        allow_connect_finish = asyncio.Event()
+
+        def fake_from_uri(uri: str, **kwargs: object) -> MagicMock:
+            conn = MagicMock(spec=Connection)
+            conn.config = ConnectionConfig(transport="ssh", host="10.0.0.1")
+            conn.is_connected = False
+
+            async def fake_connect() -> None:
+                nonlocal connect_calls
+                connect_calls += 1
+                connect_started.set()
+                await allow_connect_finish.wait()
+                conn.is_connected = True
+
+            async def fake_run(cmd: str, **kw: object) -> Result:
+                nonlocal run_calls
+                assert conn.is_connected is True
+                run_calls += 1
+                await asyncio.sleep(0.01)
+                return Result(
+                    exit_code=0, stdout=f"ok:{cmd}", stderr="", duration=0.01, command=cmd
+                )
+
+            async def fake_close() -> None:
+                conn.is_connected = False
+
+            conn.connect = AsyncMock(side_effect=fake_connect)
+            conn.run = AsyncMock(side_effect=fake_run)
+            conn.close = AsyncMock(side_effect=fake_close)
+            conn.is_alive = AsyncMock(return_value=True)
+            return conn
+
+        monkeypatch.setattr("uniconn.pool.session_pool.Connection.from_uri", fake_from_uri)
+
+        spool = SSHSessionPool("ssh://10.0.0.1", max_connections=3, max_sessions_per_conn=6)
+        tasks = [asyncio.create_task(spool.run(f"cmd-{i}")) for i in range(5)]
+
+        await asyncio.wait_for(connect_started.wait(), timeout=1.0)
+        await asyncio.sleep(0.03)
+        assert connect_calls == 1
+        assert len(spool._slots) == 1
+
+        allow_connect_finish.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+
+        assert len(results) == 5
+        assert all(r.ok for r in results)
+        assert connect_calls == 1
+        assert run_calls == 5
+        assert len(spool._slots) == 1
+        await spool.close()
+
+    @pytest.mark.asyncio
+    async def test_connect_failure_wakes_waiters_without_hang(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from uniconn import Connection, ConnectionConfig
+        from uniconn.exceptions import ConnectionError
+
+        attempt = 0
+
+        def fake_from_uri(uri: str, **kwargs: object) -> MagicMock:
+            nonlocal attempt
+            attempt += 1
+            my_attempt = attempt
+            conn = MagicMock(spec=Connection)
+            conn.config = ConnectionConfig(transport="ssh", host="10.0.0.2")
+            conn.is_connected = False
+
+            async def fake_connect() -> None:
+                await asyncio.sleep(0.02)
+                if my_attempt == 1:
+                    raise ConnectionError("handshake failed once", host="10.0.0.2")
+                conn.is_connected = True
+
+            async def fake_run(cmd: str, **kw: object) -> Result:
+                return Result(
+                    exit_code=0, stdout=f"ok:{cmd}", stderr="", duration=0.01, command=cmd
+                )
+
+            async def fake_close() -> None:
+                conn.is_connected = False
+
+            conn.connect = AsyncMock(side_effect=fake_connect)
+            conn.run = AsyncMock(side_effect=fake_run)
+            conn.close = AsyncMock(side_effect=fake_close)
+            conn.is_alive = AsyncMock(return_value=True)
+            return conn
+
+        monkeypatch.setattr("uniconn.pool.session_pool.Connection.from_uri", fake_from_uri)
+
+        spool = SSHSessionPool("ssh://10.0.0.2", max_connections=2, max_sessions_per_conn=4)
+        t1 = asyncio.create_task(spool.run("first"))
+        t2 = asyncio.create_task(spool.run("second"))
+
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(t1, t2, return_exceptions=True),
+            timeout=2.0,
+        )
+        errors = [o for o in outcomes if isinstance(o, Exception)]
+        successes = [o for o in outcomes if isinstance(o, Result)]
+        assert len(errors) == 1
+        assert len(successes) == 1
+        assert successes[0].stdout == "ok:second"
+        await spool.close()
+
+    @pytest.mark.asyncio
+    async def test_check_health_skips_in_progress_connecting_slot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """check_health() не должен помечать слот как мёртвый/draining, пока идёт его handshake."""
+        from uniconn import Connection, ConnectionConfig
+
+        connect_started = asyncio.Event()
+        allow_connect_finish = asyncio.Event()
+
+        def fake_from_uri(uri: str, **kwargs: object) -> MagicMock:
+            conn = MagicMock(spec=Connection)
+            conn.config = ConnectionConfig(transport="ssh", host="10.0.0.3")
+            conn.is_connected = False
+
+            async def fake_connect() -> None:
+                connect_started.set()
+                await allow_connect_finish.wait()
+                conn.is_connected = True
+
+            async def fake_run(cmd: str, **kw: object) -> Result:
+                return Result(
+                    exit_code=0, stdout=f"ok:{cmd}", stderr="", duration=0.01, command=cmd
+                )
+
+            async def fake_close() -> None:
+                conn.is_connected = False
+
+            conn.connect = AsyncMock(side_effect=fake_connect)
+            conn.run = AsyncMock(side_effect=fake_run)
+            conn.close = AsyncMock(side_effect=fake_close)
+            conn.is_alive = AsyncMock(return_value=False)
+            return conn
+
+        monkeypatch.setattr("uniconn.pool.session_pool.Connection.from_uri", fake_from_uri)
+
+        spool = SSHSessionPool("ssh://10.0.0.3", max_connections=2, max_sessions_per_conn=4)
+        run_task = asyncio.create_task(spool.run("hello"))
+        await asyncio.wait_for(connect_started.wait(), timeout=1.0)
+
+        live_count = await spool.check_health()
+        assert live_count == 1
+        assert len(spool._slots) == 1
+        assert spool._slots[0].draining is False
+        assert spool._slots[0].closed is False
+        spool._slots[0].conn.is_alive.assert_not_awaited()
+
+        allow_connect_finish.set()
+        res = await asyncio.wait_for(run_task, timeout=2.0)
+        assert res.ok is True
+        await spool.close()
+
+    @pytest.mark.asyncio
+    async def test_ssh_transport_channel_open_error_triggers_adaptive_scale_down_without_disconnect(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Реальный asyncssh.ChannelOpenError оборачивается в ConnectionError и снижает лимит без обрыва TCP."""
+        import asyncssh
+
+        from uniconn import Connection, ConnectionConfig
+        from uniconn.transports._ssh import SSHTransport
+
+        disconnect_calls = 0
+
+        class _FakeProc:
+            def __init__(self, cmd: str, counter: dict[str, int]) -> None:
+                self._cmd = cmd
+                self._counter = counter
+                self.returncode = 0
+                self.stdout = MagicMock()
+                self.stderr = MagicMock()
+
+                async def _read_out() -> str:
+                    await asyncio.sleep(0.06)
+                    return f"ok:{cmd}\n"
+
+                async def _read_err() -> str:
+                    return ""
+
+                self.stdout.read = AsyncMock(side_effect=_read_out)
+                self.stderr.read = AsyncMock(side_effect=_read_err)
+                self.wait = AsyncMock(return_value=None)
+
+            async def __aenter__(self) -> _FakeProc:
+                if self._counter["active"] >= 2:
+                    raise asyncssh.ChannelOpenError(1, "open failed")
+                self._counter["active"] += 1
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                self._counter["active"] = max(0, self._counter["active"] - 1)
+
+        def _make_ssh_conn(uri: str, **kwargs: object) -> Connection:
+            cfg = ConnectionConfig(transport="ssh", host="10.0.0.9")
+            transport = SSHTransport(cfg)
+            counter = {"active": 0}
+            fake_raw = MagicMock()
+            fake_raw.create_process = MagicMock(
+                side_effect=lambda cmd, **kw: _FakeProc(cmd, counter)
+            )
+            fake_raw.is_closed = MagicMock(return_value=False)
+
+            async def fake_connect() -> None:
+                transport._conn = fake_raw
+                transport._connected = True
+
+            async def fake_disconnect() -> None:
+                nonlocal disconnect_calls
+                disconnect_calls += 1
+                transport._connected = False
+                transport._conn = None
+
+            transport.connect = AsyncMock(side_effect=fake_connect)
+            transport.disconnect = AsyncMock(side_effect=fake_disconnect)
+            transport.is_alive = AsyncMock(return_value=True)
+            return Connection(transport=transport, config=cfg, retry_attempts=3)
+
+        monkeypatch.setattr("uniconn.pool.session_pool.Connection.from_uri", _make_ssh_conn)
+
+        async with SSHSessionPool(
+            "ssh://10.0.0.9:2222",
+            max_connections=4,
+            max_sessions_per_conn=6,
+        ) as spool:
+            results = await asyncio.wait_for(
+                asyncio.gather(*(spool.run(f"worker-{i}") for i in range(6))),
+                timeout=3.0,
+            )
+            assert len(results) == 6
+            assert all(r.ok for r in results)
+            assert spool.max_sessions_per_conn <= 2
+            assert disconnect_calls == 0
 
 
 

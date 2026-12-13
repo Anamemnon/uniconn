@@ -11,13 +11,11 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 from uniconn._logging import SecretMaskingFilter
-from uniconn.config.uri import URIParser
 from uniconn.core._shell_quoting import ps_encoded_command, ps_quote
-from uniconn.exceptions import ConfigurationError, UniconnError
+from uniconn.exceptions import ConfigurationError
 from uniconn.mcp.risk_classifier import ActionRiskClassifier, ActionRiskTier
 from uniconn.security import CommandASTParser, PowerShellASTParser
 from uniconn.security.url_validation import validate_outbound_url
-from uniconn.shell.marker_protocol import PosixMarkerProtocol
 
 pytestmark = pytest.mark.fuzz
 
@@ -183,38 +181,3 @@ def test_fuzz_secret_masking_hides_credentials(secret: str, noise: str) -> None:
     bearer_line = f"Authorization: Bearer {secret} {noise}"
     masked_bearer = SecretMaskingFilter._mask_string(bearer_line)
     assert secret not in masked_bearer
-
-
-@_FUZZ_SETTINGS
-@given(raw=st.text(min_size=0, max_size=150))
-def test_fuzz_uri_parser_only_raises_expected_errors(raw: str) -> None:
-    """URIParser.parse либо возвращает валидный ConnectionConfig, либо бросает ConfigurationError/ValueError."""
-    try:
-        cfg = URIParser.parse(raw)
-        assert isinstance(cfg.transport, str)
-    except (UniconnError, ConfigurationError, ValueError):
-        pass
-
-
-@_FUZZ_SETTINGS
-@given(
-    body=st.text(
-        alphabet=st.characters(blacklist_characters="\r\x00"),
-        min_size=0,
-        max_size=120,
-    ),
-    exit_code=st.integers(min_value=0, max_value=255),
-)
-def test_fuzz_posix_marker_protocol_extracts_exact_exit_code(body: str, exit_code: int) -> None:
-    """PosixMarkerProtocol корректно выделяет маркер и код возврата из произвольного вывода."""
-    proto = PosixMarkerProtocol()
-    wrapped = proto.wrap_command("echo test")
-    assert proto.uuid in wrapped
-
-    simulated_output = f"{wrapped}{body}\n__UNICONN_{proto.uuid}__{exit_code}\n"
-    match = proto.search(simulated_output)
-    assert match is not None
-    assert int(match.group(1)) == exit_code
-
-    cleaned = proto.clean_output(simulated_output[: match.start()], "echo test", wrapped)
-    assert f"__UNICONN_{proto.uuid}__" not in cleaned

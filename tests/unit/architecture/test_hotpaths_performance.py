@@ -1,5 +1,5 @@
 # tests/unit/architecture/test_hotpaths_performance.py
-"""Тесты оптимизаций горячих путей, __slots__ и отказа от monkey-patching (v0.11.0)."""
+"""Тесты оптимизаций горячих путей, __slots__ и отказа от monkey-patching."""
 
 from __future__ import annotations
 

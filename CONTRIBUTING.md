@@ -69,6 +69,8 @@ tests/unit/
 ├── transports/      # ssh, telnet, serial, bmc (ipmi/redfish), replay, virtualization, network
 ├── pools/           # ConnectionPool, SSHSessionPool, batch rollout, stream mux
 ├── background/      # BackgroundPool, DiagnosticSession, LogPipeline
+├── mcp/             # MCPServer, MCPHostRegistry, Streamable HTTP, HITL channels
+├── security/        # CommandASTParser, ActionRiskClassifier, PolicyEngine, SSRF/ReDoS
 ├── orchestration/   # Flow, Task, task decorator, DAG barriers
 ├── parsing/         # Structured CLI parsing (jc, ttp, textfsm, json)
 ├── mock/            # In-memory SSH, Telnet, SFTP mock servers

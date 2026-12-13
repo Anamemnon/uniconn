@@ -21,7 +21,6 @@ from typing import Any
 import pytest
 
 from uniconn import Connection, Result
-from uniconn.cli.cmd_mcp import _build_mcp_server_from_args, build_mcp_client_config
 from uniconn.mcp import (
     CHECKPOINT_TOKEN_PREFIX,
     FLOW_CHECKPOINT_NAMESPACE,
@@ -480,7 +479,10 @@ class TestSignedOpaqueCheckpointTokens:
         async def step2_apply(conn: Connection) -> Result:
             step_runs["step2"] += 1
             if fail_step2:
-                return await conn.run("sh -c 'echo boom >&2; exit 2'", raise_on_error=False)
+                return await conn.run(
+                    [sys.executable, "-c", "import sys; sys.stderr.write('boom\\n'); sys.exit(2)"],
+                    raise_on_error=False,
+                )
             return await conn.run("echo applied")
 
         flow = Flow(name="stateless_deploy", tasks=[step2_apply], risk_tier="safe")
@@ -491,54 +493,60 @@ class TestSignedOpaqueCheckpointTokens:
             flows=[flow],
             checkpoint_secret=shared_secret,
         )
-        assert isinstance(server_a.state_store, InMemoryStateStore)
+        server_b: MCPServer | None = None
+        try:
+            assert isinstance(server_a.state_store, InMemoryStateStore)
 
-        resp1 = await server_a.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "uniconn_run_flow",
-                    "arguments": {"flow_name": "stateless_deploy", "targets": ["local"]},
-                },
-            }
-        )
-        assert isinstance(resp1, dict)
-        data1 = json.loads(resp1["result"]["content"][0]["text"])
-        assert data1["ok"] is False
-        assert data1["can_resume"] is True
-        token = data1["checkpoint_token"]
-        assert isinstance(token, str) and token.startswith(CHECKPOINT_TOKEN_PREFIX)
-        assert step_runs == {"step1": 1, "step2": 1}
+            resp1 = await server_a.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "uniconn_run_flow",
+                        "arguments": {"flow_name": "stateless_deploy", "targets": ["local"]},
+                    },
+                }
+            )
+            assert isinstance(resp1, dict)
+            data1 = json.loads(resp1["result"]["content"][0]["text"])
+            assert data1["ok"] is False
+            assert data1["can_resume"] is True
+            token = data1["checkpoint_token"]
+            assert isinstance(token, str) and token.startswith(CHECKPOINT_TOKEN_PREFIX)
+            assert step_runs == {"step1": 1, "step2": 1}
 
-        # Второй совершенно новый MCPServer с пустым InMemoryStateStore (нет общей БД!)
-        server_b = MCPServer(
-            registry=MCPHostRegistry.from_sources(include_local=True),
-            flows=[flow],
-            checkpoint_secret=shared_secret,
-        )
-        assert await server_b.checkpoint_store.list_records() == []
+            # Второй совершенно новый MCPServer с пустым InMemoryStateStore (нет общей БД!)
+            server_b = MCPServer(
+                registry=MCPHostRegistry.from_sources(include_local=True),
+                flows=[flow],
+                checkpoint_secret=shared_secret,
+            )
+            assert await server_b.checkpoint_store.list_records() == []
 
-        fail_step2 = False
-        resp2 = await server_b.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "uniconn_resume_flow",
-                    "arguments": {"checkpoint_token": token},
-                },
-            }
-        )
-        assert isinstance(resp2, dict)
-        assert resp2["result"]["isError"] is False
-        data2 = json.loads(resp2["result"]["content"][0]["text"])
-        assert data2["ok"] is True
-        assert data2["resumed_from"] == data1["run_id"]
-        # step1_prepare не выполнялся повторно!
-        assert step_runs == {"step1": 1, "step2": 2}
+            fail_step2 = False
+            resp2 = await server_b.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "uniconn_resume_flow",
+                        "arguments": {"checkpoint_token": token},
+                    },
+                }
+            )
+            assert isinstance(resp2, dict)
+            assert resp2["result"]["isError"] is False
+            data2 = json.loads(resp2["result"]["content"][0]["text"])
+            assert data2["ok"] is True
+            assert data2["resumed_from"] == data1["run_id"]
+            # step1_prepare не выполнялся повторно!
+            assert step_runs == {"step1": 1, "step2": 2}
+        finally:
+            if server_b is not None:
+                await server_b.close()
+            await server_a.close()
 
     def test_checkpoint_token_security_tamper_expiry_tenant_and_zipbomb(self) -> None:
         secret = "top-secret-key"
@@ -600,79 +608,8 @@ class TestSignedOpaqueCheckpointTokens:
         assert tiny_store.try_encode_token(big_rec) is None
 
 
-class TestCLIStatelessAndStateDBFlags:
-    """Проверки CLI-флагов --stateless, --state-db и :memory: (ноль файлов на диске)."""
-
-    @pytest.mark.asyncio
-    async def test_cli_stateless_and_memory_store_create_zero_files(self, tmp_path: Path) -> None:
-        common_kwargs: dict[str, Any] = {
-            "inventory": None,
-            "parsed_uris": (),
-            "group": None,
-            "host": None,
-            "local": True,
-            "allow_write": False,
-            "allow_sudo": False,
-            "allow_dynamic_uri": False,
-            "dry_run": False,
-            "allowlist": None,
-            "blocklist": None,
-            "audit_log": None,
-            "max_read_bytes": 65536,
-            "hitl": True,
-            "hitl_timeout": 300.0,
-            "hitl_wait": False,
-            "hitl_webhook_url": None,
-            "parsed_flows": (),
-            "policy_engine": "embedded",
-            "policy_preset": "default",
-            "policy_file": None,
-            "opa_url": None,
-            "agent_role": "operator",
-        }
-
-        # 1. --stateless без --state-db -> чистый InMemoryStateStore
-        srv_stateless = _build_mcp_server_from_args(
-            **common_kwargs,
-            hitl_store=None,
-            stateless=True,
-            checkpoint_secret="my-secret",
-        )
-        assert isinstance(srv_stateless.state_store, InMemoryStateStore)
-        assert srv_stateless.checkpoint_store._signing_key == b"my-secret"
-
-        # 2. --state-db :memory: -> чистый InMemoryStateStore
-        srv_mem = _build_mcp_server_from_args(
-            **common_kwargs,
-            hitl_store=":memory:",
-            stateless=False,
-        )
-        assert isinstance(srv_mem.state_store, InMemoryStateStore)
-
-        # 3. Явный --state-db <path> -> SQLiteStateStore WAL
-        db_file = tmp_path / "cli_state.db"
-        srv_sql = _build_mcp_server_from_args(
-            **common_kwargs,
-            hitl_store=str(db_file),
-            stateless=False,
-        )
-        try:
-            assert isinstance(srv_sql.state_store, SQLiteStateStore)
-            assert srv_sql.approval_manager.store is srv_sql.state_store
-            assert srv_sql.checkpoint_store.store is srv_sql.state_store
-            await srv_sql.approval_manager.create_request(
-                target_host="local",
-                tool_name="uniconn_run",
-                risk_tier=ActionRiskTier.TIER_1_MUTATING,
-                command="echo hi",
-            )
-            assert db_file.is_file()
-        finally:
-            await srv_sql.close()
-
-
-class TestReviewRegressionFixes:
-    """Регрессионные тесты на баги, выявленные в ходе ревью слоя StateStore / HITL / Checkpoints."""
+class TestStateStoreRegressionFixes:
+    """Регрессионные тесты слоя StateStore / HITL / Checkpoints."""
 
     @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions check")
     @pytest.mark.asyncio
@@ -774,45 +711,51 @@ class TestReviewRegressionFixes:
             state_store=shared_store,
             flows=[flow],
         )
-        resp1 = await server_a.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "uniconn_run_flow",
-                    "arguments": {"flow_name": "shared_secret_flow", "targets": ["local"]},
-                },
-            }
-        )
-        assert isinstance(resp1, dict)
-        data1 = json.loads(resp1["result"]["content"][0]["text"])
-        token = data1["checkpoint_token"]
+        server_b: MCPServer | None = None
+        try:
+            resp1 = await server_a.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "uniconn_run_flow",
+                        "arguments": {"flow_name": "shared_secret_flow", "targets": ["local"]},
+                    },
+                }
+            )
+            assert isinstance(resp1, dict)
+            data1 = json.loads(resp1["result"]["content"][0]["text"])
+            token = data1["checkpoint_token"]
 
-        # Сервер B стартует "холодным" против того же shared_store без checkpoint_secret
-        server_b = MCPServer(
-            registry=MCPHostRegistry.from_sources(include_local=True),
-            state_store=shared_store,
-            flows=[flow],
-        )
-        assert server_b.checkpoint_store._secret_synced is False
+            # Сервер B стартует "холодным" против того же shared_store без checkpoint_secret
+            server_b = MCPServer(
+                registry=MCPHostRegistry.from_sources(include_local=True),
+                state_store=shared_store,
+                flows=[flow],
+            )
+            assert server_b.checkpoint_store._secret_synced is False
 
-        fail_step = False
-        resp2 = await server_b.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "uniconn_resume_flow",
-                    "arguments": {"checkpoint_token": token},
-                },
-            }
-        )
-        assert isinstance(resp2, dict)
-        assert resp2["result"]["isError"] is False
-        data2 = json.loads(resp2["result"]["content"][0]["text"])
-        assert data2["ok"] is True
+            fail_step = False
+            resp2 = await server_b.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "uniconn_resume_flow",
+                        "arguments": {"checkpoint_token": token},
+                    },
+                }
+            )
+            assert isinstance(resp2, dict)
+            assert resp2["result"]["isError"] is False
+            data2 = json.loads(resp2["result"]["content"][0]["text"])
+            assert data2["ok"] is True
+        finally:
+            if server_b is not None:
+                await server_b.close()
+            await server_a.close()
 
     @pytest.mark.asyncio
     async def test_decode_token_rejects_non_ascii_and_bool_exp_and_cross_tenant_overwrite(self) -> None:
@@ -849,56 +792,8 @@ class TestReviewRegressionFixes:
             await cp_store.record_from_report(report, targets=["local"], run_id="run_shared_id", tenant_id="tenant-b")
 
     @pytest.mark.asyncio
-    async def test_cli_memory_and_stateless_ignore_env_db_and_server_reuses_manager_store(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        # build_mcp_client_config не должен превращать :memory: в путь на диске
-        cfg = build_mcp_client_config(hitl=True, hitl_store=":memory:")
-        cli_args = cfg["mcpServers"]["uniconn"]["args"]
-        idx = cli_args.index("--hitl-store")
-        assert cli_args[idx + 1] == ":memory:"
-
-        # Даже если UNICONN_STATE_DB / UNICONN_FLOW_CHECKPOINT_STORE заданы в env,
-        # --stateless и --state-db :memory: обязаны остаться zero-disk InMemoryStateStore
-        env_db = tmp_path / "env_should_not_be_created.db"
-        env_cp = tmp_path / "env_cp_should_not_be_created.db"
-        monkeypatch.setenv("UNICONN_STATE_DB", str(env_db))
-        monkeypatch.setenv("UNICONN_FLOW_CHECKPOINT_STORE", str(env_cp))
-
-        common_kwargs: dict[str, Any] = {
-            "inventory": None,
-            "parsed_uris": (),
-            "group": None,
-            "host": None,
-            "local": True,
-            "allow_write": False,
-            "allow_sudo": False,
-            "allow_dynamic_uri": False,
-            "dry_run": False,
-            "allowlist": None,
-            "blocklist": None,
-            "audit_log": None,
-            "max_read_bytes": 65536,
-            "hitl": True,
-            "hitl_timeout": 300.0,
-            "hitl_wait": False,
-            "hitl_webhook_url": None,
-            "parsed_flows": (),
-            "policy_engine": "embedded",
-            "policy_preset": "default",
-            "policy_file": None,
-            "opa_url": None,
-            "agent_role": "operator",
-        }
-        srv_stateless = _build_mcp_server_from_args(**common_kwargs, hitl_store=None, stateless=True)
-        assert isinstance(srv_stateless.state_store, InMemoryStateStore)
-        assert isinstance(srv_stateless.checkpoint_store.store, InMemoryStateStore)
-        assert not env_db.exists()
-        assert not env_cp.exists()
-
-        # MCPServer(approval_manager=mgr) переиспользует mgr.store без дублирования
+    async def test_server_reuses_approval_manager_store(self) -> None:
+        """MCPServer(approval_manager=mgr) переиспользует mgr.store без дублирования."""
         custom_store = InMemoryStateStore()
         mgr = ApprovalManager(store=custom_store)
         async with MCPServer(
@@ -907,4 +802,33 @@ class TestReviewRegressionFixes:
         ) as srv:
             assert srv.state_store is custom_store
             assert srv.checkpoint_store.store is custom_store
+
+    @pytest.mark.asyncio
+    async def test_flow_checkpoint_masks_prior_outputs_and_return_values(self) -> None:
+        """FlowCheckpointStore маскирует токены и Bearer-заголовки в prior_outputs и return_value."""
+        from unittest.mock import MagicMock
+
+        store = FlowCheckpointStore()
+        fake_res = MagicMock()
+        fake_res.status = "success"
+        fake_res.skip_reason = None
+        fake_res.task_name = "fetch"
+        fake_res.ok = True
+        fake_res.return_value = {"token": "Bearer secret_jwt_token_123"}
+
+        report = MagicMock()
+        report.run_id = "run_test_masking"
+        report.flow_name = "deploy"
+        report.ok = True
+        report.results = {"app-01": [fake_res]}
+
+        cp = await store.record_from_report(
+            report,
+            targets=["app-01"],
+            prior_outputs={"app-01": {"prev": {"header": "Authorization: Bearer prior_secret_token_999"}}},
+        )
+        dumped = json.dumps(cp.task_outputs_by_host)
+        assert "secret_jwt_token_123" not in dumped
+        assert "prior_secret_token_999" not in dumped
+        assert "***" in dumped
 

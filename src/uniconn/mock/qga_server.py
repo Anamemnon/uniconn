@@ -7,6 +7,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import os
 import re
 import shlex
 import tempfile
@@ -42,7 +43,7 @@ class MockQgaServer:
         if socket_path is not None and len(str(socket_path).encode("utf-8")) <= 90:
             self.socket_path = str(socket_path)
         else:
-            short_base = "/tmp" if Path("/tmp").is_dir() else None
+            short_base = "/tmp" if os.name != "nt" and Path("/tmp").is_dir() else None
             self._tmp_dir = tempfile.TemporaryDirectory(prefix="uqga_", dir=short_base)
             self.socket_path = str(Path(self._tmp_dir.name) / "q.sock")
 

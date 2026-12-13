@@ -336,12 +336,12 @@ async def test_oauth2_oidc_jwks_rotation_scopes_and_rejection_cases() -> None:
         OAuth2OIDCConfig(issuer="https://idp.corp.internal", algorithms=("HS256",))
 
     # 9. SSRF protection rejects private/loopback JWKS URL when allow_private_network=False
-    from uniconn.mcp import OAuth2JWTValidator
+    from uniconn.mcp import MCPAuthError, OAuth2JWTValidator
 
     validator = OAuth2JWTValidator(
         OAuth2OIDCConfig(jwks_url="http://127.0.0.1:9999/jwks.json", allow_private_network=False)
     )
-    with pytest.raises(Exception, match=r"private|loopback|Failed|SSRF|blocked|invalid"):
+    with pytest.raises(MCPAuthError, match=r"Blocked JWKS URL.*(private|loopback)"):
         await validator.validate_token(tok_k1, allow_missing_tenant=True)
 
 
@@ -1161,7 +1161,7 @@ async def test_untagged_verified_caller_cannot_access_tenant_approvals_or_checkp
 
 @pytest.mark.asyncio
 async def test_mtls_intermediate_chain_and_strict_x509_extensions() -> None:
-    """S-06: Проверка цепочки Leaf->Intermediate->Root, BasicConstraints(ca=True), KeyUsage и EKU(CLIENT_AUTH)."""
+    """Проверка цепочки Leaf->Intermediate->Root, BasicConstraints(ca=True), KeyUsage и EKU(CLIENT_AUTH)."""
     from uniconn.mcp import MCPAuthError, MTLSClientCertValidator
 
     now = datetime.now(UTC)

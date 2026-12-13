@@ -19,6 +19,7 @@ from uniconn import (
     Connection,
     ConnectionConfig,
     ConnectionError,
+    FileTransferError,
     TimeoutError,
     URIParser,
     WinRMTransport,
@@ -418,7 +419,7 @@ class TestWinRMTransportExecution:
             assert collected == ["line 1\r\n", "line 2\r\n", "line 3"]
 
     async def test_concurrent_connect_run_and_stream_serialize_protocol_without_deadlock(self) -> None:
-        """B-08: connect(), run() (вкл. _session) и stream() сериализованы и не вызывают deadlock при вложенном run()."""
+        """connect(), run() (вкл. _session) и stream() сериализованы и не вызывают deadlock при вложенном run()."""
 
         class _ThreadCheckingProtocol(FakeWinRMProtocol):
             def __init__(self) -> None:
@@ -540,7 +541,7 @@ class TestWinRMTransportExecution:
             await transport.disconnect()
 
     def test_winrm_transport_reusable_across_multiple_asyncio_run_loops(self) -> None:
-        """B-11: WinRMTransport переиспользуется между двумя последовательными asyncio.run()."""
+        """WinRMTransport переиспользуется между двумя последовательными asyncio.run()."""
         proto = FakeWinRMProtocol()
         fake_mod = _make_fake_winrm_module(proto)
 
@@ -864,7 +865,7 @@ class TestWinRMFileOperationsAndDomainServices:
                     return await orig_run_ps(script, timeout=timeout)
 
                 monkeypatch.setattr(conn.transport, "_run_ps_internal", _fail_second_chunk)
-                with pytest.raises(Exception, match="Mid-stream WinRM failure"):
+                with pytest.raises(FileTransferError, match="Mid-stream WinRM failure"):
                     await conn.files.download("C:\\Temp\\large_stream.bin", mid_fail_dst)
                 assert not mid_fail_dst.exists()
                 assert list(tmp_path.glob(".mid_fail.bin.part_*")) == []
@@ -874,7 +875,7 @@ class TestWinRMFileOperationsAndDomainServices:
 
 
 class TestWinRMPersistentShell:
-    """Тесты P-01: persistent WS-Man shell, ротация по квоте, восстановление и изоляция."""
+    """Тесты persistent WS-Man shell: ротация по квоте, восстановление и изоляция."""
 
     async def test_winrm_persistent_shell_reuse_rotation_and_disconnect(self) -> None:
         class _TrackingProtocol(FakeWinRMProtocol):
@@ -1037,7 +1038,7 @@ class TestWinRMPersistentShell:
 
             # Ошибка протухания в get_command_output сбрасывает persistent shell БЕЗ слепого повтора команды
             proto.fail_next_get_output = True
-            with pytest.raises(Exception, match=r"404|MaxShellRunTime"):
+            with pytest.raises(ConnectionError, match=r"404|MaxShellRunTime"):
                 await transport.run("Write-Output non_idempotent")
             assert len(proto.opened_ids) == 2
             assert transport._persistent_shell_id is None
@@ -1099,7 +1100,7 @@ class TestWinRMPersistentShell:
             # 1-я успешная команда + 2-я команда со сбоем get_command_output заполняют квоту=2
             assert (await transport.run("Write-Output ok1")).ok
             proto.mode = "non_stale_output_fail"
-            with pytest.raises(Exception, match="temporary socket glitch"):
+            with pytest.raises(ConnectionError, match="temporary socket glitch"):
                 await transport.run("Write-Output glitch")
             assert len(proto.opened_ids) == 1
 
@@ -1128,4 +1129,30 @@ class TestWinRMPersistentShell:
                         options={"max_commands_per_shell": bad_val},
                     )
                 )
+
+
+def test_winrm_rejects_cmd_metacharacters_in_cwd() -> None:
+    """WinRMTransport в режиме cmd.exe отклоняет метасимволы команды в cwd."""
+    from uniconn.exceptions import ConfigurationError
+
+    cfg = ConnectionConfig(
+        transport="winrm",
+        host="win-01.internal",
+        username="Administrator",
+        options={"shell": "cmd"},
+    )
+    transport = WinRMTransport(cfg)
+    assert transport.server_cert_validation == "validate"
+
+    for bad_cwd in (r"C:\Temp & whoami", r"C:\Temp | calc", r"C:\Temp%OS%", "C:\\Temp\ncalc"):
+        with pytest.raises(ConfigurationError, match="Unsafe"):
+            transport._prepare_execution("dir", shell_mode="cmd", cwd=bad_cwd)
+
+
+def test_winrm_clixml_blocks_doctype_entity() -> None:
+    """clean_clixml_stderr не раскрывает XML-сущности DOCTYPE (защита от XXE)."""
+    xxe = '#< CLIXML\n<!DOCTYPE foo [<!ENTITY xxe "pwn">]><Objs><S S="Error">boom</S></Objs>'
+    cleaned = clean_clixml_stderr(xxe)
+    assert "boom" in cleaned
+    assert "pwn" not in cleaned
 

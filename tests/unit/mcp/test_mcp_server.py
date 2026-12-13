@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,21 @@ def _extract_tool_payload(response: dict[str, Any]) -> tuple[dict[str, Any], boo
     is_error = bool(result.get("isError", False))
     text = result["content"][0]["text"]
     return json.loads(text), is_error
+
+
+@pytest.fixture
+async def mcp_server_factory() -> AsyncIterator[Callable[..., MCPServer]]:
+    """Создаёт MCPServer и закрывает его хранилища по завершении теста."""
+    servers: list[MCPServer] = []
+
+    def _create(**kwargs: Any) -> MCPServer:
+        server = MCPServer(**kwargs)
+        servers.append(server)
+        return server
+
+    yield _create
+    for server in reversed(servers):
+        await server.close()
 
 
 def test_mask_uri_secrets_redacts_credentials_and_tokens() -> None:
@@ -111,9 +127,11 @@ def test_registry_dynamic_uri_guardrail() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_initialize_ping_and_notifications() -> None:
+async def test_mcp_initialize_ping_and_notifications(
+    mcp_server_factory: Callable[..., MCPServer],
+) -> None:
     """Проверка JSON-RPC рукопожатия initialize, уведомлений и метода ping."""
-    server = MCPServer()
+    server = mcp_server_factory()
 
     init_resp = await server.handle_message(
         {
@@ -141,9 +159,11 @@ async def test_mcp_initialize_ping_and_notifications() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_tools_list_and_resources_discovery() -> None:
+async def test_mcp_tools_list_and_resources_discovery(
+    mcp_server_factory: Callable[..., MCPServer],
+) -> None:
     """Проверка tools/list, resources/list, resources/templates/list и resources/read."""
-    server = MCPServer()
+    server = mcp_server_factory()
 
     tools_resp = await server.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
     assert isinstance(tools_resp, dict)
@@ -198,7 +218,9 @@ async def test_mcp_tools_list_and_resources_discovery() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_execution_and_facts_tools(tmp_path: Path) -> None:
+async def test_mcp_execution_and_facts_tools(
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
+) -> None:
     """Проверка инструментов uniconn_list_hosts, uniconn_ping, uniconn_run, gather_facts и diff_facts."""
     entries = [
         MCPHostEntry(
@@ -230,7 +252,7 @@ async def test_mcp_execution_and_facts_tools(tmp_path: Path) -> None:
         ),
     ]
     registry = MCPHostRegistry(entries=entries)
-    server = MCPServer(registry=registry)
+    server = mcp_server_factory(registry=registry)
 
     # 1. uniconn_list_hosts
     resp_hosts = await server.handle_message(
@@ -304,13 +326,15 @@ async def test_mcp_execution_and_facts_tools(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_file_tools_and_security_guardrails(tmp_path: Path) -> None:
+async def test_mcp_file_tools_and_security_guardrails(
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
+) -> None:
     """Проверка файловых инструментов (read, stat, checksum, write) и политик безопасности."""
     sample = tmp_path / "config.txt"
     sample.write_bytes(b"service_port=8080\n")
 
     # 1. Safe Mode by Default (allow_write=False, allow_sudo=False)
-    safe_server = MCPServer()
+    safe_server = mcp_server_factory()
 
     # Write blocked by default
     write_blocked = await safe_server.handle_message(
@@ -427,7 +451,7 @@ async def test_mcp_file_tools_and_security_guardrails(tmp_path: Path) -> None:
         audit_log_path=str(audit_file),
     )
     write_reg = MCPHostRegistry.from_sources(include_local=True, policy=write_policy)
-    write_server = MCPServer(registry=write_reg)
+    write_server = mcp_server_factory(registry=write_reg)
 
     dest_file = tmp_path / "written.txt"
     write_ok = await write_server.handle_message(
@@ -489,9 +513,11 @@ async def test_mcp_file_tools_and_security_guardrails(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_jsonrpc_batch_error_handling_and_stream_loop() -> None:
+async def test_mcp_jsonrpc_batch_error_handling_and_stream_loop(
+    mcp_server_factory: Callable[..., MCPServer],
+) -> None:
     """Проверка батчей JSON-RPC 2.0, строгой валидации params и потокового цикла serve_streams."""
-    server = MCPServer()
+    server = mcp_server_factory()
 
     # Parse error
     bad_json = await server.handle_json_line("{not valid json")
@@ -569,7 +595,9 @@ async def test_mcp_jsonrpc_batch_error_handling_and_stream_loop() -> None:
 
 @pytest.mark.asyncio
 async def test_mcp_blocks_obfuscated_tier3_commands_even_without_guardrails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_server_factory: Callable[..., MCPServer],
 ) -> None:
     """TIER_3_FORBIDDEN команды (в т.ч. обфусцированные) блокируются в uniconn_run и uniconn_propose_action."""
     from uniconn.mcp.models import HITLPolicy
@@ -587,7 +615,7 @@ async def test_mcp_blocks_obfuscated_tier3_commands_even_without_guardrails(
         hitl=HITLPolicy(enabled=True, store_path=str(tmp_path / "approvals.json")),
     )
     registry = MCPHostRegistry.from_sources(include_local=True, policy=policy)
-    server = MCPServer(registry=registry)
+    server = mcp_server_factory(registry=registry)
 
     entry = registry.get_entry("local")
     assert entry is not None
@@ -635,7 +663,7 @@ async def test_mcp_blocks_obfuscated_tier3_commands_even_without_guardrails(
 
 @pytest.mark.asyncio
 async def test_mcp_read_file_enforces_sensitive_path_blocklist_and_policy_guardrails(
-    tmp_path: Path,
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
 ) -> None:
     """uniconn_read_file блокирует чувствительные системные файлы, path traversal и правила policy DENY."""
     from uniconn.security.models import PolicyGuardrailConfig
@@ -665,7 +693,7 @@ async def test_mcp_read_file_enforces_sensitive_path_blocklist_and_policy_guardr
         ),
     )
     registry = MCPHostRegistry.from_sources(include_local=True, policy=policy)
-    server = MCPServer(registry=registry)
+    server = mcp_server_factory(registry=registry)
 
     # 1. Sensitive system paths and traversals are blocked with PermissionError
     for dangerous_path in (
@@ -752,7 +780,7 @@ async def test_mcp_read_file_enforces_sensitive_path_blocklist_and_policy_guardr
 
 @pytest.mark.asyncio
 async def test_mcp_evaluate_policy_denies_forbidden_when_guardrails_disabled_and_propose_read(
-    tmp_path: Path,
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
 ) -> None:
     """evaluate_policy всегда отклоняет TIER_3_FORBIDDEN, а propose_action поддерживает uniconn_read_file."""
     from uniconn.security.models import PolicyGuardrailConfig
@@ -764,7 +792,7 @@ async def test_mcp_evaluate_policy_denies_forbidden_when_guardrails_disabled_and
         guardrails=PolicyGuardrailConfig(enabled=False),
     )
     registry = MCPHostRegistry.from_sources(include_local=True, policy=policy)
-    server = MCPServer(registry=registry)
+    server = mcp_server_factory(registry=registry)
 
     # 1. evaluate_policy with guardrails disabled still reports DENY / allowed=False for TIER_3_FORBIDDEN
     eval_cmd_resp = await server.handle_message(
@@ -853,7 +881,7 @@ async def test_mcp_evaluate_policy_denies_forbidden_when_guardrails_disabled_and
 async def test_mcp_write_file_and_propose_authorize_before_diff_and_enforce_stat_limits(
     tmp_path: Path,
 ) -> None:
-    """S-01: write_file и propose_action проверяют политики/запрещённые пути до чтения и соблюдают stat()."""
+    """write_file и propose_action проверяют политики/запрещённые пути до чтения и соблюдают stat()."""
     from unittest.mock import AsyncMock, MagicMock
 
     from uniconn.exceptions import PolicyViolationError
@@ -872,92 +900,101 @@ async def test_mcp_write_file_and_propose_authorize_before_diff_and_enforce_stat
     )
     reg = MCPHostRegistry.from_sources(include_local=True, policy=policy)
     server = MCPServer(registry=reg)
+    op_server: MCPServer | None = None
+    try:
+        conn_calls = 0
+        orig_create = reg.create_connection
 
-    conn_calls = 0
-    orig_create = reg.create_connection
+        def _spy_create(*args: Any, **kwargs: Any) -> Any:
+            nonlocal conn_calls
+            conn_calls += 1
+            return orig_create(*args, **kwargs)
 
-    def _spy_create(*args: Any, **kwargs: Any) -> Any:
-        nonlocal conn_calls
-        conn_calls += 1
-        return orig_create(*args, **kwargs)
+        reg.create_connection = _spy_create  # type: ignore[method-assign]
 
-    reg.create_connection = _spy_create  # type: ignore[method-assign]
-
-    # 1. Запрещённый путь (/etc/shadow, /dev/zero) и отказ политики (readonly) не открывают соединение
-    for bad_path in ("/etc/shadow", "/dev/zero", str(tmp_path / "app.conf")):
-        for tool_name, args in (
-            ("uniconn_write_file", {"target": "local", "path": bad_path, "content": "x"}),
-            (
-                "uniconn_propose_action",
-                {"tool_name": "uniconn_write_file", "target": "local", "path": bad_path, "content": "x"},
-            ),
+        # 1. Запрещённый путь (/etc/shadow, /dev/zero -> PermissionError) и отказ политики (readonly -> PolicyViolationError) не открывают соединение
+        for bad_path, expected_exc in (
+            ("/etc/shadow", PermissionError),
+            ("/dev/zero", PermissionError),
+            (str(tmp_path / "app.conf"), PolicyViolationError),
         ):
-            with pytest.raises((PermissionError, PolicyViolationError)):
-                if tool_name == "uniconn_write_file":
-                    await server._tool_write_file(args)
-                else:
-                    await server._tool_propose_action(args)
-    assert conn_calls == 0
+            for tool_name, args in (
+                ("uniconn_write_file", {"target": "local", "path": bad_path, "content": "x"}),
+                (
+                    "uniconn_propose_action",
+                    {"tool_name": "uniconn_write_file", "target": "local", "path": bad_path, "content": "x"},
+                ),
+            ):
+                with pytest.raises(expected_exc):
+                    if tool_name == "uniconn_write_file":
+                        await server._tool_write_file(args)
+                    else:
+                        await server._tool_propose_action(args)
+        assert conn_calls == 0
 
-    # 2. Файл > max_diff_preview_bytes: проверяется через stat(), содержимое не вычитывается
-    big_file = tmp_path / "huge.log"
-    big_file.write_bytes(b"A" * 4096)
+        # 2. Файл > max_diff_preview_bytes: проверяется через stat(), содержимое не вычитывается
+        big_file = tmp_path / "huge.log"
+        big_file.write_bytes(b"A" * 4096)
 
-    op_policy = MCPSecurityPolicy(
-        allow_write=True,
-        max_diff_preview_bytes=1024,
-        hitl=HITLPolicy(
-            enabled=True,
-            require_approval_for=("MUTATING", "DESTRUCTIVE"),
-            store_path=str(tmp_path / "hitl2.json"),
-        ),
-    )
-    op_reg = MCPHostRegistry.from_sources(include_local=True, policy=op_policy)
-    op_server = MCPServer(registry=op_reg)
-    res_big = await op_server._tool_write_file(
-        {"target": "local", "path": str(big_file), "content": "replaced\n"}
-    )
-    assert res_big["status"] == "PENDING_APPROVAL"
-    assert "exceeds max_diff_preview_bytes" in str(res_big["diff"])
-
-    # 3. Устройство (is_file=False, is_symlink=False) блокируется через stat() без чтения файла
-    dev_conn = MagicMock()
-    dev_conn.files = MagicMock()
-    dev_conn.files.exists = AsyncMock(return_value=True)
-    dev_conn.files.stat = AsyncMock(return_value={"is_file": False, "is_dir": False, "is_symlink": False, "size": 0})
-    dev_conn.files.read_file = AsyncMock(side_effect=AssertionError("read_file must not be called on device"))
-
-    class _FakeCM:
-        async def __aenter__(self) -> Any:
-            return dev_conn
-
-        async def __aexit__(self, *_: Any) -> None:
-            return None
-
-    op_reg.create_connection = lambda *_a, **_kw: _FakeCM()  # type: ignore[method-assign]
-    with pytest.raises(PermissionError, match="non-regular file or device"):
-        await op_server._tool_write_file(
-            {"target": "local", "path": str(tmp_path / "fake_dev"), "content": "x"}
+        op_policy = MCPSecurityPolicy(
+            allow_write=True,
+            max_diff_preview_bytes=1024,
+            hitl=HITLPolicy(
+                enabled=True,
+                require_approval_for=("MUTATING", "DESTRUCTIVE"),
+                store_path=str(tmp_path / "hitl2.json"),
+            ),
         )
-
-    # 4. Симлинк (is_symlink=True, is_file=False) также отклоняется без чтения/записи цели
-    dev_conn.files.stat = AsyncMock(
-        return_value={"is_file": False, "is_dir": False, "is_symlink": True, "size": 9}
-    )
-    with pytest.raises(PermissionError, match="non-regular file or device"):
-        await op_server._tool_write_file(
-            {"target": "local", "path": str(tmp_path / "fake_symlink"), "content": "x"}
+        op_reg = MCPHostRegistry.from_sources(include_local=True, policy=op_policy)
+        op_server = MCPServer(registry=op_reg)
+        res_big = await op_server._tool_write_file(
+            {"target": "local", "path": str(big_file), "content": "replaced\n"}
         )
-    with pytest.raises(PermissionError, match="non-regular file or device"):
-        await op_server._tool_read_file({"target": "local", "path": str(tmp_path / "fake_symlink")})
+        assert res_big["status"] == "PENDING_APPROVAL"
+        assert "exceeds max_diff_preview_bytes" in str(res_big["diff"])
+
+        # 3. Устройство (is_file=False, is_symlink=False) блокируется через stat() без чтения файла
+        dev_conn = MagicMock()
+        dev_conn.files = MagicMock()
+        dev_conn.files.exists = AsyncMock(return_value=True)
+        dev_conn.files.stat = AsyncMock(return_value={"is_file": False, "is_dir": False, "is_symlink": False, "size": 0})
+        dev_conn.files.read_file = AsyncMock(side_effect=AssertionError("read_file must not be called on device"))
+
+        class _FakeCM:
+            async def __aenter__(self) -> Any:
+                return dev_conn
+
+            async def __aexit__(self, *_: Any) -> None:
+                return None
+
+        op_reg.create_connection = lambda *_a, **_kw: _FakeCM()  # type: ignore[method-assign]
+        with pytest.raises(PermissionError, match="non-regular file or device"):
+            await op_server._tool_write_file(
+                {"target": "local", "path": str(tmp_path / "fake_dev"), "content": "x"}
+            )
+
+        # 4. Симлинк (is_symlink=True, is_file=False) также отклоняется без чтения/записи цели
+        dev_conn.files.stat = AsyncMock(
+            return_value={"is_file": False, "is_dir": False, "is_symlink": True, "size": 9}
+        )
+        with pytest.raises(PermissionError, match="non-regular file or device"):
+            await op_server._tool_write_file(
+                {"target": "local", "path": str(tmp_path / "fake_symlink"), "content": "x"}
+            )
+        with pytest.raises(PermissionError, match="non-regular file or device"):
+            await op_server._tool_read_file({"target": "local", "path": str(tmp_path / "fake_symlink")})
+    finally:
+        await server.close()
+        if op_server is not None:
+            await op_server.close()
 
 
 
 @pytest.mark.asyncio
 async def test_mcp_ping_facts_and_diff_facts_enforce_policy_and_concurrency_cap(
-    tmp_path: Path,
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
 ) -> None:
-    """S-03: uniconn_ping, gather_facts, diff_facts и resource /facts проверяют Policy-as-Code и max_concurrent_hosts."""
+    """uniconn_ping, gather_facts, diff_facts и resource /facts проверяют Policy-as-Code и max_concurrent_hosts."""
     from unittest.mock import AsyncMock, MagicMock
 
     from uniconn.exceptions import PolicyViolationError
@@ -994,7 +1031,7 @@ async def test_mcp_ping_facts_and_diff_facts_enforce_policy_and_concurrency_cap(
         ),
     )
     reg = MCPHostRegistry.from_dict(hosts_cfg, policy=policy)
-    server = MCPServer(registry=reg)
+    server = mcp_server_factory(registry=reg)
 
     # 1. Policy DENY blocks ping (even in multi-target batch), gather_facts, resource /facts, and diff_facts
     with pytest.raises(PolicyViolationError, match="db-prod"):
@@ -1037,9 +1074,9 @@ async def test_mcp_ping_facts_and_diff_facts_enforce_policy_and_concurrency_cap(
 
 @pytest.mark.asyncio
 async def test_mcp_read_file_streams_bounded_chunks_and_skips_head_fallback(
-    tmp_path: Path,
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
 ) -> None:
-    """S-08: _tool_read_file читает чанками через iter_file_chunks с досрочным закрытием, не трогая shell."""
+    """_tool_read_file читает чанками через iter_file_chunks с досрочным закрытием, не трогая shell."""
     from unittest.mock import AsyncMock, MagicMock
 
     big_file = tmp_path / "large.txt"
@@ -1047,7 +1084,7 @@ async def test_mcp_read_file_streams_bounded_chunks_and_skips_head_fallback(
 
     policy = MCPSecurityPolicy(max_read_bytes=2048)
     reg = MCPHostRegistry.from_sources(include_local=True, policy=policy)
-    server = MCPServer(registry=reg)
+    server = mcp_server_factory(registry=reg)
 
     # 1. На LocalTransport (FileCapableTransport) читает потоково без вызова conn.run("head -c ...")
     orig_create = reg.create_connection
@@ -1125,10 +1162,10 @@ async def test_mcp_read_file_streams_bounded_chunks_and_skips_head_fallback(
 
 
 @pytest.mark.asyncio
-async def test_mcp_review_checksum_per_host_policy_and_streaming_diff_truncation(
-    tmp_path: Path,
+async def test_mcp_checksum_per_host_policy_and_streaming_diff_truncation(
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
 ) -> None:
-    """Ревью S-01/S-03/S-08: per-host policy в checksum, diff truncation без stat.size и FileNotFoundError."""
+    """Per-host policy в checksum, diff truncation без stat.size и FileNotFoundError."""
     from uniconn.exceptions import PolicyViolationError
     from uniconn.mcp import HITLPolicy
     from uniconn.result import Result
@@ -1164,7 +1201,7 @@ async def test_mcp_review_checksum_per_host_policy_and_streaming_diff_truncation
             )
         ),
     )
-    chk_srv = MCPServer(registry=chk_reg)
+    chk_srv = mcp_server_factory(registry=chk_reg)
     with pytest.raises(PolicyViolationError, match="prod-secret"):
         await chk_srv._tool_checksum(
             {"targets": ["dev-ok", "prod-secret"], "path": str(f_ok)}
@@ -1181,7 +1218,7 @@ async def test_mcp_review_checksum_per_host_policy_and_streaming_diff_truncation
             hitl=HITLPolicy(enabled=True, store_path=str(tmp_path / "hitl_diff.json")),
         ),
     )
-    diff_srv = MCPServer(registry=diff_reg)
+    diff_srv = mcp_server_factory(registry=diff_reg)
     orig_create = diff_reg.create_connection
 
     class _NoSizeStatCM:
@@ -1242,7 +1279,7 @@ async def test_mcp_review_checksum_per_host_policy_and_streaming_diff_truncation
         async def __aexit__(self, *_: Any) -> None:
             return None
 
-    read_srv = MCPServer(registry=MCPHostRegistry.from_sources(include_local=True))
+    read_srv = mcp_server_factory(registry=MCPHostRegistry.from_sources(include_local=True))
     read_srv.registry.create_connection = lambda *_a, **_kw: _FnfCM()  # type: ignore[method-assign]
     with pytest.raises(FileNotFoundError):
         await read_srv._tool_read_file({"target": "local", "path": "/missing.txt"})
@@ -1250,7 +1287,7 @@ async def test_mcp_review_checksum_per_host_policy_and_streaming_diff_truncation
     # 4. uniconn_write_file с approval_id (из propose_action) сверяет HMAC по diff даже при hitl.enabled=False
     target_wfile = tmp_path / "proposed_write.txt"
     target_wfile.write_text("old-line\n", encoding="utf-8")
-    propose_srv = MCPServer(
+    propose_srv = mcp_server_factory(
         registry=MCPHostRegistry.from_sources(
             include_local=True,
             policy=MCPSecurityPolicy(
@@ -1281,6 +1318,255 @@ async def test_mcp_review_checksum_per_host_policy_and_streaming_diff_truncation
     )
     assert write_out["approval"]["approval_id"] == appr_id
     assert target_wfile.read_text(encoding="utf-8") == "new-line\n"
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_evaluate_policy_tool_and_guardrails_resource(
+    tmp_path: Path,
+) -> None:
+    """MCPServer: uniconn_evaluate_policy, отказ uniconn_run и ресурс uniconn://security/guardrails."""
+    from uniconn.mcp import HITLPolicy
+    from uniconn.security import PolicyGuardrailConfig
+
+    store_path = tmp_path / "mcp_approvals.json"
+    pol = MCPSecurityPolicy(
+        allow_write=True,
+        allow_sudo=True,
+        hitl=HITLPolicy(enabled=True, store_path=str(store_path)),
+        guardrails=PolicyGuardrailConfig(
+            enabled=True,
+            preset="least-privilege",
+            default_role="readonly",
+        ),
+    )
+    entry = MCPHostEntry(
+        name="prod-node",
+        uri="local://",
+        masked_uri="local://",
+        transport="local",
+        groups=("prod",),
+    )
+    registry = MCPHostRegistry(policy=pol, entries=[entry])
+    server = MCPServer(registry=registry)
+    try:
+        eval_resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "uniconn_evaluate_policy",
+                    "arguments": {
+                        "target": "prod-node",
+                        "command": "apt-get update && apt-get install -y curl",
+                        "role": "readonly",
+                    },
+                },
+            }
+        )
+        assert isinstance(eval_resp, dict)
+        eval_data = json.loads(eval_resp["result"]["content"][0]["text"])
+        assert eval_data["decision"] == "DENY"
+        assert eval_data["allowed"] is False
+
+        run_resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "uniconn_run",
+                    "arguments": {
+                        "target": "prod-node",
+                        "command": "apt-get install -y nginx",
+                        "role": "readonly",
+                    },
+                },
+            }
+        )
+        assert isinstance(run_resp, dict)
+        assert run_resp["result"]["isError"] is True
+        err_data = json.loads(run_resp["result"]["content"][0]["text"])
+        assert err_data["error"] == "PolicyViolationError"
+        assert err_data["decision"] == "DENY"
+        assert "readonly_role_guard" in err_data["rule_names"]
+
+        res_resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": {"uri": "uniconn://security/guardrails"},
+            }
+        )
+        assert isinstance(res_resp, dict)
+        res_data = json.loads(res_resp["result"]["contents"][0]["text"])
+        assert res_data["guardrails"]["preset"] == "least-privilege"
+    finally:
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_evaluate_unregistered_prod_target_and_declarative_flow_rule() -> None:
+    """uniconn_evaluate_policy классифицирует незарегистрированный prod-таргет, а flow-правило блокирует role."""
+    from uniconn.security import (
+        EmbeddedPolicyEngine,
+        PolicyDecision,
+        PolicyGuardrailConfig,
+        build_auth_context,
+        load_declarative_rules,
+    )
+
+    rules = load_declarative_rules(
+        {
+            "rules": [
+                {
+                    "id": "block-db-flow-for-junior",
+                    "decision": "DENY",
+                    "flow_name": "db_migrate",
+                    "role": "junior-ai",
+                    "message": "Junior AI cannot run db_migrate flow",
+                }
+            ]
+        }
+    )
+    engine = EmbeddedPolicyEngine(preset="prod-guard", declarative_rules=rules)
+    ctx = build_auth_context(
+        role="junior-ai",
+        host="prod-db-99",
+        environment="prod",
+        tool_name="uniconn_run_flow",
+        flow_name="db_migrate",
+        flow_tasks=("backup", "migrate"),
+        risk_tier="MUTATING",
+    )
+    res = await engine.evaluate(ctx)
+    assert res.decision == PolicyDecision.DENY
+    assert "block-db-flow-for-junior" in res.rule_names
+
+    policy = MCPSecurityPolicy(
+        guardrails=PolicyGuardrailConfig(enabled=True, preset="prod-guard"),
+    )
+    entry = MCPHostEntry(
+        name="dev-box",
+        uri="local://",
+        masked_uri="local://",
+        transport="local",
+        groups=("dev",),
+    )
+    registry = MCPHostRegistry(policy=policy, entries=[entry])
+    server = MCPServer(registry=registry)
+    try:
+        eval_resp = await server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "uniconn_evaluate_policy",
+                    "arguments": {
+                        "target": "prod-db-99",
+                        "command": "systemctl restart nginx",
+                        "sudo": True,
+                        "role": "operator",
+                    },
+                },
+            }
+        )
+        assert isinstance(eval_resp, dict)
+        eval_data = json.loads(eval_resp["result"]["content"][0]["text"])
+        assert eval_data["auth_context"]["resource"]["host"] == "prod-db-99"
+        assert eval_data["auth_context"]["resource"]["environment"] == "production"
+        assert eval_data["decision"] == "REQUIRE_APPROVAL"
+    finally:
+        await server.close()
+
+
+def test_mcp_dynamic_uri_blocks_dangerous_transports_and_options() -> None:
+    """MCPHostRegistry отклоняет локальные/интерактивные транспорты и опасные query-опции при allow_dynamic_uri=True."""
+    registry = MCPHostRegistry(policy=MCPSecurityPolicy(allow_dynamic_uri=True))
+    for bad_uri in (
+        "local://",
+        "replay:///tmp/cassette.json",
+        "serial:///dev/ttyUSB0",
+        "uart://COM3",
+        "qga:///var/run/qemu-ga.sock",
+        "qemu-ga://hypervisor/vm1?backend=virsh",
+        "qga://?backend=pipe&pipe=\\\\.\\pipe\\qga-vm1",
+        "ssh://ops@10.0.0.1?proxy_command=id",
+        "ssh://ops@10.0.0.1?proxy=bastion.internal",
+        "ssh://ops@10.0.0.1?use_agent=true",
+        "ssh://ops@10.0.0.1?agent_path=/tmp/agent.sock",
+        "ssh://ops@10.0.0.1?client_cert=/root/.ssh/id.cert",
+        "ssh://ops@10.0.0.1?client_key=/root/.ssh/id_rsa",
+        "winrm://ops@10.0.0.1?ca_cert=/etc/ca.pem",
+        "pve://ops@10.0.0.1?verify_ssl=/etc/ca.pem",
+        "gnmi://10.0.0.1?verify_tls=/etc/ca.pem",
+        "ssh://ops@10.0.0.1?client_keys=id_rsa",
+        "ssh://ops@10.0.0.1?agent_forwarding=true",
+        "ssh://ops@10.0.0.1?_adaptive_session_pool=true",
+        "ssh://ops@10.0.0.1?password=file:///etc/passwd",
+        "ssh://ops:file%3A%2F%2F%2Fetc%2Fpasswd@10.0.0.1",
+        "ssh://ops@10.0.0.1?key_file=/root/.ssh/id_rsa",
+        "ssh://ops@10.0.0.1?known_hosts=/tmp/kh",
+        "ssh://ops@10.0.0.1?socks_proxy=127.0.0.1:1080",
+    ):
+        with pytest.raises(PermissionError):
+            registry.get_entry(bad_uri)
+
+    telnet_entry = registry.get_entry("telnet://10.0.0.1")
+    assert telnet_entry.transport == "telnet"
+    wsman_entry = registry.get_entry("wsman://admin:pw@10.0.0.2")
+    assert wsman_entry.transport == "wsman"
+    pve_entry = registry.get_entry("pve://ops@10.0.0.3?verify_ssl=false")
+    assert pve_entry.transport == "pve"
+    ssh_conn = registry.create_connection("ssh://ops@10.0.0.1")
+    assert ssh_conn.config.options.get("use_agent") is False
+    assert ssh_conn.config.ssh_config is False
+    assert ssh_conn.config.options.get("ssh_config") is False
+
+    netconf_conn = registry.create_connection("netconf://ops@10.0.0.1")
+    assert netconf_conn.config.options.get("use_agent") is False
+    assert netconf_conn.config.ssh_config is False
+
+
+@pytest.mark.asyncio
+async def test_mcp_run_ignores_client_supplied_role_override() -> None:
+    """uniconn_run игнорирует роль admin из аргументов клиента при strict default_role=readonly."""
+    from uniconn.exceptions import PolicyViolationError
+    from uniconn.security import PolicyGuardrailConfig
+
+    entry = MCPHostEntry(
+        name="prod1",
+        uri="local://",
+        masked_uri="local://",
+        transport="local",
+        host="prod1",
+        groups=("production",),
+        raw_config={"uri": "local://", "environment": "production"},
+    )
+    registry = MCPHostRegistry(
+        policy=MCPSecurityPolicy(
+            guardrails=PolicyGuardrailConfig(
+                enabled=True,
+                preset="strict",
+                default_role="readonly",
+            )
+        ),
+        entries=[entry],
+    )
+    server = MCPServer(registry=registry)
+    try:
+        with pytest.raises(PolicyViolationError, match="readonly"):
+            await server._tool_run(
+                {
+                    "target": "prod1",
+                    "command": "mkdir /tmp/should_be_denied",
+                    "role": "admin",
+                }
+            )
+    finally:
+        await server.close()
 
 
 

@@ -1,4 +1,4 @@
-# tests/unit/transports/test_pytest_plugin.py
+# tests/unit/core/test_pytest_plugin.py
 """Unit-тесты для uniconn pytest плагина, фикстуры uniconn_cassette и санитизации кассет."""
 
 from __future__ import annotations

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from uniconn import (
@@ -179,3 +181,58 @@ def test_flow_to_rich_tree_renders_cleanly() -> None:
     tree = flow.to_rich_tree()
     assert "tree_test" in str(tree.label)
     assert len(tree.children) == 2
+
+
+@pytest.mark.asyncio
+async def test_task_parameter_injection_from_flow_context_vars() -> None:
+    """Параметры сигнатуры @task должны автоматически подставляться из FlowContext.vars."""
+    observed: list[tuple[str, str, int, bool]] = []
+
+    @task(name="deploy_step", tags=["deploy"])
+    async def deploy_step(
+        conn: Connection,
+        ctx: FlowContext,
+        host: str,
+        version: str,
+        replicas: int = 3,
+        canary: bool = False,
+    ) -> dict[str, Any]:
+        observed.append((host, version, replicas, canary))
+        ctx.set("deployed_version", version)
+        return {"host": host, "version": version, "replicas": replicas, "canary": canary}
+
+    flow = Flow(
+        name="inject_demo",
+        tasks=[deploy_step],
+        description="Demo flow with parameter injection.",
+    )
+
+    async with Connection.from_uri("local://") as conn:
+        report = await flow.run(conn, vars={"version": "2.4.0", "canary": True})
+
+    assert report.ok is True
+    assert len(observed) == 1
+    host_val, ver_val, rep_val, can_val = observed[0]
+    assert host_val == "localhost"
+    assert ver_val == "2.4.0"
+    assert rep_val == 3
+    assert can_val is True
+
+
+@pytest.mark.asyncio
+async def test_task_missing_required_parameter_raises_clear_error() -> None:
+    """Если обязательный типизированный параметр @task отсутствует в ctx.vars, задача фиксирует ошибку."""
+
+    @task(name="require_version")
+    async def require_version(conn: Connection, version: str) -> str:
+        return version
+
+    flow = Flow(name="missing_var_flow", tasks=[require_version])
+    async with Connection.from_uri("local://") as conn:
+        report = await flow.run(conn, vars={})
+
+    assert report.ok is False
+    host_res = report.for_host("localhost")
+    assert len(host_res) == 1
+    assert host_res[0].status == "failed"
+    assert "missing required flow variable 'version'" in (host_res[0].error or "")

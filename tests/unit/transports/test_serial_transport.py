@@ -1,13 +1,22 @@
-# tests/unit/test_serial_transport.py
+# tests/unit/transports/test_serial_transport.py
 """Тесты для SerialTransport"""
 
+from __future__ import annotations
+
 import asyncio
+import queue
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from uniconn.config.models import ConnectionConfig
-from uniconn.exceptions import ConnectionError
+from uniconn.exceptions import CapabilityNotSupportedError, ConfigurationError, ConnectionError
+from uniconn.transports import SerialTransport, ZmodemSubprocessAdapter
+from uniconn.transports._serial_threaded import ThreadedSerialWriter, should_use_threaded_serial
 
 
 @pytest.fixture
@@ -30,11 +39,10 @@ def mock_serial_asyncio(mocker):
     serial_asyncio_mock = MagicMock()
 
     reader = mocker.AsyncMock()
-    writer = mocker.AsyncMock()
-    writer.write = MagicMock()
+    writer = MagicMock()
     writer.drain = mocker.AsyncMock()
-    writer.close = MagicMock()
     writer.wait_closed = mocker.AsyncMock()
+    writer.is_closing = MagicMock(return_value=False)
 
     serial_asyncio_mock.open_serial_connection = mocker.AsyncMock(
         return_value=(reader, writer)
@@ -918,4 +926,457 @@ class TestSerialPortDiscovery:
             lines.append(line)
 
         assert lines == ["NMEA sentence 1", "NMEA sentence 2"]
+
+
+class _FakeSerialDevice:
+    """Потокобезопасный имитатор ``serial.Serial`` для тестирования ``ThreadedSerialWriter``."""
+
+    def __init__(
+        self,
+        port: str = "COM4",
+        *,
+        on_write: Callable[[bytes, _FakeSerialDevice], None] | None = None,
+        timeout: float = 0.05,
+        **kwargs: Any,
+    ) -> None:
+        self.port = port
+        self.timeout = timeout
+        self.kwargs = kwargs
+        self.is_open = True
+        self.dtr = False
+        self.rts = False
+        self.cts = True
+        self.dsr = True
+        self.ri = False
+        self.cd = True
+        self.break_calls: list[float] = []
+        self.written: list[bytes] = []
+        self._rx_queue: queue.Queue[bytes] = queue.Queue()
+        self._on_write = on_write
+        self._lock = threading.Lock()
+
+    def feed_rx(self, data: bytes) -> None:
+        self._rx_queue.put(data)
+
+    @property
+    def in_waiting(self) -> int:
+        return 0 if self._rx_queue.empty() else 1
+
+    def read(self, size: int = 1) -> bytes:
+        if not self.is_open:
+            return b""
+        try:
+            chunk = self._rx_queue.get(timeout=max(0.01, float(self.timeout or 0.05)))
+        except queue.Empty:
+            return b""
+        return chunk
+
+    def write(self, data: bytes) -> int:
+        if not self.is_open:
+            raise OSError("Port is closed")
+        raw = bytes(data)
+        with self._lock:
+            self.written.append(raw)
+        if self._on_write is not None:
+            self._on_write(raw, self)
+        return len(raw)
+
+    def flush(self) -> None:
+        return None
+
+    def reset_input_buffer(self) -> None:
+        while not self._rx_queue.empty():
+            try:
+                self._rx_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def send_break(self, duration: float = 0.25) -> None:
+        self.break_calls.append(duration)
+
+    def cancel_read(self) -> None:
+        self._rx_queue.put(b"")
+
+    def close(self) -> None:
+        self.is_open = False
+        self._rx_queue.put(b"")
+
+
+class TestSerialThreadedAndZmodem:
+    """Тесты thread-backed адаптера SerialTransport и платформенных capabilities ZMODEM."""
+
+    def test_should_use_threaded_serial_modes(self) -> None:
+        assert should_use_threaded_serial("threaded") is True
+        assert should_use_threaded_serial("asyncio") is False
+
+        with pytest.raises(ConfigurationError, match="Unsupported serial io_backend"):
+            should_use_threaded_serial("unknown")
+
+        class _FakeProactorEventLoop:
+            pass
+
+        with patch("uniconn.transports._serial_threaded.sys.platform", "linux"):
+            assert should_use_threaded_serial("auto", loop=_FakeProactorEventLoop()) is True  # type: ignore[arg-type]
+
+        with patch("uniconn.transports._serial_threaded.sys.platform", "win32"):
+            assert should_use_threaded_serial("auto") is True
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_full_lifecycle_and_hardware_lines(self) -> None:
+        """Симуляция Windows (ProactorEventLoop, без pyserial-asyncio): run, run_bytes, stream, shell, DTR/RTS."""
+        created_ports: list[_FakeSerialDevice] = []
+
+        def _on_write(data: bytes, dev: _FakeSerialDevice) -> None:
+            if data == b"AT\r\n":
+                dev.feed_rx(b"OK\r\n")
+            elif data == b"\x01\x02":
+                dev.feed_rx(b"\xaa\xbb")
+            elif data == b"logs\n":
+                dev.feed_rx(b"boot-1\nboot-2\n")
+            elif data == b"whoami\n":
+                dev.feed_rx(b"root\n")
+
+        def _factory(url: str, **kw: Any) -> _FakeSerialDevice:
+            dev = _FakeSerialDevice(port=url, on_write=_on_write, **kw)
+            created_ports.append(dev)
+            return dev
+
+        cfg = ConnectionConfig(
+            transport="serial",
+            host="COM4",
+            timeout=2.0,
+            options={
+                "baudrate": 115200,
+                "io_backend": "auto",
+                "serial_factory": _factory,
+            },
+        )
+
+        with (
+            patch("uniconn.transports._serial_threaded.sys.platform", "win32"),
+            patch("uniconn.transports._serial.serial_asyncio", None),
+        ):
+            transport = SerialTransport(cfg)
+            await transport.connect()
+            try:
+                assert transport.is_connected is True
+                assert isinstance(transport._writer, ThreadedSerialWriter)
+                assert transport.capabilities["io_backend"] == "threaded"
+                assert transport.capabilities["xmodem"] is True
+                assert transport.capabilities["ymodem"] is True
+                assert transport.serial_instance is created_ports[0]
+
+                transport.set_dtr(True)
+                transport.set_rts(True)
+                transport.send_break(0.15)
+                assert created_ports[0].dtr is True
+                assert created_ports[0].rts is True
+                assert created_ports[0].break_calls == [0.15]
+                assert transport.get_cts() is True
+                assert transport.get_dsr() is True
+                assert transport.get_ri() is False
+                assert transport.get_cd() is True
+                await transport.pulse_dtr_rts(dtr=False, rts=True, duration=0.01)
+                assert created_ports[0].dtr is True
+                assert created_ports[0].rts is False
+
+                res = await transport.run("AT", line_ending="\r\n", read_until="OK", timeout=2.0)
+                assert res.ok
+                assert res.stdout == "OK"
+
+                raw = await transport.run_bytes(b"\x01\x02", read_until=b"\xaa\xbb", timeout=2.0)
+                assert raw == b"\xaa\xbb"
+
+                lines: list[str] = []
+                async for line in transport.stream("logs", timeout=0.15):
+                    lines.append(line)
+                assert lines == ["boot-1", "boot-2"]
+
+                proc = await transport.open_shell()
+                proc.stdin.write("whoami\n")
+                await proc.stdin.drain()
+                shell_out = await asyncio.wait_for(proc.stdout.read(64), timeout=1.0)
+                assert "root" in shell_out
+            finally:
+                await transport.disconnect()
+
+            assert transport.is_connected is False
+            assert created_ports[0].is_open is False
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_xmodem_upload(self, tmp_path: Any) -> None:
+        """Проверка работы XMODEM поверх ThreadedSerialWriter (Windows-совместимый путь)."""
+        soh, eot, ack, crc_request = 0x01, 0x04, 0x06, ord("C")
+        payload = b"firmware-v1-image-bytes"
+        fw_file = tmp_path / "fw.bin"
+        fw_file.write_bytes(payload)
+
+        state = {"handshake_sent": False}
+
+        def _on_write(data: bytes, dev: _FakeSerialDevice) -> None:
+            if data and data[0] in (soh, eot):
+                dev.feed_rx(bytes([ack]))
+
+        def _factory(url: str, **kw: Any) -> _FakeSerialDevice:
+            dev = _FakeSerialDevice(port=url, on_write=_on_write, **kw)
+
+            def _send_c() -> None:
+                time.sleep(0.05)
+                if dev.is_open and not state["handshake_sent"]:
+                    state["handshake_sent"] = True
+                    dev.feed_rx(bytes([crc_request]))
+
+            threading.Thread(target=_send_c, daemon=True).start()
+            return dev
+
+        cfg = ConnectionConfig(
+            transport="serial",
+            host="COM5",
+            options={"io_backend": "threaded", "serial_factory": _factory},
+        )
+        transport = SerialTransport(cfg)
+        await transport.connect()
+        try:
+            sent = await transport.upload_xmodem(fw_file, mode="crc", timeout=3.0)
+            assert sent == len(payload)
+        finally:
+            await transport.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_zmodem_platform_restriction_on_windows_and_capabilities(self, tmp_path: Any) -> None:
+        """На Windows ZMODEM явно помечен как неподдерживаемый и бросает CapabilityNotSupportedError."""
+        sample = tmp_path / "data.bin"
+        sample.write_bytes(b"abc")
+
+        with (
+            patch("uniconn.transports.serial_protocols.zmodem.sys.platform", "win32"),
+            patch("uniconn.transports.serial_protocols.zmodem.shutil.which", return_value="/usr/bin/sz"),
+        ):
+            assert ZmodemSubprocessAdapter.is_platform_supported() is False
+            assert ZmodemSubprocessAdapter.is_available() is False
+
+            with pytest.raises(CapabilityNotSupportedError, match="not supported on Windows"):
+                await ZmodemSubprocessAdapter.send_file("COM3", 115200, sample)
+
+            with pytest.raises(CapabilityNotSupportedError, match="not supported on Windows"):
+                await ZmodemSubprocessAdapter.receive_files("COM3", 115200, tmp_path)
+
+            cfg = ConnectionConfig(transport="serial", host="COM3", options={"io_backend": "threaded"})
+            transport = SerialTransport(cfg)
+            caps = transport.capabilities
+            assert caps["zmodem"] is False
+            assert caps["zmodem_platform_supported"] is False
+            assert caps["xmodem"] is True
+            assert caps["ymodem"] is True
+
+        with (
+            patch("uniconn.transports.serial_protocols.zmodem.sys.platform", "linux"),
+            patch("uniconn.transports.serial_protocols.zmodem.shutil.which", return_value="/usr/bin/sz"),
+        ):
+            assert ZmodemSubprocessAdapter.is_platform_supported() is True
+            assert ZmodemSubprocessAdapter.is_available() is True
+            cfg = ConnectionConfig(transport="serial", host="/dev/ttyUSB0", options={"io_backend": "threaded"})
+            transport = SerialTransport(cfg)
+            caps = transport.capabilities
+            assert caps["zmodem"] is True
+            assert caps["zmodem_platform_supported"] is True
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_drain_does_not_hang_on_concurrent_close(self) -> None:
+        """Конкурентный close() во время drain() не приводит к зависанию, а последующие write/drain дают OSError."""
+        write_started = threading.Event()
+        release_write = threading.Event()
+
+        class _BlockingWriteSerial(_FakeSerialDevice):
+            def write(self, data: bytes) -> int:
+                write_started.set()
+                release_write.wait(timeout=2.0)
+                return super().write(data)
+
+        dev = _BlockingWriteSerial(port="COM9")
+        reader = asyncio.StreamReader()
+        loop = asyncio.get_running_loop()
+        writer = ThreadedSerialWriter(dev, reader, loop)
+        try:
+            writer.write(b"first")
+            assert await asyncio.to_thread(write_started.wait, 1.0) is True
+            drain_task = asyncio.create_task(writer.drain())
+            await asyncio.sleep(0.02)
+            writer.close()
+            release_write.set()
+            await asyncio.wait_for(drain_task, timeout=2.0)
+            await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+
+            with pytest.raises(OSError, match="Serial writer is closed"):
+                writer.write(b"after-close")
+            with pytest.raises(OSError, match="Serial writer is closed"):
+                await writer.drain()
+        finally:
+            release_write.set()
+            writer.close()
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_flush_input_clears_buffered_unsolicited_bytes(self) -> None:
+        """flush_input() сбрасывает не только буфер порта, но и уже вычитанный RX-мусор в StreamReader."""
+        created: list[_FakeSerialDevice] = []
+
+        def _on_write(data: bytes, dev: _FakeSerialDevice) -> None:
+            if data == b"AT\r\n":
+                dev.feed_rx(b"OK\r\n")
+
+        def _factory(url: str, **kw: Any) -> _FakeSerialDevice:
+            dev = _FakeSerialDevice(port=url, on_write=_on_write, **kw)
+            created.append(dev)
+            return dev
+
+        cfg = ConnectionConfig(
+            transport="serial",
+            host="COM8",
+            timeout=2.0,
+            options={"io_backend": "threaded", "serial_factory": _factory},
+        )
+        transport = SerialTransport(cfg)
+        await transport.connect()
+        try:
+            created[0].feed_rx(b"UNSOLICITED_NOISE\r\n")
+            await asyncio.sleep(0.08)
+            assert transport._reader is not None
+            assert len(transport._reader._buffer) > 0  # type: ignore[attr-defined]
+
+            res = await transport.run("AT", line_ending="\r\n", read_until="OK", timeout=2.0)
+            assert res.ok
+            assert res.stdout == "OK"
+            assert "UNSOLICITED_NOISE" not in res.stdout
+        finally:
+            await transport.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_flush_input_epoch_and_no_private_buffer_access(self) -> None:
+        """flush_input()/aflush_input() не трогают _buffer, отсекают устаревшие RX-чанки и дренируют reader."""
+
+        class _NoPrivateBufferReader:
+            """Прокси поверх asyncio.StreamReader, запрещающий обращение к приватному _buffer."""
+
+            def __init__(self, inner: asyncio.StreamReader) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> Any:
+                if name == "_buffer":
+                    raise AssertionError("Private StreamReader._buffer must never be accessed")
+                return getattr(self._inner, name)
+
+        dev = _FakeSerialDevice(port="COM10")
+        raw_reader = asyncio.StreamReader()
+        proxy_reader: Any = _NoPrivateBufferReader(raw_reader)
+        loop = asyncio.get_running_loop()
+        writer = ThreadedSerialWriter(dev, proxy_reader, loop)
+        try:
+            raw_reader.feed_data(b"OLD_SYNC_GARBAGE\r\n")
+            old_epoch = writer._flush_epoch
+            writer.flush_input()
+            assert writer._flush_epoch == old_epoch + 1
+
+            writer._feed_rx_chunk(old_epoch, b"STALE_INFLIGHT\r\n")
+            raw_reader.feed_data(b"FRESH_OK\r\n")
+            data = await asyncio.wait_for(raw_reader.read(64), timeout=1.0)
+            assert data == b"FRESH_OK\r\n"
+
+            stale_epoch = writer._flush_epoch
+            writer._safe_call_soon(writer._feed_rx_chunk, stale_epoch, b"QUEUED_OLD\r\n")
+            raw_reader.feed_data(b"BUFFERED_OLD\r\n")
+            await writer.aflush_input()
+            dev.feed_rx(b"AFTER_AFLUSH\r\n")
+            fresh = await asyncio.wait_for(raw_reader.read(64), timeout=1.0)
+            assert fresh == b"AFTER_AFLUSH\r\n"
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_flush_input_uses_public_read_nowait_when_present(self) -> None:
+        """Если reader предоставляет публичный read_nowait(), flush_input() дренирует его."""
+
+        class _NowaitReader:
+            def __init__(self) -> None:
+                self.chunks: list[bytes] = [b"stale-1", b"stale-2"]
+
+            def feed_data(self, payload: bytes) -> None:
+                self.chunks.append(payload)
+
+            def feed_eof(self) -> None:
+                return None
+
+            def read_nowait(self) -> bytes:
+                return self.chunks.pop(0) if self.chunks else b""
+
+            def at_eof(self) -> bool:
+                return False
+
+        dev = _FakeSerialDevice(port="COM11")
+        reader: Any = _NowaitReader()
+        writer = ThreadedSerialWriter(dev, reader, asyncio.get_running_loop())
+        try:
+            writer.flush_input()
+            assert reader.chunks == []
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_aflush_cancellation_does_not_leak_reader_task(self) -> None:
+        """Отмена aflush_input() на await не оставляет висящей задачу чтения reader.read()."""
+
+        class _SlowAsyncReader:
+            def __init__(self, target_loop: asyncio.AbstractEventLoop) -> None:
+                self._loop = target_loop
+                self.futs: list[asyncio.Future[bytes]] = []
+                self.outer_task: asyncio.Task[None] | None = None
+
+            def at_eof(self) -> bool:
+                return False
+
+            def feed_data(self, _payload: bytes) -> None:
+                return None
+
+            def feed_eof(self) -> None:
+                return None
+
+            def read(self, _n: int) -> asyncio.Future[bytes]:
+                fut: asyncio.Future[bytes] = self._loop.create_future()
+                self.futs.append(fut)
+                if self.outer_task is not None and asyncio.current_task() is not self.outer_task:
+                    self.outer_task.cancel()
+                return fut
+
+        dev = _FakeSerialDevice(port="COM12")
+        loop = asyncio.get_running_loop()
+        reader: Any = _SlowAsyncReader(loop)
+        writer = ThreadedSerialWriter(dev, reader, loop)
+        try:
+            task = asyncio.create_task(writer.aflush_input())
+            reader.outer_task = task
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0)
+            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+            assert len(reader.futs) >= 1
+            assert pending == []
+            assert all(f.cancelled() for f in reader.futs)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_threaded_serial_flush_input_ignores_non_bytes_read_nowait_mock(self) -> None:
+        """flush_input() не зацикливается бесконечно, если reader является MagicMock с небайтовым read_nowait()."""
+        dev = _FakeSerialDevice(port="COM13")
+        mock_reader = MagicMock()
+        mock_reader.at_eof.return_value = False
+        writer = ThreadedSerialWriter(dev, mock_reader, asyncio.get_running_loop())
+        try:
+            writer.flush_input()
+            assert mock_reader.read_nowait.call_count == 1
+        finally:
+            writer.close()
+            await writer.wait_closed()
 

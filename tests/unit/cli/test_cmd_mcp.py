@@ -3,14 +3,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
 from uniconn.cli.app import create_cli_app
-from uniconn.cli.cmd_mcp import build_mcp_client_config
+from uniconn.cli.cmd_mcp import _build_mcp_server_from_args, build_mcp_client_config
+from uniconn.mcp import (
+    ActionRiskTier,
+    ApprovalManager,
+    InMemoryStateStore,
+    SQLiteStateStore,
+)
 
 
 def test_build_mcp_client_config_generates_valid_mcp_servers_dict(tmp_path: Path) -> None:
@@ -206,5 +214,182 @@ def test_cli_mcp_http_mtls_keeps_default_role_fail_closed(
     assert auth_cfg.mtls is not None and auth_cfg.mtls.ca_cert_path == str(ca_file)
     assert isinstance(http_cfg, MCPHttpConfig)
     assert http_cfg.tls_client_ca_path is None
+
+
+def test_build_mcp_client_config_includes_flows(tmp_path: Path) -> None:
+    """build_mcp_client_config корректно добавляет флаг --flows для указанных сценариев."""
+    flow_file = tmp_path / "custom_flows.py"
+    cfg = build_mcp_client_config(
+        local=True,
+        hitl=True,
+        flows=(str(flow_file),),
+    )
+    args = cfg["mcpServers"]["uniconn"]["args"]
+    assert "--flows" in args
+    assert str(flow_file) in args
+
+
+def test_cli_approval_commands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI-команды `uniconn approval list` и `uniconn approval approve` работают через store."""
+    from uniconn.cli.app import main as cli_main
+
+    store_path = tmp_path / "cli_approvals.json"
+    mgr = ApprovalManager(
+        secret="cli-secret",
+        store_path=store_path,
+    )
+    try:
+        req = asyncio.run(
+            mgr.create_request(
+                target_host="worker-01",
+                tool_name="uniconn_run",
+                risk_tier=ActionRiskTier.TIER_2_DESTRUCTIVE,
+                command="systemctl stop worker",
+            )
+        )
+
+        with pytest.raises(SystemExit) as exc_list:
+            cli_main(["approval", "list", "--store", str(store_path), "--format", "json"])
+        assert exc_list.value.code == 0
+        out_list = json.loads(capsys.readouterr().out)
+        assert out_list["count"] == 1
+
+        with pytest.raises(SystemExit) as exc_approve:
+            cli_main(
+                [
+                    "approval",
+                    "approve",
+                    req.approval_id,
+                    "--by",
+                    "cli-operator",
+                    "--store",
+                    str(store_path),
+                    "--format",
+                    "json",
+                ]
+            )
+        assert exc_approve.value.code == 0
+        out_approve = json.loads(capsys.readouterr().out)
+        assert out_approve["status"] == "APPROVED"
+        assert out_approve["decided_by"] == "cli-operator"
+    finally:
+        asyncio.run(mgr.close())
+
+
+class TestCLIStatelessAndStateDBFlags:
+    """Проверки CLI-флагов --stateless, --state-db и :memory: (ноль файлов на диске)."""
+
+    @pytest.mark.asyncio
+    async def test_cli_stateless_and_memory_store_create_zero_files(self, tmp_path: Path) -> None:
+        common_kwargs: dict[str, Any] = {
+            "inventory": None,
+            "parsed_uris": (),
+            "group": None,
+            "host": None,
+            "local": True,
+            "allow_write": False,
+            "allow_sudo": False,
+            "allow_dynamic_uri": False,
+            "dry_run": False,
+            "allowlist": None,
+            "blocklist": None,
+            "audit_log": None,
+            "max_read_bytes": 65536,
+            "hitl": True,
+            "hitl_timeout": 300.0,
+            "hitl_wait": False,
+            "hitl_webhook_url": None,
+            "parsed_flows": (),
+            "policy_engine": "embedded",
+            "policy_preset": "default",
+            "policy_file": None,
+            "opa_url": None,
+            "agent_role": "operator",
+        }
+
+        srv_stateless = _build_mcp_server_from_args(
+            **common_kwargs,
+            hitl_store=None,
+            stateless=True,
+            checkpoint_secret="my-secret",
+        )
+        assert isinstance(srv_stateless.state_store, InMemoryStateStore)
+        assert srv_stateless.checkpoint_store._signing_key == b"my-secret"
+
+        srv_mem = _build_mcp_server_from_args(
+            **common_kwargs,
+            hitl_store=":memory:",
+            stateless=False,
+        )
+        assert isinstance(srv_mem.state_store, InMemoryStateStore)
+
+        db_file = tmp_path / "cli_state.db"
+        srv_sql = _build_mcp_server_from_args(
+            **common_kwargs,
+            hitl_store=str(db_file),
+            stateless=False,
+        )
+        try:
+            assert isinstance(srv_sql.state_store, SQLiteStateStore)
+            assert srv_sql.approval_manager.store is srv_sql.state_store
+            assert srv_sql.checkpoint_store.store is srv_sql.state_store
+            await srv_sql.approval_manager.create_request(
+                target_host="local",
+                tool_name="uniconn_run",
+                risk_tier=ActionRiskTier.TIER_1_MUTATING,
+                command="echo hi",
+            )
+            assert db_file.is_file()
+        finally:
+            await srv_sql.close()
+
+    @pytest.mark.asyncio
+    async def test_cli_memory_and_stateless_ignore_env_db(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg = build_mcp_client_config(hitl=True, hitl_store=":memory:")
+        cli_args = cfg["mcpServers"]["uniconn"]["args"]
+        idx = cli_args.index("--hitl-store")
+        assert cli_args[idx + 1] == ":memory:"
+
+        env_db = tmp_path / "env_should_not_be_created.db"
+        env_cp = tmp_path / "env_cp_should_not_be_created.db"
+        monkeypatch.setenv("UNICONN_STATE_DB", str(env_db))
+        monkeypatch.setenv("UNICONN_FLOW_CHECKPOINT_STORE", str(env_cp))
+
+        common_kwargs: dict[str, Any] = {
+            "inventory": None,
+            "parsed_uris": (),
+            "group": None,
+            "host": None,
+            "local": True,
+            "allow_write": False,
+            "allow_sudo": False,
+            "allow_dynamic_uri": False,
+            "dry_run": False,
+            "allowlist": None,
+            "blocklist": None,
+            "audit_log": None,
+            "max_read_bytes": 65536,
+            "hitl": True,
+            "hitl_timeout": 300.0,
+            "hitl_wait": False,
+            "hitl_webhook_url": None,
+            "parsed_flows": (),
+            "policy_engine": "embedded",
+            "policy_preset": "default",
+            "policy_file": None,
+            "opa_url": None,
+            "agent_role": "operator",
+        }
+        srv_stateless = _build_mcp_server_from_args(**common_kwargs, hitl_store=None, stateless=True)
+        assert isinstance(srv_stateless.state_store, InMemoryStateStore)
+        assert isinstance(srv_stateless.checkpoint_store.store, InMemoryStateStore)
+        assert not env_db.exists()
+        assert not env_cp.exists()
 
 

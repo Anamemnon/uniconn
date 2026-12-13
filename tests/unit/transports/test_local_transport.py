@@ -1,4 +1,4 @@
-# tests/unit/test_local_transport.py
+# tests/unit/transports/test_local_transport.py
 """Тесты для LocalTransport"""
 
 import asyncio
@@ -275,7 +275,7 @@ async def test_local_iter_file_chunks_and_base_fallback(local_transport, tmp_pat
 async def test_local_transport_and_guest_base_offload_fs_io_via_to_thread(
     local_transport, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P-04: LocalTransport, HostTempManager и GuestAgentTransportBase выносят локальный FS I/O в asyncio.to_thread."""
+    """LocalTransport, HostTempManager и GuestAgentTransportBase выносят локальный FS I/O в asyncio.to_thread."""
     from uniconn import Connection
     from uniconn.exceptions import FileTransferError
     from uniconn.transports.virtualization.guest_base import GuestAgentTransportBase
@@ -295,12 +295,12 @@ async def test_local_transport_and_guest_base_offload_fs_io_via_to_thread(
         sub = tmp_path / "nested" / "sub"
         await local_transport.mkdir(str(sub), parents=True)
         target = sub / "payload.bin"
-        await local_transport.write_file(str(target), b"hello-p04-world", mode=0o644)
+        await local_transport.write_file(str(target), b"hello-local-world", mode=0o644)
         assert await local_transport.exists(str(target)) is True
         st = await local_transport.stat(str(target))
-        assert st["size"] == len(b"hello-p04-world")
+        assert st["size"] == len(b"hello-local-world")
         assert await local_transport.listdir(str(sub)) == ["payload.bin"]
-        assert await local_transport.read_file(str(target)) == b"hello-p04-world"
+        assert await local_transport.read_file(str(target)) == b"hello-local-world"
 
         # Досрочный выход из iter_file_chunks корректно закрывает открытый файловый дескриптор в потоке
         async for chunk in local_transport.iter_file_chunks(str(target), chunk_size=5):
@@ -314,7 +314,7 @@ async def test_local_transport_and_guest_base_offload_fs_io_via_to_thread(
 
         uploaded = sub / "uploaded.bin"
         await local_transport.upload(str(target), str(uploaded))
-        assert uploaded.read_bytes() == b"hello-p04-world"
+        assert uploaded.read_bytes() == b"hello-local-world"
         await local_transport.remove_file(str(uploaded))
         assert not uploaded.exists()
     finally:
@@ -382,8 +382,8 @@ async def test_local_transport_and_guest_base_offload_fs_io_via_to_thread(
 
 
 @pytest.mark.asyncio
-async def test_aud08_local_exec_cancellation_kills_subprocess_and_shell_decodes_split_utf8() -> None:
-    """AUD-08 & AUD-05: Отмена _exec_raw убивает подпроцесс, а _LocalShellStdout собирает split UTF-8."""
+async def test_local_exec_cancellation_kills_subprocess_and_shell_decodes_split_utf8() -> None:
+    """Отмена _exec_raw убивает подпроцесс, а _LocalShellStdout собирает split UTF-8."""
     from unittest.mock import AsyncMock, MagicMock, patch
 
     # 1. Отмена во время выполнения команды принудительно убивает proc и закрывает его транспорт
@@ -535,6 +535,65 @@ async def test_local_transport_posix_omits_creationflags_and_stream_cleans_on_ca
     fake_proc.kill.assert_called_once()
     fake_proc._transport.close.assert_called_once()
     await transport.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_local_transport_run_with_str_and_bytes_input() -> None:
+    """LocalTransport.run() передаёт строковый и байтовый input в stdin подпроцесса."""
+    config = ConnectionConfig(transport="local")
+    transport = LocalTransport(config)
+    await transport.connect()
+
+    res_str = await transport.run("cat", input="hello from str stdin\n")
+    assert res_str.ok
+    assert res_str.stdout == "hello from str stdin\n"
+
+    res_bytes = await transport.run("cat", input=b"hello from bytes stdin\n")
+    assert res_bytes.ok
+    assert res_bytes.stdout == "hello from bytes stdin\n"
+
+    await transport.disconnect()
+
+
+@pytest.mark.posix_only
+@pytest.mark.asyncio
+async def test_local_read_write_file_and_run_bytes(tmp_path: Path) -> None:
+    """read_file, write_file (с mode и conn.cd) и run_bytes корректно работают на LocalTransport."""
+    import stat
+
+    from uniconn import Connection
+
+    async with Connection.from_uri("local://") as conn, conn.cd(tmp_path):
+        await conn.files.write_file("config.yaml", "key: value\n", mode=0o600)
+        target = tmp_path / "config.yaml"
+        assert target.exists()
+        if sys.platform != "win32":
+            assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+        text = await conn.files.read_file("config.yaml")
+        assert text == "key: value\n"
+
+        raw_bytes = await conn.files.read_file("config.yaml", encoding=None)
+        assert raw_bytes == b"key: value\n"
+
+        out_bytes = await conn.run_bytes(
+            ["python3", "-c", "import sys; sys.stdout.buffer.write(b'\\x80\\xfe\\xff\\x00')"]
+        )
+        assert out_bytes == b"\x80\xfe\xff\x00"
+
+
+@pytest.mark.asyncio
+async def test_local_timeout_wrapped_in_domain_timeout_error() -> None:
+    """Таймаут выполнения в LocalTransport выбрасывает uniconn.exceptions.TimeoutError."""
+    from uniconn.exceptions import TimeoutError as UniconnTimeoutError
+
+    local_t = LocalTransport(ConnectionConfig(transport="local"))
+    await local_t.connect()
+    try:
+        with pytest.raises(UniconnTimeoutError):
+            await local_t.run([sys.executable, "-c", "import time; time.sleep(2)"], timeout=0.05)
+    finally:
+        await local_t.disconnect()
 
 
 

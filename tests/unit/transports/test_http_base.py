@@ -1,3 +1,4 @@
+# tests/unit/transports/test_http_base.py
 """Unit-тесты для общего HTTP-клиента и утилит uniconn.transports._http_base."""
 
 from __future__ import annotations
@@ -273,3 +274,17 @@ class TestBaseAsyncHttpClient:
             assert first["data"] == '{"n":1}'
         assert closed_gen["done"] is True
         async_stream_resp.close.assert_awaited_once()
+
+
+def test_parse_bool_and_verify_ssl_handle_string_false_values() -> None:
+    """parse_bool и parse_verify_ssl корректно распознают строковые 'false', '0', 'no' и путь к CA."""
+    from uniconn.core._shell_quoting import parse_bool, parse_verify_ssl
+
+    assert parse_bool("false", default=True) is False
+    assert parse_bool("0", default=True) is False
+    assert parse_bool("no", default=True) is False
+    assert parse_bool("true", default=False) is True
+    assert parse_bool(None, default=True) is True
+    assert parse_verify_ssl("false") is False
+    assert parse_verify_ssl("true") is True
+    assert parse_verify_ssl("/etc/ssl/certs/ca.pem") == "/etc/ssl/certs/ca.pem"

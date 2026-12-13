@@ -50,16 +50,20 @@
 
 ## Структура тестов (`tests/`)
 
-Unit-тесты (`tests/unit/`, 1 484+ тестов) сгруппированы строго по доменным пакетам (зеркало `src/uniconn/`):
-- `tests/unit/core/` — базовые абстракции (`Connection`, `SyncConnection`, `Result`, `ShellSession`, `ExpectStateMachine`, `PosixMarkerProtocol`, `wait_for_*`, `CircuitBreaker`, `RateLimiter`, `SecretResolver`, URI, конфиги, хуки, плагины, исключения, `structlog`-логирование и OpenTelemetry).
-- `tests/unit/services/` — доменные сервисы (`FileOperationsService`, `checksum`, `atomic=True`, `sync_dir`, `write_template`, `FactCollector`, `diff_facts`, `StateManagementService` и системные примитивы `ensure_*`).
-- `tests/unit/transports/` — тесты транспортов (`SSH`, `Telnet`, `Serial`, `Local`, `IPMI`, `Redfish`, `WinRM`, `QGA`, `PVE`, `NETCONF`, `RESTCONF`, `gNMI`, `Replay`/`Cassette`, `BaseTransport`), SFTP и `pytest_plugin`.
-- `tests/unit/pools/` — `ConnectionPool` (включая батчинг `batch_size`/`max_fail_ratio`, `BatchAbortedError` и `select()`) и `SSHSessionPool`.
+Unit-тесты (`tests/unit/`, 1 590+ тестов) сгруппированы строго по 12 доменным пакетам (зеркало `src/uniconn/`):
+- `tests/unit/core/` — базовые абстракции (`Connection`, `SyncConnection`, `Result`, `ShellSession`, `ExpectStateMachine`, `PosixMarkerProtocol`, `wait_for_*`, `CircuitBreaker`, `RateLimiter`, `SecretResolver`, URI, конфиги, хуки, плагины, исключения, `structlog`-логирование, OpenTelemetry и `pytest_plugin`).
+- `tests/unit/services/` — доменные сервисы (`FileOperationsService`, `checksum`, `atomic=True`, `sync_dir`, `write_template`, `FactCollector`, `diff_facts`, `StateManagementService`, туннели и системные примитивы `ensure_*`).
+- `tests/unit/transports/` — тесты транспортов (`SSH`, `Telnet`, `Serial`, `Local`, `IPMI`, `Redfish`, `WinRM`, `QGA`, `PVE`, `NETCONF`, `RESTCONF`, `gNMI`, `Replay`/`Cassette`, `BaseTransport`), SFTP и модемы (`XMODEM`/`YMODEM`/`ZMODEM`).
+- `tests/unit/pools/` — `ConnectionPool` (включая батчинг `batch_size`/`max_fail_ratio`, `BatchAbortedError` и `select()`), `SSHSessionPool` и провайдеры инвентаря.
 - `tests/unit/background/` — `BackgroundPool`, `BackgroundSession`, стратегии (`tmux`, `screen`, `nohup`, `WindowsJob`), `LogPipeline`, `DiagnosticSession`, `BackgroundPoolConfig`, cleanup.
-- `tests/unit/mcp/` — `MCPServer`, `MCPHostRegistry`, `MCPSecurityPolicy`, JSON-RPC 2.0 (`stdio`/batch), MCP Tools & Resources и guardrails безопасности.
+- `tests/unit/mcp/` — `MCPServer`, `MCPHostRegistry`, `MCPSecurityPolicy`, JSON-RPC 2.0 (`stdio`/batch/Streamable HTTP), MCP Tools & Resources и HITL-каналы.
+- `tests/unit/security/` — `CommandASTParser`, `ActionRiskClassifier`, `ApprovalManager`, `EmbeddedPolicyEngine`, `OPAPolicyEngine`, SSRF/ReDoS-валидация и property-based fuzz-тесты (`-m fuzz`).
+- `tests/unit/orchestration/` — DAG-оркестрация (`Flow`, `SyncFlow`, `Task`, `@task`, `BarrierFleet`, откат saga).
+- `tests/unit/parsing/` — парсеры структурированного вывода (`BuiltinEngine`, `NativeJsonEngine`, `JCEngine`, `TTPEngine`, `TextFSMEngine`, Pydantic-модели).
+- `tests/unit/mock/` — сокетные и протокольные mock-серверы (`MockSSHServer`, `MockSFTPServer`, `MockNetconfServer`, `MockRestconfServer`, `MockGnmiServer`, `MockQgaServer`, `MockPveServer`).
 - `tests/unit/cli/` — CLI-команды (`cyclopts` + `rich`), `uniconn mcp`, фоновые `bg-*` команды и сервер предпросмотра документации (`main.py`).
-- `tests/unit/architecture/` — архитектурные инварианты, чистота публичного API (`__all__`), время холодного старта, паритет EN/RU документации и покрытие каталога `examples/`.
-- `tests/integration/` — интеграционные тесты с Docker/testcontainers.
+- `tests/unit/architecture/` — архитектурные инварианты, чистота публичного API (`__all__`), паритет EN/RU документации и покрытие каталога `examples/`.
+- `tests/integration/` — интеграционные тесты с реальными контейнерами и сервисами (Docker Compose).
 
 ## Архитектурные инварианты и правила тестирования для ИИ-агентов
 
@@ -90,7 +94,7 @@ uv run pytest -m "not integration" -q --tb=short --lf | tail -n 30
 uv run python -m benchmarks.overhead_bench --check-thresholds
 
 # Линтинг (лимит строки 120 символов) и проверка типов
-uv run ruff check src/ benchmarks/
+uv run ruff check src/ benchmarks/ examples/ tests/
 uv run pyright
 
 # Быстрый запуск задач разработки через poethepoet

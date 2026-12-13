@@ -504,3 +504,67 @@ class TestMCPHostRegistryDynamicProvider:
         finally:
             sync_pool_file.close()
 
+
+def test_inventory_yaml_hosts_and_groups(tmp_path: Path) -> None:
+    """Connection.from_file(), from_inventory() и ConnectionPool.from_file() поддерживают группы."""
+    from uniconn import Connection
+
+    inv_file = tmp_path / "inventory.yaml"
+    inv_file.write_text(
+        """
+defaults:
+  transport: local
+  timeout: 15.0
+
+hosts:
+  web-01:
+    host: localhost
+    groups: [web, prod]
+  web-02:
+    host: localhost
+    groups: [web, prod]
+  db-01:
+    host: localhost
+    timeout: 45.0
+    groups: [db]
+
+groups:
+  all_prod: [web-01, web-02, db-01]
+""",
+        encoding="utf-8",
+    )
+
+    all_conns = Connection.from_file(inv_file)
+    assert len(all_conns) == 3
+
+    web_conns = Connection.from_file(inv_file, group="web")
+    assert len(web_conns) == 2
+    assert all(c.config.timeout == 15.0 for c in web_conns)
+
+    prod_conns = Connection.from_file(inv_file, group="all_prod")
+    assert len(prod_conns) == 3
+
+    db_conn = Connection.from_inventory(inv_file, host="db-01")
+    assert db_conn.config.timeout == 45.0
+
+    with pytest.raises(KeyError, match="not found"):
+        Connection.from_inventory(inv_file, host="nonexistent")
+
+    with pytest.raises(KeyError, match="not found"):
+        Connection.from_file(inv_file, group="nonexistent_group")
+
+
+def test_inventory_loader_parse_data_defaults() -> None:
+    """InventoryLoader.parse_data применяет defaults секции к хостам."""
+    from uniconn import InventoryLoader
+
+    inv_data = {
+        "defaults": {"transport": "ssh", "username": "admin", "port": 2222},
+        "hosts": {"web1": {"host": "10.0.0.1"}},
+    }
+    parsed = InventoryLoader.parse_data(inv_data, host="web1")
+    assert len(parsed) == 1
+    assert parsed[0]["host"] == "10.0.0.1"
+    assert parsed[0]["username"] == "admin"
+    assert parsed[0]["port"] == 2222
+

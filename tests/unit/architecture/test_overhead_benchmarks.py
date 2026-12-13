@@ -1,4 +1,4 @@
-# tests/unit/core/test_benchmarks.py
+# tests/unit/architecture/test_overhead_benchmarks.py
 """Unit-тесты для модуля измерения задержек benchmarks/overhead_bench.py."""
 
 from __future__ import annotations

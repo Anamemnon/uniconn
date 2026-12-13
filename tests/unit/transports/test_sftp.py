@@ -1,4 +1,4 @@
-# tests/unit/test_sftp.py
+# tests/unit/transports/test_sftp.py
 """Тесты для передачи файлов (SFTP) через SSH транспорт."""
 
 from datetime import datetime
@@ -713,5 +713,94 @@ class TestSFTPClientAdapterExtended:
         assert chunks == [b"chunk1-", b"chunk2-", b"end"]
         assert mock_file.read.await_count == 4
         mock_file.read.assert_awaited_with(7)
+
+
+@pytest.mark.asyncio
+async def test_ssh_exists_and_mkdir_via_sftp():
+    """SSHTransport.exists() и mkdir() работают через SFTP."""
+    from uniconn.transports._ssh import SSHTransport
+
+    config = ConnectionConfig(transport="ssh", host="sftp.example.com")
+    transport = SSHTransport(config)
+    transport._connected = True
+
+    sftp = MagicMock()
+    attrs = MagicMock()
+    attrs.size = 10
+    attrs.uid = 0
+    attrs.gid = 0
+    attrs.permissions = 0o100644
+    attrs.atime = 0
+    attrs.mtime = 0
+    sftp.lstat = AsyncMock(return_value=attrs)
+    sftp.makedirs = AsyncMock()
+    sftp.chmod = AsyncMock()
+
+    sftp_cm = MagicMock()
+    sftp_cm.__aenter__ = AsyncMock(return_value=sftp)
+    sftp_cm.__aexit__ = AsyncMock(return_value=None)
+
+    mock_conn = MagicMock()
+    mock_conn.start_sftp_client = MagicMock(return_value=sftp_cm)
+    transport._conn = mock_conn
+
+    assert await transport.exists("/etc/hosts") is True
+    await transport.mkdir("/var/app/releases", parents=True, exist_ok=True, mode=0o750)
+    sftp.makedirs.assert_awaited_once_with("/var/app/releases", exist_ok=True)
+    sftp.chmod.assert_awaited_once_with("/var/app/releases", 0o750)
+
+
+@pytest.mark.asyncio
+async def test_sftp_mkdir_exist_ok_and_parents_fallback() -> None:
+    """SFTPClientAdapter.mkdir корректно обрабатывает exist_ok и parents=True fallback без makedirs."""
+    from typing import Any
+
+    from uniconn.exceptions import ConnectionError as UniconnConnectionError
+    from uniconn.transports.ssh.sftp import SFTPClientAdapter
+
+    class _FakeSFTPError(Exception):
+        pass
+
+    class _FakeAsyncSSH:
+        Error = _FakeSFTPError
+
+    class _FakeSFTPClient:
+        def __init__(self) -> None:
+            self.existing_dirs: set[str] = {"/var", "/var/data"}
+            self.created: list[str] = []
+
+        async def __aenter__(self) -> "_FakeSFTPClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+        async def mkdir(self, path: str) -> None:
+            if path in self.existing_dirs:
+                raise _FakeSFTPError(f"File exists: {path}")
+            self.existing_dirs.add(path)
+            self.created.append(path)
+
+        async def isdir(self, path: str) -> bool:
+            return path in self.existing_dirs
+
+    fake_sftp = _FakeSFTPClient()
+    fake_conn = MagicMock()
+    fake_conn.start_sftp_client = MagicMock(return_value=fake_sftp)
+
+    fake_transport = MagicMock()
+    fake_transport.config = ConnectionConfig(transport="ssh", host="10.0.0.5")
+    fake_transport._conn = fake_conn
+
+    adapter = SFTPClientAdapter(fake_transport)
+
+    await adapter.mkdir(_FakeAsyncSSH, "/var/data", parents=False, exist_ok=True)
+
+    with pytest.raises(UniconnConnectionError, match="SFTP mkdir failed"):
+        await adapter.mkdir(_FakeAsyncSSH, "/var/data", parents=False, exist_ok=False)
+
+    await adapter.mkdir(_FakeAsyncSSH, "/var/data/app/releases", parents=True, exist_ok=True)
+    assert "/var/data/app" in fake_sftp.created
+    assert "/var/data/app/releases" in fake_sftp.created
 
 

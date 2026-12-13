@@ -1,4 +1,4 @@
-# tests/unit/test_logging.py
+# tests/unit/core/test_logging.py
 """Тесты для модуля логирования."""
 
 import logging
@@ -578,5 +578,87 @@ class TestStructuredLogging:
             assert "sensitive_super_secret_payload" not in entry.get("command", "")
             if "command" in entry:
                 assert entry["command"] == "***REDACTED***"
+
+
+def test_secret_masking_filter_masks_passphrase_and_sudo_password() -> None:
+    """SecretMaskingFilter маскирует passphrase=... и sudo_password=... в логах."""
+    flt = SecretMaskingFilter()
+    record = logging.LogRecord(
+        name="uniconn",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg="Auth with passphrase=my_key_pass and sudo_password:root_pass",
+        args=(),
+        exc_info=None,
+    )
+    flt.filter(record)
+    assert "my_key_pass" not in record.msg
+    assert "root_pass" not in record.msg
+    assert "passphrase=***" in record.msg
+    assert "sudo_password=***" in record.msg
+
+
+@pytest.mark.parametrize(
+    ("raw", "secret"),
+    [
+        ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig", "eyJhbGciOiJIUzI1NiJ9.payload.sig"),
+        ("authorization: bearer lower_secret_jwt_456", "lower_secret_jwt_456"),
+        ("PVEAPIToken=root@pam!ci=12345678-1234-1234-1234-1234567890ab", "12345678-1234-1234-1234-1234567890ab"),
+        ("api_key: supersecretapikey999", "supersecretapikey999"),
+        ("password: MyColonPassword42", "MyColonPassword42"),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEAsecret",
+        ),
+        (
+            "-----begin private key-----\nlowercase_pem_secret_body\n-----end private key-----",
+            "lowercase_pem_secret_body",
+        ),
+    ],
+)
+def test_secret_masking_filter_redacts_extended_formats(raw: str, secret: str) -> None:
+    """SecretMaskingFilter скрывает Bearer JWT, PVEAPIToken, api_key, двоеточия и PEM-ключи."""
+    masked = SecretMaskingFilter._mask_string(raw)
+    assert secret not in masked
+    assert "***" in masked
+
+
+@pytest.mark.asyncio
+async def test_retry_middleware_redacts_sensitive_error_in_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """RetryMiddleware маскирует error при request.sensitive=True в логах ретраев."""
+    from unittest.mock import AsyncMock, patch
+
+    from uniconn import Connection
+    from uniconn.exceptions import ConnectionError as UniconnConnectionError
+
+    conn = Connection.local(retry_attempts=2)
+    conn.transport.run = AsyncMock(  # type: ignore[method-assign]
+        side_effect=UniconnConnectionError("SUPER_SECRET_RETRY_TOKEN_999")
+    )
+    conn.transport.disconnect = AsyncMock(  # type: ignore[method-assign]
+        side_effect=OSError("DISCONNECT_SECRET_TOKEN_888")
+    )
+    conn.transport._connected = True
+
+    with (
+        patch("uniconn.core._middlewares.wait_exponential_jitter", return_value=lambda _rs: 0.0),
+        caplog.at_level(logging.DEBUG, logger="uniconn"),
+        pytest.raises(UniconnConnectionError),
+    ):
+        await conn.run("echo secret_cmd", sensitive=True)
+
+    joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "SUPER_SECRET_RETRY_TOKEN_999" not in joined_logs
+    assert "DISCONNECT_SECRET_TOKEN_888" not in joined_logs
+    retry_fields = [
+        getattr(rec, "_uniconn_fields", {})
+        for rec in caplog.records
+        if getattr(rec, "_uniconn_event", None) in ("command.retry", "command.retry_disconnect_failed")
+    ]
+    assert len(retry_fields) >= 2
+    assert all(f.get("error") == "***REDACTED***" for f in retry_fields)
 
 

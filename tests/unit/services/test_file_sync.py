@@ -1,523 +1,90 @@
-# tests/unit/test_v060_features.py
-"""Unit-тесты возможностей v0.6.0: ProxyCommand, hooks, SSHSessionPool health_check и CLI."""
+# tests/unit/services/test_file_sync.py
+"""Unit-тесты для DirectorySynchronizer (sync_dir) и дельта-синхронизации файлов."""
 
 from __future__ import annotations
 
-import json
+import os
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from uniconn import (
-    Connection,
-    ConnectionConfig,
-    MetricsCollector,
-    Result,
-    SSHSessionPool,
-    SyncConnection,
-    allowlist_hook,
-    audit_log_hook,
-    blocklist_hook,
-    cli,
-    metrics_collector_hook,
-)
-from uniconn.cli import CliRunner
-from uniconn.transports._ssh import SSHTransport
+from uniconn import Connection, Result, SyncConnection, SyncResult
 
 
-class TestSSHProxyCommand:
-    """Тесты ProxyCommand и SOCKS5/HTTP прокси в SSHTransport (§24)."""
+@pytest.mark.asyncio
+async def test_sync_dir_incremental_exclude_delete_and_dry_run(tmp_path: Path) -> None:
+    """sync_dir передаёт только изменившиеся файлы, учитывает exclude и удаляет лишние при delete=True."""
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    (src / "sub").mkdir()
+    (src / ".git").mkdir()
 
-    def test_expand_proxy_command_tokens(self):
-        """Токены %h, %p, %r и %% корректно подставляются в строку ProxyCommand."""
-        expanded = SSHTransport.expand_proxy_command(
-            "nc -X 5 -x 127.0.0.1:1080 %h %p --user=%r --literal=%%h",
-            host="10.20.30.40",
-            port=2222,
-            username="deploy",
+    (src / "app.py").write_text("print('v1')\n", encoding="utf-8")
+    (src / "sub" / "worker.py").write_text("x = 1\n", encoding="utf-8")
+    (src / "ignored.pyc").write_bytes(b"\x00\x01")
+    (src / ".git" / "config").write_text("gitdata", encoding="utf-8")
+
+    async with Connection.from_uri("local://") as conn:
+        dry_res = await conn.files.sync_dir(
+            src, dst, exclude=["*.pyc", ".git"], dry_run=True
         )
-        assert expanded == (
-            "nc -X 5 -x 127.0.0.1:1080 10.20.30.40 2222 --user=deploy --literal=%h"
+        assert dry_res.dry_run is True
+        assert sorted(dry_res.uploaded) == ["app.py", "sub/worker.py"]
+        assert not dst.exists()
+
+        res1 = await conn.files.sync_dir(src, dst, exclude=["*.pyc", ".git"])
+        assert isinstance(res1, SyncResult)
+        assert sorted(res1.uploaded) == ["app.py", "sub/worker.py"]
+        assert res1.skipped == []
+        assert res1.deleted == []
+        assert (dst / "app.py").read_text(encoding="utf-8") == "print('v1')\n"
+        assert not (dst / "ignored.pyc").exists()
+        assert not (dst / ".git").exists()
+
+        res2 = await conn.files.sync_dir(src, dst, exclude=["*.pyc", ".git"])
+        assert res2.uploaded == []
+        assert sorted(res2.skipped) == ["app.py", "sub/worker.py"]
+
+        (src / "app.py").write_text("print('v2_updated')\n", encoding="utf-8")
+        future_mtime = (dst / "app.py").stat().st_mtime + 10.0
+        os.utime(src / "app.py", (future_mtime, future_mtime))
+        (dst / "orphan.txt").write_text("remove me", encoding="utf-8")
+
+        res3 = await conn.files.sync_dir(
+            src, dst, delete=True, exclude=["*.pyc", ".git"]
         )
-
-    def test_parse_openssh_config_proxycommand(self, tmp_path: Path):
-        """parse_openssh_config извлекает ProxyCommand для подходящего хоста."""
-        cfg_file = tmp_path / "ssh_config"
-        cfg_file.write_text(
-            "Host corp-*\n"
-            "    HostName 10.10.0.5\n"
-            "    User root\n"
-            "    Port 2202\n"
-            "    ProxyCommand nc -X connect -x proxy.corp:8080 %h %p\n",
-            encoding="utf-8",
-        )
-        parsed = SSHTransport.parse_openssh_config(cfg_file, "corp-web1")
-        assert parsed["hostname"] == "10.10.0.5"
-        assert parsed["user"] == "root"
-        assert parsed["port"] == 2202
-        assert parsed["proxycommand"] == "nc -X connect -x proxy.corp:8080 %h %p"
-
-    @pytest.mark.asyncio
-    async def test_connect_with_proxy_command_option_and_disconnect_cleanup(self):
-        """SSHTransport запускает процесс proxy_command, передаёт его в tunnel и закрывает."""
-        mock_asyncssh = MagicMock()
-        mock_conn = MagicMock()
-        mock_conn.close = MagicMock()
-        mock_conn.wait_closed = AsyncMock()
-        mock_asyncssh.connect = AsyncMock(return_value=mock_conn)
-
-        fake_proxy_proc = MagicMock()
-        fake_proxy_proc.terminate = MagicMock()
-        fake_proxy_proc.wait = AsyncMock()
-
-        cfg = ConnectionConfig(
-            transport="ssh",
-            host="target.internal",
-            port=2222,
-            username="ops",
-            options={"proxy_command": "nc -X 5 -x socks.local:1080 %h %p"},
-        )
-        with (
-            patch("uniconn.transports._ssh.asyncssh", mock_asyncssh),
-            patch(
-                "asyncio.create_subprocess_shell",
-                new=AsyncMock(return_value=fake_proxy_proc),
-            ) as mock_subproc,
-        ):
-            transport = SSHTransport(cfg)
-            await transport.connect()
-
-            assert transport._active_proxy_command == (
-                "nc -X 5 -x socks.local:1080 target.internal 2222"
-            )
-            mock_subproc.assert_awaited_once()
-            connect_kwargs = mock_asyncssh.connect.await_args.kwargs
-            assert connect_kwargs["tunnel"] is fake_proxy_proc
-
-            await transport.disconnect()
-            fake_proxy_proc.terminate.assert_called_once()
-            fake_proxy_proc.wait.assert_awaited_once()
-            assert transport._active_proxy_command is None
-
-    @pytest.mark.asyncio
-    async def test_connect_with_ssh_config_proxycommand(self, tmp_path: Path):
-        """Директива ProxyCommand из ssh_config автоматически запускается при connect()."""
-        cfg_file = tmp_path / "config"
-        cfg_file.write_text(
-            "Host prod-db\n"
-            "    HostName 192.168.50.10\n"
-            "    User postgres\n"
-            "    Port 2222\n"
-            "    ProxyCommand socat - SOCKS4A:127.0.0.1:%h:%p,socksport=9050\n",
-            encoding="utf-8",
-        )
-        mock_asyncssh = MagicMock()
-        mock_conn = MagicMock()
-        mock_conn.close = MagicMock()
-        mock_conn.wait_closed = AsyncMock()
-        mock_asyncssh.connect = AsyncMock(return_value=mock_conn)
-
-        fake_proxy_proc = MagicMock()
-        fake_proxy_proc.terminate = MagicMock()
-        fake_proxy_proc.wait = AsyncMock()
-
-        cfg = ConnectionConfig(
-            transport="ssh",
-            host="prod-db",
-            ssh_config=str(cfg_file),
-        )
-        with (
-            patch("uniconn.transports._ssh.asyncssh", mock_asyncssh),
-            patch(
-                "asyncio.create_subprocess_shell",
-                new=AsyncMock(return_value=fake_proxy_proc),
-            ) as mock_subproc,
-        ):
-            transport = SSHTransport(cfg)
-            await transport.connect()
-
-            assert transport._active_proxy_command == (
-                "socat - SOCKS4A:127.0.0.1:192.168.50.10:2222,socksport=9050"
-            )
-            mock_subproc.assert_awaited_once()
-            await transport.disconnect()
+        assert res3.uploaded == ["app.py"]
+        assert res3.skipped == ["sub/worker.py"]
+        assert res3.deleted == ["orphan.txt"]
+        assert not (dst / "orphan.txt").exists()
+        assert (dst / "app.py").read_text(encoding="utf-8") == "print('v2_updated')\n"
 
 
-class TestBuiltinHooks:
-    """Тесты готовых пресетов хуков (uniconn.hooks)."""
+@pytest.mark.asyncio
+async def test_sync_dir_delete_prunes_stale_empty_directories(tmp_path: Path) -> None:
+    """sync_dir(delete=True) удаляет устаревшие пустые поддиректории на удалённой стороне."""
+    src_dir = tmp_path / "src"
+    dst_dir = tmp_path / "dst"
+    src_dir.mkdir()
+    dst_dir.mkdir()
+    (src_dir / "keep.txt").write_text("ok", encoding="utf-8")
+    (dst_dir / "keep.txt").write_text("ok", encoding="utf-8")
+    stale_dir = dst_dir / "old_nested" / "sub"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "dead.txt").write_text("dead", encoding="utf-8")
 
-    @pytest.mark.asyncio
-    async def test_audit_log_hook_writes_jsonl_and_masks_sensitive(self, tmp_path: Path):
-        """audit_log_hook записывает JSONL и маскирует sensitive=True."""
-        audit_file = tmp_path / "logs" / "audit.jsonl"
-        async with Connection.from_uri("local://") as conn:
-            conn.add_hook(
-                "after_run",
-                audit_log_hook(audit_file, include_output=True),
-            )
-            await conn.run("echo public_value")
-            await conn.run("echo super_secret_token", sensitive=True)
-
-        lines = audit_file.read_text(encoding="utf-8").strip().splitlines()
-        assert len(lines) == 2
-
-        entry1 = json.loads(lines[0])
-        assert entry1["command"] == "echo public_value"
-        assert entry1["ok"] is True
-        assert entry1["sensitive"] is False
-        assert entry1["stdout"].strip() == "public_value"
-
-        entry2 = json.loads(lines[1])
-        assert entry2["command"] == "***REDACTED***"
-        assert entry2["sensitive"] is True
-        assert entry2["stdout"] == "***REDACTED***"
-        assert entry2["stderr"] == "***REDACTED***"
-
-    @pytest.mark.asyncio
-    async def test_audit_log_hook_masks_secrets_when_enabled(self, tmp_path: Path):
-        """audit_log_hook маскирует токены и пароли при mask_secrets=True даже если sensitive=False."""
-        audit_file = tmp_path / "logs" / "audit_masked.jsonl"
-        async with Connection.from_uri("local://") as conn:
-            conn.add_hook(
-                "after_run",
-                audit_log_hook(audit_file, include_output=True, mask_secrets=True),
-            )
-            await conn.run("echo token=ghp_super_secret_123 password=my_db_pass")
-
-        lines = audit_file.read_text(encoding="utf-8").strip().splitlines()
-        assert len(lines) == 1
-        entry = json.loads(lines[0])
-        assert entry["sensitive"] is False
-        assert "token=***" in entry["command"]
-        assert "password=***" in entry["command"]
-        assert "ghp_super_secret_123" not in entry["command"]
-        assert "my_db_pass" not in entry["command"]
-        assert "token=***" in entry["stdout"]
-        assert "password=***" in entry["stdout"]
-
-    @pytest.mark.asyncio
-    async def test_audit_log_hook_does_not_mask_secrets_when_disabled(self, tmp_path: Path):
-        """audit_log_hook сохраняет токены без изменений при mask_secrets=False (обратная совместимость)."""
-        audit_file = tmp_path / "logs" / "audit_unmasked.jsonl"
-        async with Connection.from_uri("local://") as conn:
-            conn.add_hook(
-                "after_run",
-                audit_log_hook(audit_file, include_output=True, mask_secrets=False),
-            )
-            await conn.run("echo token=public_token_sample")
-
-        lines = audit_file.read_text(encoding="utf-8").strip().splitlines()
-        assert len(lines) == 1
-        entry = json.loads(lines[0])
-        assert entry["sensitive"] is False
-        assert "token=public_token_sample" in entry["command"]
-        assert "public_token_sample" in entry["stdout"]
-
-    @pytest.mark.asyncio
-    async def test_allowlist_hook_permits_and_blocks(self):
-        """allowlist_hook разрешает команды из белого списка и блокирует остальные."""
-        async with Connection.from_uri("local://") as conn:
-            conn.add_hook("before_run", allowlist_hook(["echo", "uname -s"]))
-
-            res = await conn.run("echo allowed")
-            assert res.text == "allowed"
-
-            with pytest.raises(PermissionError, match="not permitted by allowlist"):
-                await conn.run("whoami")
-
-    @pytest.mark.asyncio
-    async def test_blocklist_hook_blocks_destructive_commands(self):
-        """blocklist_hook блокирует опасные команды до обращения к транспорту."""
-        async with Connection.from_uri("local://") as conn:
-            conn.add_hook("before_run", blocklist_hook())
-
-            res = await conn.run("echo safe")
-            assert res.text == "safe"
-
-            with pytest.raises(PermissionError, match="blocked by pattern"):
-                await conn.run("rm -rf /")
-
-            with pytest.raises(PermissionError, match="blocked by pattern"):
-                await conn.run("mkfs.ext4 /dev/sda1")
-
-    @pytest.mark.asyncio
-    async def test_metrics_collector_hook_tracks_runs_and_errors(self):
-        """metrics_collector_hook собирает статистику успешных, неуспешных и ошибочных вызовов."""
-        metrics = metrics_collector_hook()
-        assert isinstance(metrics, MetricsCollector)
-        assert metrics.avg_duration == 0.0
-
-        async with Connection.from_uri("local://") as conn:
-            metrics.attach(conn)
-            await conn.run("echo ok")
-            await conn.run("exit 2")
-            with pytest.raises( Exception):
-                await conn.run("exit 3", raise_on_error=True)
-
-        summary = metrics.to_dict()
-        assert summary["total_runs"] == 2
-        assert summary["failed_runs"] == 1
-        assert summary["errors_count"] == 1
-        assert summary["avg_duration"] >= 0.0
-        assert "localhost" in summary["by_host"]
-        assert summary["by_host"]["localhost"]["runs"] == 2
-        assert summary["by_host"]["localhost"]["failed"] == 1
-        assert summary["by_host"]["localhost"]["errors"] == 1
-
-        metrics.reset()
-        assert metrics.total_runs == 0
-        assert metrics.by_host == {}
-
-    def test_result_to_dict_and_sensitive_masking(self):
-        """Result.to_dict() возвращает сериализуемый словарь и маскирует секреты."""
-        res = Result(
-            exit_code=0,
-            stdout="visible",
-            stderr="",
-            duration=0.123,
-            command="echo visible",
-            host="node1",
-        )
-        d = res.to_dict()
-        assert d["ok"] is True
-        assert d["stdout"] == "visible"
-        assert d["command"] == "echo visible"
-
-        sec_res = Result(
-            exit_code=0,
-            stdout="secret_key",
-            stderr="secret_err",
-            duration=0.1,
-            command="cat /etc/secret",
-            host="node1",
-            sensitive=True,
-        )
-        sec_d = sec_res.to_dict()
-        assert sec_d["stdout"] == "***REDACTED***"
-        assert sec_d["stderr"] == "***REDACTED***"
-        assert sec_d["command"] == "***REDACTED***"
+    async with Connection.from_uri("local://") as conn:
+        res = await conn.files.sync_dir(src_dir, dst_dir, delete=True)
+        assert "old_nested/sub/dead.txt" in res.deleted
+        assert not (dst_dir / "old_nested" / "sub").exists()
+        assert not (dst_dir / "old_nested").exists()
 
 
-class TestSSHSessionPoolHealthCheck:
-    """Тесты проверки живости соединений в SSHSessionPool."""
-
-    @pytest.mark.asyncio
-    async def test_check_health_evicts_dead_connections(self):
-        """check_health() закрывает и удаляет мёртвые соединения из пула."""
-        pool = SSHSessionPool("ssh://user@host")
-
-        alive_conn = AsyncMock()
-        alive_conn.is_alive = AsyncMock(return_value=True)
-        alive_conn.close = AsyncMock()
-
-        dead_conn = AsyncMock()
-        dead_conn.is_alive = AsyncMock(return_value=False)
-        dead_conn.close = AsyncMock()
-
-        import asyncio
-
-        pool._connections = [alive_conn, dead_conn]
-        pool._semaphores = [asyncio.Semaphore(2), asyncio.Semaphore(2)]
-
-        remaining = await pool.check_health(timeout=2.0)
-        assert remaining == 1
-        assert pool._connections == [alive_conn]
-        dead_conn.close.assert_awaited_once()
-        alive_conn.close.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_health_check_flag_closes_dead_connection_before_run(self):
-        """При health_check=True мёртвое соединение закрывается перед выполнением run()."""
-        conn = AsyncMock()
-        conn._transport = MagicMock(is_connected=True)
-        conn.is_alive = AsyncMock(return_value=False)
-        conn.close = AsyncMock()
-        conn.run = AsyncMock(
-            return_value=Result(
-                exit_code=0,
-                stdout="reconnected",
-                stderr="",
-                duration=0.1,
-                command="uptime",
-                host="host",
-            )
-        )
-
-        with patch("uniconn.pool.session_pool.Connection.from_uri", return_value=conn):
-            pool = SSHSessionPool("ssh://user@host", health_check=True)
-            res = await pool.run("uptime")
-
-        assert res.text == "reconnected"
-        conn.is_alive.assert_awaited_once()
-        conn.close.assert_awaited_once()
-        conn.run.assert_awaited_once()
-
-
-def _get_cli_app(monkeypatch=None):
-    _ = monkeypatch
-    return cli.create_cli_app()
-
-
-class TestCLIV060:
-    """Тесты новых команд и флагов CLI в v0.6.0."""
-
-    def test_cli_run_json_and_sudo(self, monkeypatch):
-        """uniconn run поддерживает --format json и --sudo."""
-        app = _get_cli_app(monkeypatch)
-        runner = CliRunner()
-
-        res = runner.invoke(
-            app,
-            ["run", "local://", "echo hello_cli_json", "--format", "json"],
-        )
-        assert res.exit_code == 0, res.output
-        data = json.loads(res.output)
-        assert data["exit_code"] == 0
-        assert data["stdout"].strip() == "hello_cli_json"
-
-    def test_cli_run_multi_with_inventory_and_group(self, monkeypatch, tmp_path: Path):
-        """uniconn run-multi работает с --inventory и --group и возвращает JSON."""
-        inv_file = tmp_path / "hosts.yaml"
-        inv_file.write_text(
-            "hosts:\n"
-            "  local1:\n"
-            "    uri: local://\n"
-            "    groups: [local_group]\n"
-            "  local2:\n"
-            "    uri: local://\n"
-            "    groups: [other_group]\n",
-            encoding="utf-8",
-        )
-        app = _get_cli_app(monkeypatch)
-        runner = CliRunner()
-
-        res = runner.invoke(
-            app,
-            [
-                "run-multi",
-                "--inventory",
-                str(inv_file),
-                "--group",
-                "local_group",
-                "-c",
-                "echo inv_ok",
-                "--format",
-                "json",
-            ],
-        )
-        assert res.exit_code == 0, res.output
-        parsed = json.loads(res.output)
-        assert len(parsed) == 1
-        assert parsed[0]["stdout"].strip() == "inv_ok"
-
-    def test_cli_upload_and_download_commands(self, monkeypatch):
-        """Команды uniconn upload и uniconn download вызывают методы ConnectionPool."""
-        app = _get_cli_app(monkeypatch)
-        runner = CliRunner()
-
-        mock_pool = MagicMock()
-        mock_pool._uris = ["ssh://node1", "ssh://node2"]
-        mock_pool._target_key = lambda x: str(x)
-        mock_pool.files.upload = AsyncMock(return_value=None)
-        mock_pool.files.download = AsyncMock(
-            return_value={
-                "ssh://node1": "/tmp/node1.log",
-                "ssh://node2": "/tmp/node2.log",
-            }
-        )
-
-        with patch("uniconn.cli.ConnectionPool", return_value=mock_pool):
-            up_res = runner.invoke(
-                app,
-                [
-                    "upload",
-                    "./local.txt",
-                    "/remote.txt",
-                    "ssh://node1",
-                    "ssh://node2",
-                    "--format",
-                    "json",
-                ],
-            )
-            assert up_res.exit_code == 0, up_res.output
-            up_json = json.loads(up_res.output)
-            assert up_json["action"] == "upload"
-            assert up_json["ok"] is True
-            mock_pool.files.upload.assert_awaited_once_with(
-                "./local.txt", "/remote.txt", recurse=False
-            )
-
-            down_res = runner.invoke(
-                app,
-                [
-                    "download",
-                    "/var/log/syslog",
-                    "/tmp/{host}.log",
-                    "ssh://node1",
-                    "ssh://node2",
-                    "--format",
-                    "json",
-                ],
-            )
-            assert down_res.exit_code == 0, down_res.output
-            down_json = json.loads(down_res.output)
-            assert down_json["action"] == "download"
-            assert down_json["saved"]["ssh://node1"] == "/tmp/node1.log"
-
-    def test_cli_bmc_and_screen_status_json_format(self, monkeypatch):
-        """Команды bmc и screen-status поддерживают --format json."""
-        app = _get_cli_app(monkeypatch)
-        runner = CliRunner()
-
-        conn = MagicMock()
-        conn.run = AsyncMock(
-            return_value=Result(
-                exit_code=0,
-                stdout="\t1234.uniconn_pool1_0\t(Detached)\n",
-                stderr="",
-                duration=0.1,
-                command="screen -ls",
-                timestamp=datetime.now(),
-                host="server",
-            )
-        )
-        conn_cm = MagicMock()
-        conn_cm.__aenter__ = AsyncMock(return_value=conn)
-        conn_cm.__aexit__ = AsyncMock(return_value=False)
-
-        conn_cls = MagicMock()
-        conn_cls.from_uri.return_value = conn_cm
-
-        with patch("uniconn.cli.Connection", conn_cls):
-            res_status = runner.invoke(
-                app,
-                ["bg-status", "ssh://user@host", "--backend", "screen", "--format", "json"],
-            )
-            assert res_status.exit_code == 0, res_status.output
-            status_data = json.loads(res_status.output)
-            assert status_data == [
-                {
-                    "session_id": "uniconn_pool1_0",
-                    "pid": "1234",
-                    "status": "Running",
-                    "backend": "screen",
-                }
-            ]
-
-            res_bmc = runner.invoke(
-                app,
-                ["bmc", "ipmi://admin:pass@bmc", "power status", "--format", "json"],
-            )
-            assert res_bmc.exit_code == 0, res_bmc.output
-            bmc_data = json.loads(res_bmc.output)
-            assert bmc_data["exit_code"] == 0
-
-
-class TestCrossPlatformChecksumProgressAndSyncEnhancements:
+class TestChecksumProgressAndSync:
     """Тесты кроссплатформенного checksum, progress_callback и расширений sync_dir."""
 
     def test_build_checksum_command_and_extract_digest_variants(self) -> None:
@@ -540,17 +107,14 @@ class TestCrossPlatformChecksumProgressAndSyncEnhancements:
         assert "SHA256" in win_cmd
 
         gnu_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        # GNU / shasum output
         assert (
             _extract_checksum_digest(f"{gnu_digest}  /etc/hosts\n", "sha256")
             == gnu_digest
         )
-        # OpenSSL dgst output
         assert (
             _extract_checksum_digest(f"SHA2-256(/etc/hosts)= {gnu_digest}\n", "sha256")
             == gnu_digest
         )
-        # Windows certutil output (with spaces)
         spaced = " ".join(gnu_digest[i : i + 2] for i in range(0, len(gnu_digest), 2))
         certutil_out = (
             "SHA256 hash of C:\\app\\config.json:\n"
@@ -612,7 +176,6 @@ class TestCrossPlatformChecksumProgressAndSyncEnhancements:
         assert down_events == [(16, 16)]
         assert back_file.read_bytes() == b"0123456789abcdef"
 
-        # Проверка проброса progress_handler в SFTPClientAdapter
         sftp = MagicMock()
 
         async def _fake_put(lpath: str, rpath: str, **kwargs):
@@ -643,8 +206,6 @@ class TestCrossPlatformChecksumProgressAndSyncEnhancements:
     async def test_sync_dir_checksum_check_and_preserve_permissions(
         self, tmp_path: Path
     ) -> None:
-        import os
-
         src_dir = tmp_path / "src_sync"
         dst_dir = tmp_path / "dst_sync"
         src_dir.mkdir()
@@ -655,14 +216,12 @@ class TestCrossPlatformChecksumProgressAndSyncEnhancements:
         os.chmod(script_src, 0o755)
 
         script_dst = dst_dir / "run.sh"
-        # Тот же размер (18 байт), но другое содержимое и более старый/равный mtime на источнике
         script_dst.write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
         os.chmod(script_dst, 0o600)
         os.utime(script_src, (1_700_000_000, 1_700_000_000))
         os.utime(script_dst, (1_700_000_100, 1_700_000_100))
 
         async with Connection.from_uri("local://") as conn:
-            # Без checksum_check файл пропускается (размер 18 == 18 и src_mtime <= dst_mtime)
             res_fast = await conn.files.sync_dir(
                 src_dir,
                 dst_dir,
@@ -670,12 +229,10 @@ class TestCrossPlatformChecksumProgressAndSyncEnhancements:
                 preserve_permissions=True,
             )
             assert res_fast.skipped == ["run.sh"]
-            # Но права 0o755 синхронизированы благодаря preserve_permissions=True
             if sys.platform != "win32":
                 assert (script_dst.stat().st_mode & 0o777) == 0o755
             assert script_dst.read_text(encoding="utf-8") == "#!/bin/sh\necho v2\n"
 
-            # С checksum_check=True обнаруживается расхождение SHA-256 и файл перезаписывается
             res_hash = await conn.files.sync_dir(
                 src_dir,
                 dst_dir,
@@ -686,74 +243,12 @@ class TestCrossPlatformChecksumProgressAndSyncEnhancements:
             assert script_dst.read_text(encoding="utf-8") == "#!/bin/sh\necho v1\n"
 
 
-class TestV100AuditStabilization:
-    """Тесты стабилизации v1.0.0: Cassette, BSD stat, supports_capability и ttl."""
-
-    @pytest.mark.asyncio
-    async def test_cassette_proxy_supports_capability_and_tunnels(self, tmp_path: Path) -> None:
-        from uniconn.config.models import ConnectionConfig
-        from uniconn.transports.base import (
-            FileCapableTransport,
-            TunnelCapableTransport,
-            supports_capability,
-        )
-        from uniconn.transports.replay.models import Cassette, RecordMode
-        from uniconn.transports.replay.proxy import CassetteTransportProxy
-
-        cfg = ConnectionConfig(transport="local", host="localhost")
-        cassette = Cassette(transport="local", target="local://")
-        # В автономном режиме без wrapped транспорта TunnelCapableTransport не поддерживается
-        proxy_standalone = CassetteTransportProxy(
-            cfg,
-            cassette,
-            wrapped=None,
-            mode=RecordMode.NONE,
-            cassette_exists=True,
-        )
-        assert supports_capability(proxy_standalone, FileCapableTransport) is True
-        assert supports_capability(proxy_standalone, TunnelCapableTransport) is False
-
-        async with Connection.from_uri("local://") as conn:
-            cassette_file = tmp_path / "cap_test.json"
-            async with conn.use_cassette(cassette_file, mode="all"):
-                # LocalTransport не поддерживает туннели -> прокси корректно отражает возможности wrapped
-                assert supports_capability(conn._transport, TunnelCapableTransport) is False
-
-    @pytest.mark.asyncio
-    async def test_state_gather_facts_ttl_and_bsd_stat_owner_group(self) -> None:
-        from uniconn.result import Result
-        from uniconn.services.provisioning._plan import get_owner_group
-
-        conn = Connection.from_uri("ssh://bsd-host")
-        conn.gather_facts = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
-        await conn.state.gather_facts(refresh=True, ttl=42.5)
-        conn.gather_facts.assert_awaited_once_with(
-            refresh=True,
-            timeout=None,
-            spec=None,
-            ttl=42.5,
-        )
-
-        conn.run = AsyncMock(  # type: ignore[method-assign]
-            return_value=Result(
-                exit_code=0,
-                stdout="root:wheel\n",
-                stderr="",
-                duration=0.01,
-                command="stat",
-                host="bsd-host",
-            )
-        )
-        owner, group = await get_owner_group(conn, "/etc/hosts")
-        assert (owner, group) == ("root", "wheel")
-        called_cmd = conn.run.call_args[0][0]
-        assert "-f '%Su:%Sg'" in called_cmd
+class TestAtomicWriteAndWorkerSync:
+    """Тесты атомарной записи, sudo-стейджинга, пакетного _op_sync_scan и exclude в sync_dir."""
 
     @pytest.mark.asyncio
     async def test_write_file_atomic_sudo_and_permission_fallback(self, tmp_path: Path) -> None:
         """write_file(..., atomic=True, sudo=True) использует временный стейджинг и sudo mv -f."""
-        from uniconn.result import Result
-
         conn = Connection.from_uri("ssh://app-node")
         conn._transport._connected = True
         staged_writes: list[tuple[str, str | bytes]] = []
@@ -805,7 +300,6 @@ class TestV100AuditStabilization:
             assert not (remote_dir / "stale.old").exists()
             assert (remote_dir / "sub" / "nested" / "app.py").read_text(encoding="utf-8") == "print('hi')\n"
 
-            # Повторная синхронизация с checksum_check=True должна пропустить оба файла за 1 RPC-запрос
             res2 = await conn.files.sync_dir(
                 local_dir,
                 remote_dir,
@@ -852,7 +346,6 @@ class TestV100AuditStabilization:
         """atomic=True удаляет staging-файл при сбое и не делает sudo-fallback для не-permission ошибок."""
         from uniconn.exceptions import ConnectionError as UniconnConnectionError
         from uniconn.exceptions import ExecutionError
-        from uniconn.result import Result
 
         conn = Connection.from_dict(
             {
@@ -872,7 +365,6 @@ class TestV100AuditStabilization:
         conn._create_temp_dir = AsyncMock(return_value="/tmp/stage-dir")  # type: ignore[method-assign]
         conn._remove_temp_dir = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
-        # 1. PermissionError при sudo=False -> очищает staging и пробрасывает ошибку БЕЗ скрытого sudo
         async def fail_mv_perm(cmd: str, **kwargs):
             moved_cmds.append((cmd, bool(kwargs.get("sudo"))))
             if cmd.startswith("mv -f"):
@@ -892,7 +384,6 @@ class TestV100AuditStabilization:
         assert len(removed_paths) == 1
         assert not any(is_sudo for _, is_sudo in moved_cmds)
 
-        # 2. Не-permission ExecutionError ("No space left on device") -> очищает staging, без sudo
         removed_paths.clear()
         moved_cmds.clear()
 
@@ -911,7 +402,6 @@ class TestV100AuditStabilization:
         assert len(removed_paths) == 1
         assert not any(is_sudo for _, is_sudo in moved_cmds)
 
-        # 3. Цепочечный PermissionError при sudo=False -> НЕ эскалирует в sudo, пробрасывает ошибку
         removed_paths.clear()
         moved_cmds.clear()
 
@@ -929,7 +419,6 @@ class TestV100AuditStabilization:
             await conn.files.write_file("/etc/test.conf", "hello", atomic=True)
         assert not any(is_sudo for _, is_sudo in moved_cmds)
 
-        # 4. Явный sudo=True -> staging на целевой ФС с chown 0:0 и атомарным mv -f
         moved_cmds.clear()
         await conn.files.write_file("/etc/test.conf", "hello", atomic=True, sudo=True)
         assert any(
@@ -946,7 +435,7 @@ class TestV100AuditStabilization:
 
         conn = Connection.from_uri("ssh://user@app-node")
         conn._transport._connected = True
-        conn._python_worker = None  # Принудительно идём в transport.listdir/stat (_walk_remote)
+        conn._python_worker = None
         removed_paths: list[str] = []
 
         async def fake_exists(path: str) -> bool:
@@ -959,7 +448,6 @@ class TestV100AuditStabilization:
 
         async def fake_stat(path: str) -> dict[str, Any]:
             if path == "/remote/sym_dir":
-                # Имитация симлинка на директорию: при is_symlink=True не должен рекурсивно обходить содержимое
                 return {"size": 0, "is_dir": True, "is_file": False, "is_symlink": True, "mtime": 1.0}
             return {"size": 2, "is_dir": False, "is_file": True, "is_symlink": False, "mtime": 1.0}
 
@@ -992,7 +480,6 @@ class TestStreamingChecksumAndSyncDirArchive:
         payload_chunks = [b"hello-", b"streaming-", b"checksum!"]
         expected = hashlib.sha256(b"".join(payload_chunks)).hexdigest().lower()
 
-        # Все удалённые CLI-хешеры не найдены
         conn.run = AsyncMock(  # type: ignore[method-assign]
             return_value=Result(
                 exit_code=127,
@@ -1047,7 +534,6 @@ class TestStreamingChecksumAndSyncDirArchive:
 
         async def _fake_upload(local_p: str, remote_p: str, **kwargs: Any) -> None:
             uploaded_archives.append((local_p, remote_p))
-            # Имитируем загрузку архива на удалённый хост и реальную распаковку tar.gz
             archive_copy = Path(remote_p)
             archive_copy.write_bytes(Path(local_p).read_bytes())
 
@@ -1056,7 +542,6 @@ class TestStreamingChecksumAndSyncDirArchive:
             if "command -v tar" in cmd:
                 return Result(exit_code=0, stdout=":gz:tar\n", stderr="", duration=0.01, command=cmd)
             if "gzip -dc" in cmd and "tar " in cmd:
-                # Извлекаем реальный архив в remote_extract_dir для проверки целостности содержимого
                 arch_file = next(staged_dir.glob("*.tar.gz"))
                 with tarfile.open(arch_file, mode="r:gz") as tf:
                     if hasattr(tarfile, "data_filter"):
@@ -1078,7 +563,6 @@ class TestStreamingChecksumAndSyncDirArchive:
             preserve_permissions=True,
         )
         assert len(res.uploaded) == 12
-        # Должен уйти 1 архив через upload(), а не 12 write_file() вызовов
         assert len(uploaded_archives) == 1
         assert uploaded_archives[0][1].endswith(".tar.gz")
         conn._transport.write_file.assert_not_awaited()
@@ -1130,7 +614,6 @@ class TestStreamingChecksumAndSyncDirArchive:
         conn._transport.write_file = AsyncMock()  # type: ignore[method-assign]
         conn._transport.upload = AsyncMock()  # type: ignore[method-assign]
 
-        # 1. На удалённом хосте нет tar -> откат на пофайловую отправку
         conn.run = AsyncMock(  # type: ignore[method-assign]
             return_value=Result(exit_code=0, stdout="none\n", stderr="", duration=0.01, command="probe")
         )
@@ -1139,7 +622,6 @@ class TestStreamingChecksumAndSyncDirArchive:
         assert conn._transport.write_file.await_count == 2
         conn._transport.upload.assert_not_awaited()
 
-        # 2. В режиме archive="auto" ошибка распаковки тоже откатывается на пофайловую отправку
         from uniconn.exceptions import ExecutionError
 
         conn._transport.write_file.reset_mock()
@@ -1168,7 +650,6 @@ class TestStreamingChecksumAndSyncDirArchive:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import io
-        import sys
         import types
 
         import uniconn.services._dir_sync as dir_sync_mod
@@ -1186,12 +667,10 @@ class TestStreamingChecksumAndSyncDirArchive:
         conn._transport.write_file = AsyncMock()  # type: ignore[method-assign]
         conn._transport.upload = AsyncMock()  # type: ignore[method-assign]
 
-        # Без локального zstandard явный archive="tar.zst" кидает OptionalDependencyError
         monkeypatch.setattr(dir_sync_mod, "_detect_local_zstd_backend", lambda: None)
         with pytest.raises(OptionalDependencyError, match="zstandard"):
             await conn.files.sync_dir(local_dir, "/remote/zst", archive="tar.zst")
 
-        # С доступным zstandard и удалённой поддержкой zstd пакуется .tar.zst
         class _FakeWriter(io.RawIOBase):
             def __init__(self, target_fp: Any) -> None:
                 self._target = target_fp
@@ -1251,7 +730,6 @@ class TestStreamingChecksumAndSyncDirArchive:
         local_dir.mkdir()
         (local_dir / "cfg.ini").write_text("[app]\n", encoding="utf-8")
 
-        # 1. Хост с cached HostFacts(os_family="Windows") пропускает tar-архивацию
         ssh_win_conn = Connection.from_uri("ssh://admin@win-host")
         ssh_win_conn._facts_collector.cached = HostFacts(os_family="Windows", hostname="win-host")
         ssh_win_conn._transport._connected = True
@@ -1271,7 +749,6 @@ class TestStreamingChecksumAndSyncDirArchive:
         ssh_win_conn._transport.write_file.assert_awaited_once()
         ssh_win_conn.run.assert_not_awaited()
 
-        # 2. WinRM-транспорт также пропускает tar-архивацию
         with patch("uniconn.transports._winrm.winrm", MagicMock()):
             win_conn = Connection.from_uri("winrm://admin:pass@win-host")
             win_conn._transport._connected = True
@@ -1302,7 +779,6 @@ class TestStreamingChecksumAndSyncDirArchive:
             assert res.uploaded == ["hello.txt"]
             assert (dst_dir / "hello.txt").read_text(encoding="utf-8") == "sync-parity"
 
-        # Проверка валидации некорректных параметров archive/archive_threshold
         with SyncConnection.from_uri("local://") as sconn:
             with pytest.raises(ValueError, match="Unsupported archive mode"):
                 sconn.files.sync_dir(src_dir, dst_dir, archive="rar")  # type: ignore[arg-type]
@@ -1313,7 +789,7 @@ class TestStreamingChecksumAndSyncDirArchive:
     async def test_sync_dir_archive_decompressor_error_marker_triggers_fallback(
         self, tmp_path: Path
     ) -> None:
-        """B-11: ошибка декомпрессора в пайплайне фиксируется маркерным файлом и запускает fallback."""
+        """Ошибка декомпрессора в пайплайне фиксируется маркерным файлом и запускает fallback."""
         import asyncio
         import shutil
         import subprocess
@@ -1333,7 +809,6 @@ class TestStreamingChecksumAndSyncDirArchive:
         assert "| tar -xf - -C '/var/www/app'" in cmd_zst
         assert "[ ! -f '/tmp/s/uniconn_decomp.fail' ]" in cmd_zst
 
-        # Проверяем реальное поведение POSIX-шаблона маркера, если в среде доступен /bin/sh
         sh_bin = shutil.which("sh")
         if sh_bin is not None and sys.platform != "win32":
             fail_file = tmp_path / "decomp.fail"
@@ -1347,7 +822,6 @@ class TestStreamingChecksumAndSyncDirArchive:
             assert proc.returncode != 0
             assert fail_file.exists()
 
-        # При ExecutionError от распаковки archive="auto" переходит на пофайловую загрузку
         local_dir = tmp_path / "src_fallback"
         local_dir.mkdir()
         (local_dir / "a.txt").write_text("payload", encoding="utf-8")
@@ -1381,10 +855,10 @@ class TestStreamingChecksumAndSyncDirArchive:
         conn._transport.write_file.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_p04_dir_sync_atomic_write_and_file_template_use_to_thread(
+    async def test_dir_sync_atomic_write_and_file_template_use_to_thread(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """P-04: DirectorySynchronizer, local atomic write_file и файловые шаблоны выносят FS I/O в asyncio.to_thread."""
+        """DirectorySynchronizer, local atomic write_file и файловые шаблоны выносят FS I/O в asyncio.to_thread."""
         import asyncio
 
         orig_to_thread = asyncio.to_thread
@@ -1397,8 +871,8 @@ class TestStreamingChecksumAndSyncDirArchive:
 
         monkeypatch.setattr(asyncio, "to_thread", _counting_to_thread)
 
-        src_dir = tmp_path / "p04_src"
-        dst_dir = tmp_path / "p04_dst"
+        src_dir = tmp_path / "to_thread_src"
+        dst_dir = tmp_path / "to_thread_dst"
         src_dir.mkdir()
         (src_dir / "one.txt").write_text("alpha", encoding="utf-8")
         (src_dir / "two.txt").write_text("beta", encoding="utf-8")
@@ -1409,19 +883,16 @@ class TestStreamingChecksumAndSyncDirArchive:
             after_sync_calls = thread_calls
             assert after_sync_calls > 0
 
-            # В локальном atomic=True каталог и os.replace не блокируют event loop
             atomic_target = tmp_path / "atomic_dir" / "conf.txt"
             await conn.files.write_file(str(atomic_target), "hello", atomic=True)
             assert atomic_target.read_text(encoding="utf-8") == "hello"
             assert thread_calls > after_sync_calls
 
-            # Строковый шаблон без файлового I/O не плодит to_thread-вызовы для рендера
             inline_out = tmp_path / "inline.cfg"
             before_inline = thread_calls
             await conn.files.write_template(str(inline_out), "k=$v", {"v": "1"})
             inline_delta = thread_calls - before_inline
 
-            # Файловый шаблон дополнительно выносит TemplateEngine.render в asyncio.to_thread
             tpl_file = tmp_path / "tpl.txt"
             tpl_file.write_text("k=$v", encoding="utf-8")
             file_out = tmp_path / "from_file.cfg"
@@ -1432,8 +903,8 @@ class TestStreamingChecksumAndSyncDirArchive:
             assert file_delta >= inline_delta + 1
 
 
-class TestStage4FileSyncAndChecksumHardening:
-    """Тесты Stage 4: пропуск симлинков в _scan_local_tree и строгий checksum fallback."""
+class TestFileSyncSymlinksAndChecksumFallback:
+    """Тесты пропуска симлинков в _scan_local_tree и строгого checksum fallback."""
 
     def test_scan_local_tree_skips_symlink_files_and_dirs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1489,5 +960,59 @@ class TestStage4FileSyncAndChecksumHardening:
         assert digest == expected
 
 
+def test_windows_checksum_falls_back_to_encoded_command_on_metacharacters() -> None:
+    """На Windows с метасимволами в пути checksum использует PowerShell EncodedCommand вместо certutil."""
+    from uniconn.core._shell_quoting import has_cmd_metacharacters
+    from uniconn.services._dir_sync import _build_checksum_command
+
+    safe_cmd = _build_checksum_command("C:\\app\\config.json", "sha256", os_family="Windows")
+    assert "certutil -hashfile" in safe_cmd
+
+    unsafe_cmd = _build_checksum_command("C:\\app\\a&whoami.txt", "sha256", os_family="Windows")
+    assert has_cmd_metacharacters("C:\\app\\a&whoami.txt")
+    assert "-EncodedCommand" in unsafe_cmd
+    assert "certutil" not in unsafe_cmd
 
 
+@pytest.mark.asyncio
+async def test_file_operations_respect_cd_dry_run_and_auto_connect(tmp_path: Path) -> None:
+    """upload, download, chmod, stat и listdir учитывают conn.cd(), dry_run и ленивое подключение."""
+    src_file = tmp_path / "source.txt"
+    src_file.write_text("payload", encoding="utf-8")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    dry_conn = Connection.from_uri("local://", dry_run=True)
+    with dry_conn.cd(work_dir):
+        await dry_conn.files.upload(src_file, "dest.txt")
+        await dry_conn.files.chmod(src_file, 0o600)
+    assert not (work_dir / "dest.txt").exists()
+
+    conn = Connection.from_uri("local://")
+    assert not conn.transport.is_connected
+    with conn.cd(work_dir):
+        await conn.files.upload(src_file, "uploaded.txt")
+        assert conn.transport.is_connected
+        entries = await conn.files.listdir(".")
+        assert "uploaded.txt" in entries
+        st = await conn.files.stat("uploaded.txt")
+        assert st["size"] == 7
+        dl_target = tmp_path / "downloaded.txt"
+        await conn.files.download("uploaded.txt", dl_target)
+        assert dl_target.read_text(encoding="utf-8") == "payload"
+    await conn.close()
+
+
+def test_file_methods_accept_pathlib_path(tmp_path: Path) -> None:
+    """Все файловые методы SyncConnection.files принимают объекты pathlib.Path."""
+    target_file = tmp_path / "sample.txt"
+    with Connection.from_uri("local://").to_sync() as conn:
+        conn.files.write_file(target_file, "hello path")
+        assert conn.files.exists(target_file)
+        assert conn.files.read_file(target_file) == "hello path"
+        stat_info = conn.files.stat(target_file)
+        assert stat_info["size"] == 10
+        assert "sample.txt" in conn.files.listdir(tmp_path)
+        conn.files.chmod(target_file, 0o644)
+        conn.files.remove_file(target_file)
+        assert not conn.files.exists(target_file)

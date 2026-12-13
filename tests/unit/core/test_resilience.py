@@ -1,25 +1,10 @@
-# tests/unit/releases/test_v090_features.py
-"""Приёмочные unit-тесты для релиза uniconn v0.9.0.
-
-Покрывают:
-- CircuitBreaker (CLOSED -> OPEN -> HALF_OPEN -> CLOSED) и CircuitOpenError
-- RateLimiter (асинхронный Token Bucket)
-- Встраивание CircuitBreakerMiddleware и RateLimitMiddleware в CommandPipeline
-- Изоляцию сбоев по хостам в ConnectionPool / SyncConnectionPool и защиту SSHSessionPool
-- Измерение задержки ping() -> PingResult (Connection, SyncConnection, ConnectionPool, SyncConnectionPool)
-- Выполнение локальных скриптов run_script() (Connection, SyncConnection, ConnectionPool, SyncConnectionPool)
-- Поиск расхождений системных характеристик diff_facts() -> FactsDiffReport
-- Новые команды и флаги CLI: uniconn ping, uniconn facts --diff, uniconn exec-script
-- Песочницу дашборда /api/v090
-"""
+# tests/unit/core/test_resilience.py
+"""Unit-тесты примитивов отказоустойчивости: CircuitBreaker, RateLimiter и AuthError resilience."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import sys
 import time
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -32,16 +17,11 @@ from uniconn import (
     Connection,
     ConnectionError,
     ConnectionPool,
-    FactsDiffReport,
-    HostFacts,
-    PingResult,
     RateLimiter,
     RateLimitMiddleware,
     SSHSessionPool,
     TimeoutError,
-    diff_facts,
 )
-from uniconn.cli import CliRunner, create_cli_app
 
 
 class TestCircuitBreakerAndRateLimiter:
@@ -221,6 +201,32 @@ class TestCircuitBreakerAndRateLimiter:
         assert snap["total_acquired"] == 6
         assert snap["total_wait_seconds"] == limiter.total_wait_seconds
 
+    def test_rate_limiter_thread_safe_lock_creation_and_reset(self) -> None:
+        """RateLimiter._get_lock() и reset() потокобезопасны при конкурентном доступе из разных потоков."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        limiter = RateLimiter(rate=100.0, burst=10)
+        assert hasattr(limiter, "_thread_lock")
+
+        def _worker(idx: int) -> None:
+            loop = asyncio.new_event_loop()
+            try:
+                async def _exercise() -> None:
+                    lock1 = limiter._get_lock()
+                    lock2 = limiter._get_lock()
+                    assert lock1 is lock2
+                    if idx % 3 == 0:
+                        limiter.reset()
+
+                loop.run_until_complete(_exercise())
+            finally:
+                loop.close()
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futures = [pool.submit(_worker, i) for i in range(24)]
+            for fut in futures:
+                fut.result()
+
 
 class TestPipelineAndPoolResilience:
     """Тесты интеграции CircuitBreaker и RateLimiter в CommandPipeline и пулы."""
@@ -329,203 +335,8 @@ class TestPipelineAndPoolResilience:
             await pool.close()
 
 
-class TestPingRunScriptAndDiffFacts:
-    """Тесты методов ping(), run_script() и diff_facts() (async + sync)."""
-
-    @pytest.mark.asyncio
-    async def test_ping_single_and_pool_async_and_sync(self) -> None:
-        """Проверить измерение задержки ping() на одиночном подключении и пуле."""
-        async with Connection.from_uri("local://") as conn:
-            pr = await conn.ping()
-            assert isinstance(pr, PingResult)
-            assert pr.alive is True
-            assert bool(pr) is True
-            assert pr.latency_ms >= 0.0
-            assert pr.transport == "local"
-            assert pr.to_dict()["alive"] is True
-
-        # Проверка обработки сбоя транспорта в ping()
-        dead_conn = Connection.from_uri("local://?host=dead-host")
-        dead_conn._transport.ping = AsyncMock(side_effect=ConnectionError("Host unreachable"))
-        dead_pr = await dead_conn.ping()
-        assert dead_pr.alive is False
-        assert bool(dead_pr) is False
-        assert "Host unreachable" in (dead_pr.error or "")
-
-        # Синхронный паритет Connection и ConnectionPool
-        with Connection.from_uri("local://").to_sync() as sync_conn:
-            assert sync_conn.rate_limiter is None
-            assert sync_conn.circuit_breaker is None
-            sync_pr = sync_conn.ping()
-            assert sync_pr.alive is True
-
-        pool = ConnectionPool(["local://?host=n1", "local://?host=n2"], rate_limit=100.0)
-        with pool.to_sync() as sync_pool:
-            assert sync_pool.rate_limiter is not None
-            ping_map = sync_pool.ping()
-            assert len(ping_map) == 2
-            assert all(item.alive for item in ping_map.values())
-
-    @pytest.mark.posix_only
-    @pytest.mark.asyncio
-    async def test_run_script_uploads_executes_and_cleans_up(self, tmp_path: Path) -> None:
-        """Проверить загрузку, исполнение с аргументами/окружением и очистку скрипта."""
-        import sys
-        if sys.platform == "win32":
-            script = tmp_path / "test_worker.bat"
-            script.write_text(
-                '@echo off\necho ARG1=%1 ARG2=%2 ENV_VAL=%CUSTOM_VAR% SCRIPT_PATH=%~f0\n',
-                encoding="utf-8",
-            )
-        else:
-            script = tmp_path / "test_worker.sh"
-            script.write_text(
-                '#!/bin/sh\necho "ARG1=$1 ARG2=$2 ENV_VAL=$CUSTOM_VAR SCRIPT_PATH=$0"\n',
-                encoding="utf-8",
-            )
-
-        async with Connection.from_uri("local://") as conn:
-            res = await conn.run_script(
-                script,
-                args=["hello", "world"],
-                env={"CUSTOM_VAR": "uniconn_090"},
-            )
-            assert res.ok is True
-            assert "ARG1=hello ARG2=world ENV_VAL=uniconn_090" in res.text
-            # Извлекаем временный путь и убеждаемся, что временная директория удалена
-            remote_script_path = res.text.split("SCRIPT_PATH=")[-1].strip()
-            assert not Path(remote_script_path).exists()
-
-        # Тест запуска с явным интерпретатором и через SyncConnectionPool
-        py_script = tmp_path / "calc.py"
-        py_script.write_text("import sys; print('SUM=' + str(int(sys.argv[1]) + int(sys.argv[2])))\n")
-
-        pool = ConnectionPool(["local://?host=h1", "local://?host=h2"])
-        with pool.to_sync() as sync_pool:
-            res_map = sync_pool.run_script(py_script, args=["15", "27"], interpreter="python3")
-            assert len(res_map) == 2
-            assert all(r.text == "SUM=42" for r in res_map.values())
-
-        with pytest.raises(FileNotFoundError):
-            async with Connection.from_uri("local://") as conn:
-                await conn.run_script(tmp_path / "missing_file.sh")
-
-    @pytest.mark.asyncio
-    async def test_diff_facts_detects_configuration_drift(self) -> None:
-        """Проверить сравнение HostFacts между хостами и формирование FactsDiffReport."""
-        facts_map = {
-            "web-01": HostFacts(
-                os_family="Debian",
-                distro="Ubuntu 24.04",
-                kernel="6.8.0",
-                arch="x86_64",
-                cpu_count=4,
-                memory_total_bytes=8192 * 1024 * 1024,
-            ),
-            "web-02": HostFacts(
-                os_family="Debian",
-                distro="Ubuntu 24.04",
-                kernel="6.8.0",
-                arch="x86_64",
-                cpu_count=4,
-                memory_total_bytes=8192 * 1024 * 1024,
-            ),
-            "web-03": HostFacts(
-                os_family="Debian",
-                distro="Ubuntu 22.04",
-                kernel="5.15.0",
-                arch="x86_64",
-                cpu_count=2,
-                memory_total_bytes=4096 * 1024 * 1024,
-            ),
-        }
-        report = diff_facts(facts_map, baseline_host="web-01")
-        assert isinstance(report, FactsDiffReport)
-        assert report.has_drift is True
-        assert report.baseline_host == "web-01"
-        assert report.in_sync_hosts == ["web-01", "web-02"]
-        assert "web-03" in report.drifted_hosts
-        assert report.drifted_hosts["web-03"]["cpu_count"] == {"expected": 4, "actual": 2}
-        assert report.drifted_hosts["web-03"]["memory_total_mb"] == {"expected": 8192, "actual": 4096}
-        assert report.to_dict()["has_drift"] is True
-
-        with pytest.raises(ValueError):
-            diff_facts(facts_map, baseline_host="unknown-host")
-
-        # Проверка pool.diff_facts() и sync_pool.diff_facts()
-        pool = ConnectionPool(["local://?host=n1", "local://?host=n2"])
-        with pool.to_sync() as sync_pool:
-            live_report = sync_pool.diff_facts()
-            assert live_report.has_drift is False
-            assert len(live_report.in_sync_hosts) == 2
-
-
-class TestCLIV090AndDashboard:
-    """Тесты новых CLI-команд (ping, facts --diff, exec-script) и песочницы /api/v090."""
-
-    def test_cli_ping_facts_diff_and_exec_script(self, tmp_path: Path) -> None:
-        """Проверить работу CLI-команд ping, facts --diff и exec-script через CliRunner."""
-        runner = CliRunner()
-        app = create_cli_app()
-
-        # 1. uniconn ping --format json
-        res_ping = runner.invoke(app, ["ping", "local://", "--format", "json"])
-        assert res_ping.exit_code == 0
-        ping_data = json.loads(res_ping.stdout)
-        assert ping_data["local://"]["alive"] is True
-
-        # 2. uniconn facts --diff --format json
-        res_diff = runner.invoke(app, ["facts", "local://", "--diff", "--format", "json"])
-        assert res_diff.exit_code == 0
-        diff_data = json.loads(res_diff.stdout)
-        assert diff_data["has_drift"] is False
-        assert diff_data["baseline_host"] == "local://"
-
-        # 3. uniconn exec-script <script.sh> --args "..." --format json
-        if sys.platform == "win32":
-            script = tmp_path / "cli_hello.bat"
-            script.write_text("@echo off\necho CLI_SCRIPT_OK:%1\n", encoding="utf-8")
-        else:
-            script = tmp_path / "cli_hello.sh"
-            script.write_text('#!/bin/sh\necho "CLI_SCRIPT_OK:$1"\n', encoding="utf-8")
-        res_scr = runner.invoke(
-            app,
-            ["exec-script", str(script), "local://", "--args", "v090", "--format", "json"],
-        )
-        assert res_scr.exit_code == 0
-        scr_data = json.loads(res_scr.stdout, strict=False)
-        assert scr_data["local://"]["ok"] is True
-        assert "CLI_SCRIPT_OK:v090" in scr_data["local://"]["stdout"]
-
-    def test_rate_limiter_thread_safe_lock_creation_and_reset(self) -> None:
-        """RateLimiter._get_lock() и reset() потокобезопасны при конкурентном доступе из разных потоков."""
-        from concurrent.futures import ThreadPoolExecutor
-
-        limiter = RateLimiter(rate=100.0, burst=10)
-        assert hasattr(limiter, "_thread_lock")
-
-        def _worker(idx: int) -> None:
-            loop = asyncio.new_event_loop()
-            try:
-                async def _exercise() -> None:
-                    lock1 = limiter._get_lock()
-                    lock2 = limiter._get_lock()
-                    assert lock1 is lock2
-                    if idx % 3 == 0:
-                        limiter.reset()
-
-                loop.run_until_complete(_exercise())
-            finally:
-                loop.close()
-
-        with ThreadPoolExecutor(max_workers=12) as pool:
-            futures = [pool.submit(_worker, i) for i in range(24)]
-            for fut in futures:
-                fut.result()
-
-
-class TestAud04AuthErrorResilience:
-    """AUD-04: AuthenticationError не ретраится и не размыкает CircuitBreaker."""
+class TestAuthErrorResilience:
+    """AuthenticationError не ретраится и не размыкает CircuitBreaker."""
 
     @pytest.mark.asyncio
     async def test_auth_error_skips_retries_and_circuit_breaker_in_run_and_stream(self) -> None:
@@ -587,5 +398,16 @@ class TestAud04AuthErrorResilience:
         assert pool.circuit_breakers["auth-node"].failure_count == 0
         assert pool.circuit_breakers["auth-node"].state == CircuitState.CLOSED
         await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_uses_weakref_for_event_loop() -> None:
+    """RateLimiter хранит слабую ссылку на event loop для корректного GC."""
+    import asyncio
+
+    rl = RateLimiter(rate=100.0, burst=5)
+    await rl.acquire()
+    assert rl._async_lock_loop is asyncio.get_running_loop()
+    assert rl._async_lock_loop_ref is not None
 
 

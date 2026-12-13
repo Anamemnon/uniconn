@@ -1,5 +1,5 @@
 # tests/unit/architecture/test_exception_hierarchy.py
-"""Архитектурные тесты иерархии исключений и совместимости со stdlib (v0.11.0)."""
+"""Архитектурные тесты иерархии исключений и совместимости со stdlib."""
 
 from __future__ import annotations
 

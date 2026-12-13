@@ -1,6 +1,7 @@
-# tests/unit/test_result.py
+# tests/unit/core/test_result.py
 """Тесты для Result dataclass"""
 
+import json
 from datetime import datetime
 
 import pytest
@@ -111,3 +112,81 @@ class TestRaiseForStatus:
             )
             with pytest.raises(ExecutionError):
                 result.raise_for_status()
+
+
+def test_result_text_and_lines():
+    """Result.text возвращает stdout.strip(), а Result.lines — список строк."""
+    res = Result(
+        exit_code=0,
+        stdout="  alpha\nbeta\ngamma  \n\n",
+        stderr="",
+        duration=0.1,
+        command="echo",
+    )
+    assert res.text == "alpha\nbeta\ngamma"
+    assert res.lines == ["alpha", "beta", "gamma"]
+
+    empty_res = Result(
+        exit_code=0,
+        stdout="   \n  ",
+        stderr="",
+        duration=0.05,
+        command="true",
+    )
+    assert empty_res.text == ""
+    assert empty_res.lines == []
+
+
+def test_result_json_and_bool():
+    """Result.json() парсит JSON из stdout, а bool(Result) отражает exit_code == 0."""
+    res_ok = Result(
+        exit_code=0,
+        stdout='{"status": "healthy", "nodes": [1, 2, 3]}\n',
+        stderr="",
+        duration=0.1,
+        command="curl",
+    )
+    assert bool(res_ok) is True
+    data = res_ok.json()
+    assert data == {"status": "healthy", "nodes": [1, 2, 3]}
+
+    res_fail = Result(
+        exit_code=1,
+        stdout="not json",
+        stderr="err",
+        duration=0.1,
+        command="false",
+    )
+    assert bool(res_fail) is False
+    with pytest.raises(json.JSONDecodeError):
+        res_fail.json()
+
+
+def test_result_to_dict_and_sensitive_masking() -> None:
+    """Result.to_dict() возвращает сериализуемый словарь и маскирует секреты."""
+    res = Result(
+        exit_code=0,
+        stdout="visible",
+        stderr="",
+        duration=0.123,
+        command="echo visible",
+        host="node1",
+    )
+    d = res.to_dict()
+    assert d["ok"] is True
+    assert d["stdout"] == "visible"
+    assert d["command"] == "echo visible"
+
+    sec_res = Result(
+        exit_code=0,
+        stdout="secret_key",
+        stderr="secret_err",
+        duration=0.1,
+        command="cat /etc/secret",
+        host="node1",
+        sensitive=True,
+    )
+    sec_d = sec_res.to_dict()
+    assert sec_d["stdout"] == "***REDACTED***"
+    assert sec_d["stderr"] == "***REDACTED***"
+    assert sec_d["command"] == "***REDACTED***"

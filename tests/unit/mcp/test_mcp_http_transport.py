@@ -459,7 +459,7 @@ async def test_session_cert_thumbprint_binding_global_cap_full_queue_close_and_p
 
 @pytest.mark.asyncio
 async def test_mtls_fail_closed_without_trusted_proxy_and_chunked_body_limit() -> None:
-    """S-05: mTLS в serve_mcp_http без trusted_proxy_cidrs падает fail-closed, без сертификата 401, chunked > max -> 413."""
+    """mTLS в serve_mcp_http без trusted_proxy_cidrs падает fail-closed, без сертификата 401, chunked > max -> 413."""
     from uniconn.exceptions import ConfigurationError
     from uniconn.mcp import MTLSConfig, serve_mcp_http
 
@@ -511,7 +511,7 @@ async def test_mtls_fail_closed_without_trusted_proxy_and_chunked_body_limit() -
 
 @pytest.mark.asyncio
 async def test_loopback_rejects_testserver_and_test_hosts_by_default() -> None:
-    """S-05: _LOOPBACK_HOSTS не разрешает Host: testserver / test без явного allowed_hosts."""
+    """_LOOPBACK_HOSTS не разрешает Host: testserver / test без явного allowed_hosts."""
     priv, pub_pem = _generate_rsa_pair()
     token = _sign_token(priv)
     reg = MCPHostRegistry.from_dict(
@@ -556,7 +556,7 @@ async def test_loopback_rejects_testserver_and_test_hosts_by_default() -> None:
 
 @pytest.mark.asyncio
 async def test_sse_stream_closes_when_jwt_expires_and_updates_on_refresh() -> None:
-    """S-05: SSE-поток закрывается при истечении token_expires_at, а новый JWT в POST продлевает его."""
+    """SSE-поток закрывается при истечении token_expires_at, а новый JWT в POST продлевает его."""
     priv, pub_pem = _generate_rsa_pair()
     short_tok = _sign_token(priv, exp_delta_seconds=1)
     reg = MCPHostRegistry.from_dict(
@@ -683,7 +683,7 @@ async def test_sse_stream_closes_when_jwt_expires_and_updates_on_refresh() -> No
 def test_session_manager_min_heap_pruning_and_expiry_edge_cases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P-05b: min-heap очистка idle/JWT-сессий, защита продлённых сессий, компактификация и ручная мутация."""
+    """Min-heap очистка idle/JWT-сессий, защита продлённых сессий, компактификация и ручная мутация."""
     from uniconn.mcp.auth import CallerIdentity
     from uniconn.mcp.sessions import MCPSessionManager, MCPSessionNotFoundError
 

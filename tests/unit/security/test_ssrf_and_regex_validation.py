@@ -1,71 +1,26 @@
-# tests/unit/security/test_phase3_consolidation_and_ssrf.py
-"""Unit-тесты Этапа 3: унификация AST + ActionRiskClassifier, защита от SSRF и ReDoS."""
+# tests/unit/security/test_ssrf_and_regex_validation.py
+"""Unit-тесты защиты от SSRF (валидация outbound URL и DNS-пиннинг) и ReDoS-устойчивости регулярных выражений."""
 
 from __future__ import annotations
 
 import socket
+from unittest.mock import patch
 
 import pytest
 
 from uniconn import ConfigurationError, blocklist_hook
-from uniconn.mcp import ActionRiskClassifier, ActionRiskTier, WebhookApprovalChannel
+from uniconn.mcp import WebhookApprovalChannel
 from uniconn.security import (
-    CommandASTParser,
     DeclarativePolicyRule,
     OPAPolicyEngine,
     validate_outbound_url,
     validate_safe_regex,
 )
-
-
-class TestASTClassifierConsolidation:
-    """Контрактные тесты единой классификации на базе CommandASTParser."""
-
-    def test_wrapped_shell_safe_vs_destructive_without_duplicate_unwrapper(self) -> None:
-        safe_wrapped = ActionRiskClassifier.classify_command("bash -c 'ls -la /var/log'")
-        assert safe_wrapped.risk_tier == ActionRiskTier.TIER_0_SAFE
-
-        sudo_safe_wrapped = ActionRiskClassifier.classify_command("sudo bash -c 'ls -la /var/log'")
-        assert sudo_safe_wrapped.risk_tier == ActionRiskTier.TIER_1_MUTATING
-
-        dest_wrapped = ActionRiskClassifier.classify_command(
-            "env FOO=bar timeout 10 sudo bash -c 'systemctl stop nginx'"
-        )
-        assert dest_wrapped.risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE
-
-        m_flag_safe = ActionRiskClassifier.classify_command("systemctl -M my-container status nginx")
-        assert m_flag_safe.risk_tier == ActionRiskTier.TIER_0_SAFE
-
-    def test_redirects_and_tee_classification_via_ast(self) -> None:
-        dev_null = ActionRiskClassifier.classify_command("ls -la /tmp > /dev/null 2>&1")
-        assert dev_null.risk_tier == ActionRiskTier.TIER_0_SAFE
-
-        tmp_write = ActionRiskClassifier.classify_command("echo ok > /tmp/result.txt")
-        assert tmp_write.risk_tier == ActionRiskTier.TIER_1_MUTATING
-
-        etc_write = ActionRiskClassifier.classify_command("echo evil >> /etc/hosts")
-        assert etc_write.risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE
-
-        tee_etc = ActionRiskClassifier.classify_command("echo 'worker_processes 2;' | tee /etc/nginx/nginx.conf")
-        assert tee_etc.risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE
-
-        tee_sudoers = ActionRiskClassifier.classify_command("echo 'ALL ALL=(ALL) ALL' | tee /etc/sudoers.d/pwn")
-        assert tee_sudoers.risk_tier == ActionRiskTier.TIER_3_FORBIDDEN
-
-    def test_equivalence_between_ast_and_risk_classifier_on_obfuscation(self) -> None:
-        for cmd in (
-            "rm$IFS-rf$IFS/var/log",
-            "echo cm0gLXJmIC8= | base64 -d | sh",
-            "{rm,-rf,/tmp/x}",
-        ):
-            ast = CommandASTParser.parse(cmd)
-            assessment = ActionRiskClassifier.classify_command(cmd, ast=ast)
-            assert ast.is_obfuscated is True
-            assert assessment.risk_tier == ActionRiskTier.TIER_3_FORBIDDEN
+from uniconn.security.url_validation import resolve_and_validate_outbound_url
 
 
 class TestSSRFUrlValidation:
-    """Тесты единого SSRF-валидатора для Webhook, OPA и веб-панели."""
+    """Тесты единого SSRF-валидатора и DNS-пининга для Webhook, OPA и outbound HTTP."""
 
     @pytest.mark.parametrize(
         "bad_url",
@@ -87,6 +42,28 @@ class TestSSRFUrlValidation:
         with pytest.raises(ConfigurationError):
             WebhookApprovalChannel(bad_url)
 
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "http://2130706433/admin",
+            "http://0x7f000001/admin",
+            "http://0177.0.0.1/admin",
+            "http://127.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://100.64.0.1/internal",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[2002:7f00:0001::1]/admin",
+        ],
+    )
+    def test_ssrf_blocks_nonstandard_ipv4_and_cloud_metadata(self, bad_url: str) -> None:
+        with pytest.raises(ConfigurationError):
+            validate_outbound_url(bad_url, allow_private_network=False, resolve_dns=False)
+
+    def test_ssrf_blocks_cloud_metadata_even_when_private_network_allowed(self) -> None:
+        with pytest.raises(ConfigurationError, match="metadata"):
+            validate_outbound_url("http://169.254.169.254/latest/meta-data/", allow_private_network=True)
+
     def test_webhook_allows_public_and_opt_in_private_but_never_metadata(self) -> None:
         ch_public = WebhookApprovalChannel("https://hooks.example.com/uniconn")
         assert ch_public.url == "https://hooks.example.com/uniconn"
@@ -98,7 +75,6 @@ class TestSSRFUrlValidation:
             WebhookApprovalChannel("http://169.254.169.254/latest/meta-data/", allow_private_network=True)
 
     def test_opa_url_policy_ssrf_guard(self) -> None:
-        # OPA allows localhost sidecars by default, but never cloud metadata
         opa_local = OPAPolicyEngine("http://127.0.0.1:8181/v1/data/uniconn/authz")
         assert "127.0.0.1" in opa_local.opa_url
 
@@ -116,14 +92,41 @@ class TestSSRFUrlValidation:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
 
         monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
-        # Structural check passes before DNS resolution, DNS resolution catches rebinding
         assert validate_outbound_url("https://rebind.attacker.example/hook", resolve_dns=False)
         with pytest.raises(ConfigurationError, match="loopback/private"):
             validate_outbound_url("https://rebind.attacker.example/hook", resolve_dns=True)
 
+    def test_resolve_and_validate_pins_public_ip_and_blocks_private(self) -> None:
+        fake_public = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with patch("socket.getaddrinfo", return_value=fake_public):
+            url, hostname, pinned_ip = resolve_and_validate_outbound_url(
+                "https://example.com/hook", allow_private_network=False
+            )
+            assert url == "https://example.com/hook"
+            assert hostname == "example.com"
+            assert pinned_ip == "93.184.216.34"
+
+        fake_private = [(2, 1, 6, "", ("127.0.0.1", 443))]
+        with (
+            patch("socket.getaddrinfo", return_value=fake_private),
+            pytest.raises(ConfigurationError),
+        ):
+            resolve_and_validate_outbound_url("https://rebind.example.com/hook", allow_private_network=False)
+
+        fake_public_v6 = [(10, 1, 6, "", ("2606:2800:220:1:248:1893:25c8:1946", 443, 0, 0))]
+        with patch("socket.getaddrinfo", return_value=fake_public_v6):
+            _, hostname_v6, pinned_v6 = resolve_and_validate_outbound_url(
+                "https://[2606:2800:220:1:248:1893:25c8:1946]/hook", allow_private_network=False
+            )
+            assert hostname_v6 == "2606:2800:220:1:248:1893:25c8:1946"
+            assert pinned_v6 == "2606:2800:220:1:248:1893:25c8:1946"
+
+        with pytest.raises(ConfigurationError):
+            resolve_and_validate_outbound_url("https://[::1]/hook", allow_private_network=False)
+
 
 class TestRegexSafetyAndReDoS:
-    """Тесты защиты от синтаксически битых regex и ReDoS в политиках, хуках и песочнице."""
+    """Тесты защиты от синтаксически некорректных regex и ReDoS в политиках и хуках."""
 
     @pytest.mark.parametrize(
         "bad_pattern",
@@ -135,11 +138,23 @@ class TestRegexSafetyAndReDoS:
             "([a-zA-Z]+)+$",
             "(.*a){2,}",
             "x" * 600,
+            r"(a|a)+$",
+            r"(.*)(.*)(.*)(.*)x",
+            r"\\.*\\.*\\.*x",
+            r"\w+\w+\w+x",
+            r"(a+)\1+",
+            r"(a+)+$",
         ],
     )
     def test_validate_safe_regex_rejects_invalid_and_redos(self, bad_pattern: str) -> None:
         with pytest.raises(ConfigurationError):
             validate_safe_regex(bad_pattern)
+
+    def test_regex_safety_accepts_literal_closing_bracket_and_char_class_dots(self) -> None:
+        compiled = validate_safe_regex(r"[]a-z]+")
+        assert compiled.search("]abc") is not None
+        cc_dots = validate_safe_regex(r"[.*][.*][.*]")
+        assert cc_dots.search("...") is not None
 
     def test_declarative_rule_and_blocklist_hook_enforce_regex_safety(self) -> None:
         with pytest.raises(ConfigurationError):

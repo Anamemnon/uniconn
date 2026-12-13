@@ -246,3 +246,70 @@ def test_pool_select_preserves_colliding_hosts_and_circuit_breakers() -> None:
     assert expected_key in sub_pool.circuit_breakers
 
 
+@pytest.mark.asyncio
+async def test_batch_rollout_tolerates_exceptions_within_max_fail_ratio(
+    mocker: pytest.MonkeyPatch,
+) -> None:
+    """Если исключений <= max_fail_ratio, батчевая раскатка не падает на первом сбое и идёт дальше."""
+    from uniconn import BatchAbortedError, ConnectionError, Result
+
+    uris = [f"local://node-{i}" for i in range(4)]
+    pool = ConnectionPool(uris, batch_size=2, max_fail_ratio=0.5)
+    visited: list[str] = []
+
+    async def fake_run(self_conn: Connection, cmd: str, **kw: object) -> Result:
+        host = self_conn.config.host or ""
+        visited.append(host)
+        if host == "node-0":
+            raise ConnectionError("transient node-0 error", host=host)
+        return Result(exit_code=0, stdout=f"ok:{host}", stderr="", duration=0.01, command=cmd, host=host)
+
+    mocker.patch.object(Connection, "run", fake_run)
+    results = await pool.map("echo hi")
+    assert visited == ["node-0", "node-1", "node-2", "node-3"]
+    assert [r.stdout for r in results] == ["ok:node-1", "ok:node-2", "ok:node-3"]
+
+    with pytest.raises(BatchAbortedError):
+        await pool.map("echo hi", batch_size=2, max_fail_ratio=0.2)
+
+
+class TestPoolSelectWithCassette:
+    """Проверка сохранения кассетных соединений и дисамбигуации ключей в ConnectionPool.select() и use_cassette()."""
+
+    @pytest.mark.asyncio
+    async def test_pool_select_preserves_cassette_connections(self, tmp_path) -> None:
+        cassette_dir = tmp_path / "pool_cassettes"
+        pool = ConnectionPool(["local://node-a", "local://node-b"])
+
+        async with pool.use_cassette(cassette_dir, mode="all"):
+            sub = pool.select(["node-a"])
+            res_list = await sub.map("echo hello_from_a")
+            assert len(res_list) == 1
+            assert res_list[0].stdout.strip() == "hello_from_a"
+
+        async with pool.use_cassette(cassette_dir, mode="none"):
+            sub_replay = pool.select(["node-a"])
+            replay_list = await sub_replay.map("echo hello_from_a")
+            assert len(replay_list) == 1
+            assert replay_list[0].stdout.strip() == "hello_from_a"
+            ping_map = await sub_replay.ping()
+            assert ping_map["local://node-a"].alive is True
+
+    @pytest.mark.asyncio
+    async def test_pool_use_cassette_disambiguates_duplicate_targets(self, tmp_path) -> None:
+        """pool.use_cassette формирует отдельные ключи для дублирующихся целей пула."""
+        cassette_dir = tmp_path / "dup_pool_cassettes"
+        pool = ConnectionPool(["local://", "local://"])
+
+        async with pool.use_cassette(cassette_dir, mode="all") as cassettes:
+            assert sorted(cassettes.keys()) == ["local://#1", "local://#2"]
+            await pool.run("echo dup_ok")
+
+        assert len(list(cassette_dir.glob("*.yaml"))) == 2
+        async with pool.use_cassette(cassette_dir, mode="none") as replay_cassettes:
+            assert sorted(replay_cassettes.keys()) == ["local://#1", "local://#2"]
+            replayed = await pool.run("echo dup_ok")
+            assert replayed["local://#1"].stdout.strip() == "dup_ok"
+            assert replayed["local://#2"].stdout.strip() == "dup_ok"
+
+

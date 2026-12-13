@@ -234,3 +234,212 @@ async def test_fleet_barrier_layer_failure_ratio_ignores_prior_layer_ignored_err
     assert len(report.for_host("node-01")) == 2
     assert report.for_host("node-01")[1].status == "success"
 
+
+class TestBarrierFleetConnectionWindowing:
+    """Проверка bounded LRU connection_window и сохранности отложенных notifications в run_barrier_fleet."""
+
+    @pytest.mark.asyncio
+    async def test_barrier_fleet_enforces_connection_window_and_preserves_notifications(
+        self,
+    ) -> None:
+        from unittest.mock import AsyncMock, MagicMock
+
+        from uniconn import ConnectionConfig, EnsureResult, Result
+
+        host_count = 12
+        window_size = 3
+        open_conns: set[str] = set()
+        peak_open = 0
+        reopened_hosts: dict[str, int] = {}
+        flushed_commands: dict[str, list[str]] = {}
+        layer_trace: dict[str, list[str]] = {}
+
+        def _make_fake_conn(host_name: str) -> Connection:
+            transport = MagicMock()
+            transport.name = "mock"
+            transport.is_connected = False
+
+            async def fake_connect() -> None:
+                nonlocal peak_open
+                transport.is_connected = True
+                open_conns.add(host_name)
+                reopened_hosts[host_name] = reopened_hosts.get(host_name, 0) + 1
+                if len(open_conns) > peak_open:
+                    peak_open = len(open_conns)
+
+            async def fake_disconnect() -> None:
+                transport.is_connected = False
+                open_conns.discard(host_name)
+
+            async def fake_run(cmd: str, timeout: float | None = None, **kw: object) -> Result:
+                await asyncio.sleep(0.005)
+                if "systemctl reload nginx" in cmd or "nginx" in cmd:
+                    flushed_commands.setdefault(host_name, []).append(cmd)
+                return Result(
+                    exit_code=0,
+                    stdout=f"{host_name}:{cmd}",
+                    stderr="",
+                    duration=0.005,
+                    command=cmd,
+                    host=host_name,
+                )
+
+            transport.connect = AsyncMock(side_effect=fake_connect)
+            transport.disconnect = AsyncMock(side_effect=fake_disconnect)
+            transport.run = AsyncMock(side_effect=fake_run)
+
+            cfg = ConnectionConfig(transport="local", host=host_name)
+            return Connection(transport=transport, config=cfg)
+
+        hosts = {f"node-{i:02d}": _make_fake_conn(f"node-{i:02d}") for i in range(host_count)}
+
+        @task
+        async def step1_configure(conn: Connection) -> str:
+            h = conn.config.host or ""
+            layer_trace.setdefault(h, []).append("layer1")
+            await conn.run("echo configure")
+            batch = conn.state._current_batch()
+            assert batch is not None
+            batch.enqueue(
+                f"reload:nginx:{h}",
+                "reload_nginx",
+                lambda c: c.run("systemctl reload nginx"),
+                conn,
+                EnsureResult(
+                    target="/etc/nginx/nginx.conf",
+                    state="present",
+                    changed=True,
+                    ok=True,
+                    details="updated",
+                ),
+            )
+            return f"cfg:{h}"
+
+        @task(depends_on=[step1_configure])
+        async def step2_verify(conn: Connection) -> str:
+            h = conn.config.host or ""
+            layer_trace.setdefault(h, []).append("layer2")
+            await conn.run("echo verify")
+            return f"ver:{h}"
+
+        @task(depends_on=[step2_verify])
+        async def step3_finalize(conn: Connection) -> str:
+            h = conn.config.host or ""
+            layer_trace.setdefault(h, []).append("layer3")
+            await conn.run("echo finalize")
+            return f"fin:{h}"
+
+        flow = Flow("windowed-rollout", tasks=[step3_finalize], mode="barrier")
+        pool = ConnectionPool(list(hosts.values()), max_concurrent=6)
+
+        report = await pool.run_flow(
+            flow,
+            connection_window=window_size,
+        )
+
+        assert peak_open <= window_size
+        assert peak_open >= 1
+        assert len(open_conns) == 0
+
+        assert report.ok is True
+        assert len(report.results) == host_count
+        for h in hosts:
+            assert layer_trace[h] == ["layer1", "layer2", "layer3"]
+
+        assert any(cnt > 1 for cnt in reopened_hosts.values())
+
+        for h in hosts:
+            assert h in flushed_commands
+            assert any("systemctl reload nginx" in cmd for cmd in flushed_commands[h])
+
+    @pytest.mark.asyncio
+    async def test_connection_pool_run_flow_forwards_connection_window(self) -> None:
+        pool = ConnectionPool(
+            ["local://a", "local://b", "local://c", "local://d"], max_concurrent=4
+        )
+
+        @task
+        async def ping_host(conn: Connection) -> str:
+            return conn.config.host or "local"
+
+        flow = Flow("pool-window-test", tasks=[ping_host], mode="barrier")
+
+        report = await pool.run_flow(
+            flow,
+            connection_window=2,
+        )
+        assert report.ok is True
+        assert len(report.results) == 4
+
+    def test_flow_connection_window_validation_and_coercion_preservation(self) -> None:
+        """Flow.connection_window валидируется, сохраняется в coerce_to_flow и доступен в SyncFlow."""
+        from uniconn.orchestration import SyncFlow
+        from uniconn.orchestration.scheduler import coerce_to_flow
+
+        @task
+        async def noop(conn: Connection) -> str:
+            return "ok"
+
+        with pytest.raises(ValueError, match="connection_window"):
+            Flow("bad-window", tasks=[noop], connection_window=0)
+
+        flow = Flow("good-window", tasks=[noop], mode="independent", connection_window=4)
+        assert flow.connection_window == 4
+
+        coerced = coerce_to_flow(flow, mode="barrier")
+        assert coerced.mode == "barrier"
+        assert coerced.connection_window == 4
+
+        sync_flow = SyncFlow(coerced)
+        assert sync_flow.connection_window == 4
+
+    @pytest.mark.asyncio
+    async def test_barrier_window_cancellation_releases_opening_slot_without_deadlock(self) -> None:
+        """Отмена корутины (CancelledError) во время open/evict освобождает _opening и будит остальных."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from uniconn import ConnectionConfig
+        from uniconn.orchestration._barrier_window import _BarrierConnectionWindow
+
+        connect_started = asyncio.Event()
+        block_forever = asyncio.Event()
+
+        def _make_conn(host_name: str, *, hang_connect: bool = False) -> Connection:
+            transport = MagicMock()
+            transport.name = "mock"
+            transport.is_connected = False
+
+            async def fake_connect() -> None:
+                if hang_connect:
+                    connect_started.set()
+                    await block_forever.wait()
+                transport.is_connected = True
+
+            async def fake_disconnect() -> None:
+                transport.is_connected = False
+
+            transport.connect = AsyncMock(side_effect=fake_connect)
+            transport.disconnect = AsyncMock(side_effect=fake_disconnect)
+            return Connection(transport=transport, config=ConnectionConfig(transport="local", host=host_name))
+
+        c0 = _make_conn("h0", hang_connect=True)
+        c1 = _make_conn("h1", hang_connect=False)
+        pool = ConnectionPool([c0, c1], max_concurrent=2)
+        window = _BarrierConnectionWindow(pool, max_open=1, batch_notifications=False)
+
+        t_cancel = asyncio.create_task(window.acquire(0, c0, "h0"))
+        await asyncio.wait_for(connect_started.wait(), timeout=1.0)
+
+        t_waiter = asyncio.create_task(window.acquire(1, c1, "h1"))
+        await asyncio.sleep(0.02)
+
+        t_cancel.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_cancel
+
+        acquired_entry = await asyncio.wait_for(t_waiter, timeout=1.0)
+        assert acquired_entry.conn is c1
+        assert 0 not in window._opening
+        await window.release(acquired_entry)
+        await window.close_all()
+

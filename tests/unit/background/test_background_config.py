@@ -1,4 +1,4 @@
-# tests/unit/screen/test_screen_config.py
+# tests/unit/background/test_background_config.py
 """Тесты конфигурации BackgroundPool: LogRule, LogConfig, BackgroundPoolConfig."""
 
 import json

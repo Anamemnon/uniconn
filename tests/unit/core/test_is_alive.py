@@ -1,4 +1,4 @@
-# tests/unit/test_is_alive.py
+# tests/unit/core/test_is_alive.py
 """Тесты для is_alive() / ping()"""
 
 from datetime import datetime

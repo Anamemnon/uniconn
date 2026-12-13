@@ -1,28 +1,16 @@
-# tests/unit/screen/test_screen_pool.py
+# tests/unit/background/test_background_pool.py
 """Тесты BackgroundPool — оркестрация множества фоновых сессий (мок Connection)."""
 
 import asyncio
-from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.helpers import make_result
 from uniconn.background import BackgroundPool, BackgroundPoolConfig, LogConfig
 from uniconn.background._models import BackgroundResult
 from uniconn.exceptions import BackgroundError, BackgroundPoolFullError
 from uniconn.result import Result
-
-
-def make_result(stdout: str = "", exit_code: int = 0, command: str = "") -> Result:
-    """Создать Result для мока."""
-    return Result(
-        exit_code=exit_code,
-        stdout=stdout,
-        stderr="",
-        duration=0.1,
-        command=command,
-        timestamp=datetime.now(),
-    )
 
 
 def make_connection(handler) -> MagicMock:

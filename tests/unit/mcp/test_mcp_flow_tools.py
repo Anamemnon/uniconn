@@ -1,10 +1,11 @@
 # tests/unit/mcp/test_mcp_flow_tools.py
-"""Unit-тесты динамического экспорта сценариев Flow-as-Tool для MCP (Вектор 4.3)."""
+"""Unit-тесты динамического экспорта сценариев Flow-as-Tool для MCP."""
 
 from __future__ import annotations
 
 import json
 import sys
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -13,7 +14,7 @@ import pytest
 from pydantic import BaseModel, Field
 
 from uniconn import Connection, Result
-from uniconn.cli.cmd_mcp import build_mcp_client_config
+from uniconn.exceptions import PolicyViolationError
 from uniconn.mcp import (
     ActionRiskTier,
     FlowCheckpointStore,
@@ -27,64 +28,28 @@ from uniconn.mcp import (
     MCPServer,
     normalize_flow_tool_name,
 )
+from uniconn.mcp.flows import _RESERVED_MCP_FLOW_ARGS
 from uniconn.orchestration import Flow, FlowContext, task
+from uniconn.security import DeclarativePolicyRule, EmbeddedPolicyEngine
+
+
+@pytest.fixture
+async def mcp_server_factory() -> AsyncIterator[Callable[..., MCPServer]]:
+    """Создаёт MCPServer и гарантированно закрывает его хранилища по окончании теста."""
+    servers: list[MCPServer] = []
+
+    def _create(**kwargs: Any) -> MCPServer:
+        server = MCPServer(**kwargs)
+        servers.append(server)
+        return server
+
+    yield _create
+    for server in reversed(servers):
+        await server.close()
 
 # ---------------------------------------------------------------------------
-# 1. Тесты связывания параметров @task и генерации JSON Schema
+# 1. Тесты генерации JSON Schema для Flow-as-Tool
 # ---------------------------------------------------------------------------
-
-
-async def test_task_parameter_injection_from_flow_context_vars() -> None:
-    """Параметры сигнатуры @task должны автоматически подставляться из FlowContext.vars."""
-    observed: list[tuple[str, str, int, bool]] = []
-
-    @task(name="deploy_step", tags=["deploy"])
-    async def deploy_step(
-        conn: Connection,
-        ctx: FlowContext,
-        host: str,
-        version: str,
-        replicas: int = 3,
-        canary: bool = False,
-    ) -> dict[str, Any]:
-        observed.append((host, version, replicas, canary))
-        ctx.set("deployed_version", version)
-        return {"host": host, "version": version, "replicas": replicas, "canary": canary}
-
-    flow = Flow(
-        name="inject_demo",
-        tasks=[deploy_step],
-        description="Demo flow with parameter injection.",
-    )
-
-    async with Connection.from_uri("local://") as conn:
-        report = await flow.run(conn, vars={"version": "2.4.0", "canary": True})
-
-    assert report.ok is True
-    assert len(observed) == 1
-    host_val, ver_val, rep_val, can_val = observed[0]
-    assert host_val == "localhost"
-    assert ver_val == "2.4.0"
-    assert rep_val == 3
-    assert can_val is True
-
-
-async def test_task_missing_required_parameter_raises_clear_error() -> None:
-    """Если обязательный типизированный параметр @task отсутствует в ctx.vars, задача фиксирует ошибку."""
-
-    @task(name="require_version")
-    async def require_version(conn: Connection, version: str) -> str:
-        return version
-
-    flow = Flow(name="missing_var_flow", tasks=[require_version])
-    async with Connection.from_uri("local://") as conn:
-        report = await flow.run(conn, vars={})
-
-    assert report.ok is False
-    host_res = report.for_host("localhost")
-    assert len(host_res) == 1
-    assert host_res[0].status == "failed"
-    assert "missing required flow variable 'version'" in (host_res[0].error or "")
 
 
 def test_flow_schema_generator_introspects_tasks_and_docstrings() -> None:
@@ -275,7 +240,9 @@ def test_flow_risk_evaluator_and_plan_preview() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_mcp_server_flow_as_tool_two_phase_hitl_and_execution(tmp_path: Path) -> None:
+async def test_mcp_server_flow_as_tool_two_phase_hitl_and_execution(
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
+) -> None:
     """MCPServer должен экспортировать flow_<name>, требовать HITL с планом DAG в diff и исполнять Flow после approve."""
     execution_log: list[str] = []
 
@@ -305,7 +272,7 @@ async def test_mcp_server_flow_as_tool_two_phase_hitl_and_execution(tmp_path: Pa
         hitl=HITLPolicy(enabled=True, store_path=str(store_file)),
     )
     registry = MCPHostRegistry.from_sources(include_local=True, policy=policy)
-    server = MCPServer(registry=registry, flows=[deploy_flow])
+    server = mcp_server_factory(registry=registry, flows=[deploy_flow])
 
     # Проверяем tools/list
     tools_resp = await server.handle_message(
@@ -425,7 +392,7 @@ async def test_mcp_server_flow_as_tool_two_phase_hitl_and_execution(tmp_path: Pa
 
 
 async def test_mcp_flow_failure_attaches_diagnostic_and_resumes_from_checkpoint(
-    tmp_path: Path,
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
 ) -> None:
     """При сбое задачи внутри Flow возвращается DiagnosticSummary (4.1) и run_id, по которому возможен резюм."""
     step_counts = {"step1": 0, "step2": 0, "step3": 0}
@@ -463,7 +430,7 @@ async def test_mcp_flow_failure_attaches_diagnostic_and_resumes_from_checkpoint(
 
     cp_store = FlowCheckpointStore(store_path=tmp_path / "checkpoints.db")
     registry = MCPHostRegistry.from_sources(include_local=True)
-    server = MCPServer(
+    server = mcp_server_factory(
         registry=registry,
         flows=[migration_flow],
         checkpoint_store=cp_store,
@@ -490,7 +457,7 @@ async def test_mcp_flow_failure_attaches_diagnostic_and_resumes_from_checkpoint(
     assert run_id.startswith("run_")
     assert step_counts == {"step1": 1, "step2": 1, "step3": 0}
 
-    # Проверяем, что в failed_tasks прикреплён DiagnosticSummary (Вектор 4.1)
+    # Проверяем, что в failed_tasks прикреплён DiagnosticSummary
     assert len(data1["failed_tasks"]) == 1
     failed_item = data1["failed_tasks"][0]
     assert failed_item["task_name"] == "step2_migrate"
@@ -539,10 +506,10 @@ async def test_mcp_flow_failure_attaches_diagnostic_and_resumes_from_checkpoint(
     assert step1_res["skip_reason"] == "checkpoint_completed"
 
 
-async def test_mcp_flow_registry_loads_from_python_file_and_cli_config(
+async def test_mcp_flow_registry_loads_from_python_file(
     tmp_path: Path,
 ) -> None:
-    """MCPFlowRegistry должен загружать сценарии Flow из .py файла, а CLI формировать конфиг с --flows."""
+    """MCPFlowRegistry должен загружать сценарии Flow из .py файла и спецификации file.py:attr."""
     flow_file = tmp_path / "custom_flows.py"
     flow_file.write_text(
         "from uniconn.orchestration import Flow, task\n\n"
@@ -563,15 +530,6 @@ async def test_mcp_flow_registry_loads_from_python_file_and_cli_config(
     flows_attr = flow_reg_attr.list_flows()
     assert len(flows_attr) == 1
     assert flows_attr[0].name == "fleet_health"
-
-    cfg = build_mcp_client_config(
-        local=True,
-        hitl=True,
-        flows=(str(flow_file),),
-    )
-    args = cfg["mcpServers"]["uniconn"]["args"]
-    assert "--flows" in args
-    assert str(flow_file) in args
 
 
 async def test_annotated_types_tag_filtered_validation_and_checkpoint_outputs(
@@ -655,7 +613,7 @@ async def test_annotated_types_tag_filtered_validation_and_checkpoint_outputs(
 
 
 async def test_mcp_inspect_flow_live_plan_and_propose_action_with_plan_hash_binding(
-    tmp_path: Path,
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
 ) -> None:
     """uniconn_inspect_flow(live_plan=True) и uniconn_propose_action прикладывают реальный diff и plan_hash."""
     cfg_file = tmp_path / "service.conf"
@@ -679,7 +637,7 @@ async def test_mcp_inspect_flow_live_plan_and_propose_action_with_plan_hash_bind
         hitl=HITLPolicy(enabled=True, store_path=str(tmp_path / "approvals_plan.json")),
     )
     registry = MCPHostRegistry.from_sources(include_local=True, policy=policy)
-    server = MCPServer(
+    server = mcp_server_factory(
         registry=registry,
         flows=[deploy_flow],
     )
@@ -811,7 +769,7 @@ async def test_mcp_inspect_flow_live_plan_and_propose_action_with_plan_hash_bind
 
 
 async def test_mcp_propose_action_graceful_fallback_when_live_plan_fails(
-    tmp_path: Path,
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
 ) -> None:
     """При ошибке live-плана в uniconn_propose_action (напр. сбой задачи) создаётся approval со static preview."""
 
@@ -825,7 +783,7 @@ async def test_mcp_propose_action_graceful_fallback_when_live_plan_fails(
         hitl=HITLPolicy(enabled=True, store_path=str(tmp_path / "approvals_fallback.json")),
     )
     registry = MCPHostRegistry.from_sources(include_local=True, policy=policy)
-    server = MCPServer(
+    server = mcp_server_factory(
         registry=registry,
         flows=[flaky_flow],
     )
@@ -854,7 +812,7 @@ async def test_mcp_propose_action_graceful_fallback_when_live_plan_fails(
 
 
 async def test_mcp_run_flow_enforces_cached_plan_drift_protection(
-    tmp_path: Path,
+    tmp_path: Path, mcp_server_factory: Callable[..., MCPServer]
 ) -> None:
     """uniconn_run_flow с одобренным plan_hash ловит внешний дрейф до мутации хоста."""
     cfg_file = tmp_path / "drift_guard.conf"
@@ -870,7 +828,7 @@ async def test_mcp_run_flow_enforces_cached_plan_drift_protection(
         hitl=HITLPolicy(enabled=True, store_path=str(tmp_path / "approvals_drift.json")),
     )
     registry = MCPHostRegistry.from_sources(include_local=True, policy=policy)
-    server = MCPServer(registry=registry, flows=[deploy_flow])
+    server = mcp_server_factory(registry=registry, flows=[deploy_flow])
 
     # 1. Предлагаем действие (создаётся и кэшируется live FleetChangePlan)
     resp_prop = await server.handle_message(
@@ -922,5 +880,71 @@ async def test_mcp_run_flow_enforces_cached_plan_drift_protection(
     assert exec_data["ok"] is False
     assert cfg_file.read_text(encoding="utf-8") == "WORKERS=HOTFIX\n"
     assert "drift" in json.dumps(exec_data).lower()
+
+
+def test_role_is_reserved_mcp_flow_argument() -> None:
+    """role зарезервирован в MCP flow arguments и не может быть перезаписан клиентом."""
+    assert "role" in _RESERVED_MCP_FLOW_ARGS
+
+
+@pytest.mark.asyncio
+async def test_shell_command_starting_with_flow_is_not_bypassed() -> None:
+    """Команда с префиксом 'flow:' по-прежнему проходит полный AST-разбор в _evaluate_policy_gate."""
+    entry = MCPHostEntry(name="local", uri="local://", masked_uri="local://", transport="local", host="localhost")
+    registry = MCPHostRegistry(entries=(entry,))
+    server = MCPServer(registry=registry)
+    try:
+        auth_ctx, _ = await server._evaluate_policy_gate(
+            entry=entry,
+            tool_name="uniconn_run",
+            action_type="command_execution",
+            risk_tier=ActionRiskTier.TIER_2_DESTRUCTIVE,
+            risk_reasons=("test",),
+            command="flow:echo; rm -rf /",
+            sudo=False,
+            enforce_deny=False,
+        )
+        assert "rm" in (auth_ctx.action.ast.get("executables") or ())
+    finally:
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_dry_run_flow_still_enforces_policy_deny() -> None:
+    """dry_run=True при запуске Flow в MCPServer всё равно соблюдает DENY-политики."""
+    entry = MCPHostEntry(
+        name="prod-01",
+        uri="local://",
+        masked_uri="local://",
+        transport="local",
+        host="localhost",
+        groups=("prod",),
+    )
+    registry = MCPHostRegistry(entries=(entry,))
+    deny_rule = DeclarativePolicyRule.from_dict(
+        {
+            "id": "deny-prod-flow",
+            "decision": "DENY",
+            "when": {"resource.environment": "prod"},
+        }
+    )
+    engine = EmbeddedPolicyEngine(declarative_rules=[deny_rule])
+    server = MCPServer(registry=registry, policy_engine=engine)
+    try:
+        @task
+        async def step1(conn: Any) -> str:
+            _ = conn
+            return "ok"
+
+        flow = Flow(name="deploy_prod", tasks=[step1])
+
+        with pytest.raises(PolicyViolationError):
+            await server._execute_flow_by_object(
+                flow,
+                tool_name="flow_deploy_prod",
+                arguments={"target": "prod-01", "dry_run": True},
+            )
+    finally:
+        await server.close()
 
 

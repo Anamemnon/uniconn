@@ -237,7 +237,7 @@ async def test_run_python_partial_kwonly_override_and_closure() -> None:
 
 
 async def test_python_worker_byte_framing_utf8_split_and_tail_preservation() -> None:
-    """B-05: _send_over_pipe декодирует UTF-8 после поиска b'\\n' и сохраняет хвост буфера."""
+    """_send_over_pipe декодирует UTF-8 после поиска b'\\n' и сохраняет хвост буфера."""
     import json
     from unittest.mock import AsyncMock, MagicMock
 
@@ -282,7 +282,7 @@ async def test_python_worker_byte_framing_utf8_split_and_tail_preservation() -> 
 
 
 async def test_python_worker_max_response_bytes_and_local_large_payload() -> None:
-    """B-05: ограничение max_response_bytes защищает от переполнения, а локальный пайп принимает > 64 КБ."""
+    """Ограничение max_response_bytes защищает от переполнения, а локальный пайп принимает > 64 КБ."""
     from unittest.mock import AsyncMock, MagicMock
 
     from uniconn.core.python_worker import RemotePythonWorker
@@ -315,7 +315,7 @@ async def test_python_worker_max_response_bytes_and_local_large_payload() -> Non
 
 
 async def test_python_worker_windows_shell_launch_avoids_stty_and_exec() -> None:
-    """B-05: _start_remote_shell_worker на Windows не использует POSIX stty/exec и фильтрует эхо."""
+    """_start_remote_shell_worker на Windows не использует POSIX stty/exec и фильтрует эхо."""
     from unittest.mock import AsyncMock, MagicMock
 
     from uniconn.core.python_worker import WORKER_READY_MARKER, RemotePythonWorker
@@ -410,7 +410,7 @@ async def test_python_worker_respects_small_timeout_precisely() -> None:
 
 
 def test_python_worker_reusable_across_multiple_asyncio_run_loops() -> None:
-    """B-11: RemotePythonWorker и Connection переиспользуются между последовательными asyncio.run()."""
+    """RemotePythonWorker и Connection переиспользуются между последовательными asyncio.run()."""
     import asyncio
 
     conn = Connection.from_uri("local://")
@@ -428,8 +428,8 @@ def test_python_worker_reusable_across_multiple_asyncio_run_loops() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aud07_worker_cancellation_resets_shell_and_local_procs_without_stale_leak() -> None:
-    """AUD-07: Отмена (CancelledError) во время RPC сбрасывает воркер и не пропускает устаревший ответ."""
+async def test_worker_cancellation_resets_shell_and_local_procs_without_stale_leak() -> None:
+    """Отмена (CancelledError) во время RPC сбрасывает воркер и не пропускает устаревший ответ."""
     import asyncio
     from unittest.mock import AsyncMock, MagicMock
 
@@ -489,6 +489,130 @@ async def test_aud07_worker_cancellation_resets_shell_and_local_procs_without_st
         fresh_res = await local_conn.run_python(lambda: ("fresh", os.getpid()))
         assert fresh_res[0] == "fresh"
         assert fresh_res[1] != pid_before
+
+
+@pytest.mark.asyncio
+async def test_python_worker_windows_quoting_and_malformed_json_frame() -> None:
+    """RemotePythonWorker использует безопасное экранирование под WinRM и корректно оборачивает битый JSON."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn import ConnectionConfig, Result
+
+    win_conn = Connection(
+        transport=MagicMock(name="winrm"),
+        config=ConnectionConfig(
+            transport="winrm",
+            host="win01",
+            options={"python_interpreter": r"C:\Program Files\Python312\python.exe"},
+        ),
+    )
+    win_conn._transport.name = "winrm"
+    boot = win_conn.python_worker._build_bootstrap_command()
+    assert "& 'C:\\Program Files\\Python312\\python.exe'" in boot
+    assert '& "C:' not in boot
+
+    local_conn = Connection.from_uri("local://")
+    local_conn.run = AsyncMock(  # type: ignore[method-assign]
+        return_value=Result(
+            exit_code=0,
+            stdout="__UNICONN_PYRPC__:{not-valid-json",
+            stderr="",
+            duration=0.01,
+            command="mock",
+        )
+    )
+    with pytest.raises(ExecutionError, match="Malformed JSON-RPC frame"):
+        await local_conn.python_worker._execute_oneshot_via_run({"id": 1, "op": "ping"})
+
+
+@pytest.mark.asyncio
+async def test_send_over_pipe_resets_worker_on_malformed_json() -> None:
+    """При битом JSON-RPC фрейме воркер сбрасывает shell-процесс и активный флаг."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn.core.python_worker import WORKER_BOOTSTRAP_SCRIPT, WORKER_RPC_PREFIX, RemotePythonWorker
+
+    assert WORKER_RPC_PREFIX in WORKER_BOOTSTRAP_SCRIPT
+    conn = Connection.from_uri("local://")
+    worker = RemotePythonWorker(conn)
+
+    shell_proc = MagicMock()
+    shell_proc.stdin = MagicMock()
+    shell_proc.stdin.write = MagicMock()
+    shell_proc.stdin.drain = AsyncMock()
+    shell_proc.stdout = MagicMock()
+    shell_proc.stdout.read = AsyncMock(return_value=f"{WORKER_RPC_PREFIX}{{not-valid-json\n".encode())
+    shell_proc.close = MagicMock()
+    shell_proc.wait_closed = AsyncMock()
+
+    worker._shell_proc = shell_proc
+    worker._active = True
+
+    with pytest.raises(ExecutionError, match="Malformed JSON-RPC frame"):
+        await worker._send_over_pipe({"id": 1, "op": "ping"}, timeout=2.0)
+
+    assert worker._shell_proc is None
+    assert worker._active is False
+    shell_proc.close.assert_called_once()
+    shell_proc.wait_closed.assert_awaited_once()
+    await conn.close()
+
+
+def test_op_sync_scan_handles_broken_symlinks(tmp_path: Path) -> None:
+    """_op_sync_scan в bootstrap-скрипте воркера корректно обрабатывает битые симлинки."""
+    from uniconn.core.python_worker import WORKER_BOOTSTRAP_SCRIPT
+
+    ns: dict[str, Any] = {}
+    exec(WORKER_BOOTSTRAP_SCRIPT.split("def _handle_request", 1)[0], ns)
+    _op_sync_scan = ns["_op_sync_scan"]
+
+    (tmp_path / "good.txt").write_text("hello", encoding="utf-8")
+    broken_link = tmp_path / "stale_link"
+    try:
+        os.symlink("/nonexistent/uniconn_missing_target", broken_link)
+    except OSError as exc:
+        pytest.skip(f"Symlink creation unavailable on this platform: {exc}")
+
+    scan = _op_sync_scan({"path": str(tmp_path), "checksum": True, "scan": True})
+    assert scan["exists"] is True
+    assert "good.txt" in scan["entries"]
+    assert "sha256" in scan["entries"]["good.txt"]
+    assert "stale_link" in scan["entries"]
+    assert scan["entries"]["stale_link"]["is_dir"] is False
+    assert "sha256" not in scan["entries"]["stale_link"]
+
+
+def test_worker_sync_scan_rejects_traversal_outside_base(tmp_path: Path) -> None:
+    """Воркер _op_sync_scan блокирует path traversal и абсолютные пути в delete_paths/mkdirs."""
+    import ast
+
+    from uniconn.core._worker_runtime import WORKER_BOOTSTRAP_SCRIPT
+
+    tree = ast.parse(WORKER_BOOTSTRAP_SCRIPT)
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef))
+    ]
+    ns: dict[str, Any] = {}
+    exec(compile(tree, "<worker_bootstrap>", "exec"), ns)
+
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("keep-me", encoding="utf-8")
+    sync_root = tmp_path / "sync_root"
+    sync_root.mkdir()
+
+    with pytest.raises(ValueError, match="Path traversal blocked"):
+        ns["_op_sync_scan"]({"path": str(sync_root), "delete_paths": ["../outside.txt"]})
+    assert outside_file.exists()
+
+    with pytest.raises(ValueError, match="Path traversal blocked"):
+        ns["_op_sync_scan"]({"path": str(sync_root), "mkdirs": ["../escaped_dir"]})
+    assert not (tmp_path / "escaped_dir").exists()
+
+    with pytest.raises(ValueError, match="Absolute path not allowed"):
+        ns["_op_sync_scan"]({"path": str(sync_root), "delete_paths": [str(outside_file)]})
+    assert outside_file.exists()
 
 
 

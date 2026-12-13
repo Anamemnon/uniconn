@@ -1,5 +1,5 @@
-"""Unit tests for v0.14.0 features:
-DMTF Redfish BMC Transport (redfish://) powered by niquests.AsyncSession:
+# tests/unit/transports/test_redfish_transport.py
+"""Unit-тесты для DMTF Redfish BMC Transport (redfish://) на базе niquests.AsyncSession:
 - URIParser parsing and round-trip building for redfish:// (default port 443, query options, SecretResolver)
 - TransportLoader discovery and Connection.from_uri("redfish://...") instantiation
 - Redfish Session Token authentication (X-Auth-Token + DELETE on disconnect) & fallback to HTTP Basic Auth
@@ -925,8 +925,8 @@ class TestRedfishSyncConnectionAndLiveHTTPServer:
             assert fake_session.post.await_count == 2
 
 
-class TestRedfishAuditEnhancements:
-    """Tests for Redfish audit fixes and enterprise DC features."""
+class TestRedfishAuthAndEnterpriseFeatures:
+    """Tests for Redfish auth behavior and enterprise DC features."""
 
     @pytest.mark.asyncio
     async def test_auth_401_does_not_false_positive_on_anonymous_service_root(
@@ -1579,4 +1579,26 @@ class TestRedfishEventServiceSSE:
             assert len(one_event) == 1
             assert one_event[0]["event_id"] == "e1"
             sse_resp.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_redfish_try_create_session_maps_timeout_error() -> None:
+    """Таймаут POST при создании Redfish-сессии оборачивается в uniconn.exceptions.TimeoutError."""
+    from uniconn.exceptions import TimeoutError as UniconnTimeoutError
+    from uniconn.transports.bmc.redfish.client import RedfishHttpClient
+
+    client = RedfishHttpClient(
+        base_url="https://10.0.0.1",
+        username="admin",
+        password="secret",
+        verify=False,
+        multiplexed=True,
+        auth_pref="auto",
+        default_timeout=5.0,
+    )
+    fake_session = MagicMock()
+    fake_session.post = AsyncMock(side_effect=TimeoutError("session post timed out"))
+
+    with pytest.raises(UniconnTimeoutError, match="timed out"):
+        await client.try_create_redfish_session(fake_session, "admin", "secret", timeout=2.0)
 

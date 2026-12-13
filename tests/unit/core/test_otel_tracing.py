@@ -9,8 +9,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from test_shell import FakeShellProcess
 
+from tests.unit.core.test_shell import FakeShellProcess
 from uniconn import (
     Connection,
     ConnectionError,

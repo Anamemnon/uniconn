@@ -1,3 +1,4 @@
+# tests/unit/core/test_auto_diagnostics.py
 from __future__ import annotations
 
 import asyncio

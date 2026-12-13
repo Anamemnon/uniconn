@@ -734,3 +734,18 @@ class TestIPMISessionReuse:
             mock_cmd.ipmi_session.logout.assert_called_once()
             assert transport._bmc is None
 
+    @pytest.mark.asyncio
+    async def test_run_status_auto_connects(self, ipmi_config: ConnectionConfig) -> None:
+        """IPMITransport.run('status') автоматически устанавливает сессию при первом вызове."""
+        mock_ipmi_cmd = MagicMock()
+        mock_ipmi_cmd.get_power.return_value = {"power": "on"}
+
+        with patch("uniconn.transports.bmc._ipmi.ipmi_cmd.Command", return_value=mock_ipmi_cmd):
+            from uniconn.transports.bmc._ipmi import IPMITransport
+
+            transport = IPMITransport(ipmi_config)
+            result = await transport.run("status")
+
+            assert result.exit_code == 0
+            mock_ipmi_cmd.get_power.assert_called_once()
+

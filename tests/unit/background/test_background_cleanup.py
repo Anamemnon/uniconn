@@ -1,26 +1,13 @@
-# tests/unit/screen/test_screen_cleanup.py
+# tests/unit/background/test_background_cleanup.py
 """Тесты BackgroundCleanupManager — sentinel, cleanup-скрипт (tmux, screen, nohup), хуки, остановка сессий."""
 
 import signal
-from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.helpers import make_result
 from uniconn.background._cleanup import BackgroundCleanupManager
-from uniconn.result import Result
-
-
-def make_result(stdout: str = "", exit_code: int = 0, command: str = "") -> Result:
-    """Создать Result для мока."""
-    return Result(
-        exit_code=exit_code,
-        stdout=stdout,
-        stderr="",
-        duration=0.1,
-        command=command,
-        timestamp=datetime.now(),
-    )
 
 
 def make_session(session_id: str = "s1") -> MagicMock:
@@ -189,8 +176,8 @@ class TestCleanupStale:
         assert "pool_own" not in executed_cmds[1]
 
 
-class TestStage6BackgroundHardening:
-    """Тесты Stage 6: строгий runtime_dir без /tmp-fallback и безопасный _on_signal."""
+class TestBackgroundRuntimeDirAndSignalSafety:
+    """Тесты строгого runtime_dir без /tmp-fallback и безопасного _on_signal."""
 
     async def test_ensure_posix_runtime_and_session_artifact_dir_reject_empty_stdout(self):
         from uniconn.background._session import BackgroundSession
@@ -262,5 +249,58 @@ class TestStage6BackgroundHardening:
         manager._sessions = {"s_closed": session}
         manager.cleanup_local()
         session.kill.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_background_session_uses_private_0700_dir_and_symlink_checks() -> None:
+    """BackgroundSession и BackgroundCleanupManager используют 0700-директорию, umask 077 и проверки [ ! -L ]."""
+    from uniconn.background._session import BackgroundSession
+
+    conn = MagicMock()
+
+    async def _fake_run(cmd: str, **kwargs: object):
+        if "kill -0" in cmd or "tmux has-session" in cmd or "screen -ls" in cmd:
+            return make_result("", command=cmd, exit_code=1)
+        if cmd.startswith("umask 077;"):
+            return make_result("/tmp/uniconn_secpool_xyz\n", command=cmd)
+        return make_result("", command=cmd)
+
+    conn.run = AsyncMock(side_effect=_fake_run)
+    mgr = BackgroundCleanupManager("secpool")
+    rt_dir = await mgr.ensure_posix_runtime_dir(conn)
+    assert rt_dir == "/tmp/uniconn_secpool_xyz"
+    first_cmd = conn.run.await_args_list[0].args[0]
+    assert "umask 077;" in first_cmd
+    assert "[ ! -L" in first_cmd
+    assert "chmod 0700" in first_cmd
+
+    session = BackgroundSession(conn, "job1", "/tmp/job1.log", backend="nohup")
+    await session.create("sleep 1")
+    write_cmd = next(c.args[0] for c in conn.run.call_args_list if "printf '%s'" in c.args[0])
+    assert "[ ! -L" in write_cmd
+    assert "chmod 0700" in write_cmd
+
+
+@pytest.mark.asyncio
+async def test_cleanup_manager_quotes_pool_id_and_rejects_traversal_in_stale_sentinel() -> None:
+    """BackgroundCleanupManager экранирует pool_id и отбрасывает traversal-значения в .active файлах."""
+    from uniconn.config.models import ConnectionConfig
+
+    mgr = BackgroundCleanupManager(pool_id='p$(id)"')
+    script = mgr.generate_cleanup_script([])
+    assert "POOL_ID='p$(id)\"'" in script
+
+    fake_conn = MagicMock()
+    fake_conn.transport_name = "local"
+    fake_conn.config = ConnectionConfig(transport="local", host="localhost")
+    fake_conn.run = AsyncMock(
+        return_value=make_result(
+            '/tmp/uniconn_x.active\t{"pool_id": "../evil", "created_at": 1}\n',
+            command="scan",
+        )
+    )
+    cleaned = await mgr.cleanup_stale(fake_conn, max_age_seconds=1.0)
+    assert cleaned == []
+    assert fake_conn.run.await_count == 1
 
 

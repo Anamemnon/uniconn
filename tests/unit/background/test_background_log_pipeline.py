@@ -1,11 +1,11 @@
-# tests/unit/test_screen_log_pipeline.py
+# tests/unit/background/test_background_log_pipeline.py
 """Тесты LogPipeline, обработчиков логов и BackgroundLogCollector."""
 
 import logging
-from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+from tests.helpers import make_result
 from uniconn.background._log_collector import BackgroundLogCollector
 from uniconn.background._log_pipeline import (
     ForwardHandler,
@@ -17,18 +17,6 @@ from uniconn.background._log_pipeline import (
 from uniconn.result import Result
 
 
-def make_result(stdout: str = "", exit_code: int = 0, command: str = "") -> Result:
-    """Создать Result для мока."""
-    return Result(
-        exit_code=exit_code,
-        stdout=stdout,
-        stderr="",
-        duration=0.1,
-        command=command,
-        timestamp=datetime.now(),
-    )
-
-
 def make_connection(handler) -> MagicMock:
     """Мок Connection с маршрутизацией команд в handler."""
     conn = MagicMock()
@@ -37,7 +25,7 @@ def make_connection(handler) -> MagicMock:
 
 
 def make_session(session_id: str = "s1", log_path: str = "/tmp/s1.log") -> MagicMock:
-    """Мок ScreenSession с нужными атрибутами для коллектора."""
+    """Мок BackgroundSession с нужными атрибутами для коллектора."""
     session = MagicMock()
     session.session_id = session_id
     session.remote_log_path = log_path

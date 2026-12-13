@@ -18,14 +18,19 @@ description: Обязательные правила запуска тестов
    uv run pytest -m "not integration" -q --tb=short --lf | tail -n 30
    ```
 2. **Каждая новая фича или багфикс требует новых тестов**:
-   - Размещайте новые тесты строго по доменным пакетам внутри `tests/unit/` (зеркало `src/uniconn/`, не создавайте версионные файлы вида `test_v0*_features.py`):
+   - Размещайте новые тесты строго по доменным пакетам внутри `tests/unit/` (зеркало `src/uniconn/`). Запрещены версионные, этапные и аудиторные имена файлов, классов и методов (`test_v0*_features.py`, `test_stage*.py`, `test_phase*.py`, `test_audit*.py`, `TestReview*`, `test_aud*`, `TestSec*`):
      - `tests/unit/core/` — `Connection`, `SyncConnection`, `Result`, `ShellSession`, `wait_for_*`, `CircuitBreaker`, `RateLimiter`, `SecretResolver`, URI/конфиги, `structlog`-логирование и хуки.
-     - `tests/unit/services/` — `FileOperationsService`, `checksum`, `sync_dir`, `write_template`, `FactCollector`, `StateManagementService` и примитивы `ensure_*`.
-     - `tests/unit/transports/` — `SSH`, `Telnet`, `Serial`, `Local`, `IPMI`, `Redfish`, `Docker`, `Podman`, `Kubectl`, `Replay`/`Cassette`, SFTP.
-     - `tests/unit/pools/` — `ConnectionPool` (включая батчинг и `select()`), `SSHSessionPool`.
-     - `tests/unit/screen/` — `ScreenPool`, `ScreenSession`, `LogPipeline`, `DiagnosticSession`, cleanup.
-     - `tests/unit/cli/` — команды CLI (`cyclopts` + `rich`) и веб-дашборд.
-     - `tests/unit/architecture/` — архитектурные инварианты и публичный контракт API.
+     - `tests/unit/services/` — `FileOperationsService`, `checksum`, `sync_dir`, `write_template`, `FactCollector`, `StateManagementService`, туннели и примитивы `ensure_*`.
+     - `tests/unit/transports/` — `SSH`, `Telnet`, `Serial`, `Local`, `IPMI`, `Redfish`, `WinRM`, `QGA`, `PVE`, `NETCONF`, `RESTCONF`, `gNMI`, `Replay`/`Cassette`, SFTP и модемы.
+     - `tests/unit/pools/` — `ConnectionPool` (включая батчинг и `select()`), `SSHSessionPool`, провайдеры инвентаря.
+     - `tests/unit/background/` — `BackgroundPool`, `BackgroundSession`, `LogPipeline`, `DiagnosticSession`, cleanup.
+     - `tests/unit/mcp/` — `MCPServer`, `MCPHostRegistry`, `MCPSecurityPolicy`, Streamable HTTP и HITL-каналы.
+     - `tests/unit/security/` — `CommandASTParser`, `ActionRiskClassifier`, `ApprovalManager`, Policy Engine, SSRF/ReDoS и fuzz-тесты (`-m fuzz`).
+     - `tests/unit/orchestration/` — `Flow`, `SyncFlow`, `@task`, `BarrierFleet`, откат saga.
+     - `tests/unit/parsing/` — `BuiltinEngine`, `NativeJsonEngine`, `JCEngine`, `TTPEngine`, `TextFSMEngine`, Pydantic-модели.
+     - `tests/unit/mock/` — in-memory и сокетные mock-серверы (`SSH`, `SFTP`, `NETCONF`, `RESTCONF`, `gNMI`, `QGA`, `PVE`).
+     - `tests/unit/cli/` — команды CLI (`cyclopts` + `rich`), `uniconn mcp`, `bg-*` и `main.py`.
+     - `tests/unit/architecture/` — архитектурные инварианты, публичный контракт API и покрытие `examples/`.
    - При добавлении метода/контекстного менеджера в `Connection` необходимо добавить unit-тесты как для асинхронного `Connection`, так и для синхронного `SyncConnection`.
    - Покрывайте не только «счастливый путь» (happy path), но и граничные случаи: ошибки сети/таймауты, `dry_run=True`, `sensitive=True` (проверка отсутствия утечки секретов в `repr`, `to_dict()` и логах).
 3. **Нулевая терпимость к `RuntimeWarning` (утечкам корутин)**:
@@ -50,7 +55,7 @@ description: Обязательные правила запуска тестов
 uv run pytest -m "not integration" -q --tb=short | tail -n 5
 
 # 2. Проверка стиля и докстрингов (лимит длины строки — 120 символов)
-uv run ruff check src/
+uv run ruff check src/ benchmarks/ examples/ tests/
 
 # 3. Статическая проверка типов (pyright standard mode — 0 errors)
 uv run pyright

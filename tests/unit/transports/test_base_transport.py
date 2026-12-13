@@ -1,4 +1,4 @@
-# tests/unit/test_base_transport.py
+# tests/unit/transports/test_base_transport.py
 """Тесты BaseTransport: ping() и NotImplementedError-ветки файловых операций."""
 
 import pytest
@@ -182,4 +182,88 @@ class TestTunnelServiceCapabilityCheck:
         with pytest.raises(CapabilityNotSupportedError, match="forward_local_port"):
             async with conn.tunnels.forward_local_port("127.0.0.1", 80):
                 pass
+
+
+class _MinimalCommandTransport:
+    """Минимальный структурный транспорт без BaseTransport для проверки ISP-протоколов."""
+
+    name = "minimal"
+    is_connected = True
+
+    async def connect(self) -> None:
+        return None
+
+    async def disconnect(self) -> None:
+        return None
+
+    async def run(self, command: str, timeout: float | None = None, **kwargs):
+        return Result(exit_code=0, stdout=command, command=command)
+
+    async def stream(self, command: str, timeout: float | None = None, **kwargs):
+        yield command
+
+    async def ping(self, timeout: float | None = None) -> bool:
+        return True
+
+
+def test_capability_protocols_runtime_check() -> None:
+    """Проверка соответствия транспортов протоколам возможностей (ISP)."""
+    from uniconn import (
+        CommandTransport,
+        FileCapableTransport,
+        ShellCapableTransport,
+        TunnelCapableTransport,
+        supports_capability,
+    )
+    from uniconn.transports._local import LocalTransport
+    from uniconn.transports._serial import SerialTransport
+    from uniconn.transports._ssh import SSHTransport
+    from uniconn.transports._telnet import TelnetTransport
+
+    local = LocalTransport(ConnectionConfig(transport="local"))
+    ssh = SSHTransport(ConnectionConfig(transport="ssh", host="example.com"))
+    telnet = TelnetTransport(ConnectionConfig(transport="telnet", host="example.com"))
+    serial = SerialTransport(ConnectionConfig.from_uri("serial:///dev/ttyUSB0"))
+    minimal = _MinimalCommandTransport()
+    dummy = DummyTransport(ConnectionConfig(transport="local"))
+
+    assert supports_capability(local, CommandTransport)
+    assert supports_capability(local, FileCapableTransport)
+    assert supports_capability(local, ShellCapableTransport)
+    assert not supports_capability(local, TunnelCapableTransport)
+
+    assert supports_capability(ssh, CommandTransport)
+    assert supports_capability(ssh, FileCapableTransport)
+    assert supports_capability(ssh, ShellCapableTransport)
+    assert supports_capability(ssh, TunnelCapableTransport)
+
+    assert supports_capability(telnet, CommandTransport)
+    assert supports_capability(telnet, ShellCapableTransport)
+    assert not supports_capability(telnet, FileCapableTransport)
+    assert not supports_capability(telnet, TunnelCapableTransport)
+
+    assert supports_capability(serial, CommandTransport)
+    assert supports_capability(serial, ShellCapableTransport)
+    assert not supports_capability(serial, FileCapableTransport)
+    assert not supports_capability(serial, TunnelCapableTransport)
+
+    assert isinstance(minimal, CommandTransport)
+    assert not isinstance(minimal, FileCapableTransport)
+    assert supports_capability(dummy, CommandTransport)
+    assert not supports_capability(dummy, FileCapableTransport)
+
+
+def test_require_capability_raises_not_supported() -> None:
+    """require_capability выбрасывает CapabilityNotSupportedError (подкласс NotImplementedError)."""
+    from uniconn import CapabilityNotSupportedError, CommandTransport, FileCapableTransport, require_capability
+
+    minimal = _MinimalCommandTransport()
+    checked = require_capability(minimal, CommandTransport, "run")
+    assert checked is minimal
+
+    for target in (minimal, DummyTransport(ConnectionConfig(transport="local"))):
+        with pytest.raises(CapabilityNotSupportedError) as exc_info:
+            require_capability(target, FileCapableTransport, "upload")
+        assert isinstance(exc_info.value, NotImplementedError)
+        assert "upload" in str(exc_info.value)
 

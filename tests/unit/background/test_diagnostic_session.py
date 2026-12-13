@@ -1,4 +1,4 @@
-# tests/unit/screen/test_diagnostic_session.py
+# tests/unit/background/test_diagnostic_session.py
 """Тесты расширенного gather_facts (FactSpec, ExternalToolRunner), LogPipeline и DiagnosticSession."""
 
 from __future__ import annotations
@@ -211,7 +211,7 @@ class TestFactSpecAndExternalTools:
         }
 
 
-class TestPipelineEnhancementsAndArchiving:
+class TestLogPipelineAndArchiving:
     """Тесты fsync в LocalFileHandler, буферизации ForwardHandler, ArchiveHandler и DirectStreamCollector."""
 
     async def test_local_file_handler_fsync_and_archive_handler(
@@ -703,5 +703,17 @@ class TestDiagnosticSessionLifecycle:
         sct_cfg = DiagnosticConfig.from_file(sct_yaml)
         assert len(sct_cfg.watch_rules) >= 15
         assert any(s.max_silence_seconds == 15.0 for s in sct_cfg.streams)
+
+
+def test_diagnostic_write_json_atomic_replaces_cleanly(tmp_path: Path) -> None:
+    """_write_json_atomic атомарно записывает JSON без оставления временных файлов."""
+    from uniconn.background._diagnostic import _write_json_atomic
+
+    target = tmp_path / "manifest.json"
+    _write_json_atomic(target, {"status": "ok", "count": 3})
+    assert target.exists()
+    assert '"status": "ok"' in target.read_text(encoding="utf-8")
+    leftover_tmps = list(tmp_path.glob("*.tmp"))
+    assert leftover_tmps == []
 
 

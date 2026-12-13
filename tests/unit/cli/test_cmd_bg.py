@@ -1,4 +1,4 @@
-# tests/unit/cli/test_cli_screen.py
+# tests/unit/cli/test_cmd_bg.py
 """Тесты CLI команд bg-* (bg-run, bg-logs, bg-status, bg-kill)."""
 
 from datetime import datetime
@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.helpers import make_result
 from uniconn import cli
 from uniconn.cli import CliRunner
-from uniconn.result import Result
 
 
 @pytest.fixture
@@ -21,19 +21,6 @@ def cli_app():
 def runner():
     """CliRunner для вызова команд."""
     return CliRunner()
-
-
-def make_result(stdout="", exit_code=0, stderr=""):
-    """Создать Result для мока Connection.run."""
-    return Result(
-        exit_code=exit_code,
-        stdout=stdout,
-        stderr=stderr,
-        duration=0.1,
-        command="test",
-        timestamp=datetime.now(),
-        host="host",
-    )
 
 
 def make_pool_mock():

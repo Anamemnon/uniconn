@@ -1,9 +1,13 @@
-# tests/unit/test_uri.py
+# tests/unit/core/test_uri.py
 """Тесты для URIParser"""
+
+from pathlib import Path
 
 import pytest
 
+from uniconn.config.models import ConnectionConfig
 from uniconn.config.uri import URIParser
+from uniconn.exceptions import ConfigurationError, UniconnError
 
 
 class TestNetworkURIParsing:
@@ -280,8 +284,8 @@ class TestUriSafeProperties:
         assert "secret" not in cfg_pwd.uri_safe
 
 
-class TestStage3UriHardening:
-    """Тесты Stage 3: malformed IPv6 URI, сохранение строк секретов и IPv6 build round-trip."""
+class TestUriIpv6AndSecretOptionsHardening:
+    """Тесты malformed IPv6 URI, сохранения строк секретов и IPv6 round-trip в URIParser."""
 
     def test_malformed_ipv6_raises_configuration_error_not_raw_value_error(self) -> None:
         from uniconn.exceptions import ConfigurationError
@@ -308,5 +312,100 @@ class TestStage3UriHardening:
         reparsed_pve = URIParser.parse(pve_uri)
         assert reparsed_pve.host == "2001:db8::1"
         assert reparsed_pve.port == 8006
+
+
+def test_uri_parser_round_trip_preserves_key_file_and_ssh_config() -> None:
+    """URIParser.build и URIParser.from_config сохраняют key_file и ssh_config."""
+    parsed = URIParser.parse(
+        "ssh://deploy@10.0.0.5:2222?key_file=/home/deploy/.ssh/id_ed25519&ssh_config=true"
+    )
+    assert parsed.key_file == "/home/deploy/.ssh/id_ed25519"
+    assert parsed.ssh_config is True
+
+    rebuilt = URIParser.from_config(parsed)
+    reparsed = URIParser.parse(rebuilt)
+    assert reparsed.host == "10.0.0.5"
+    assert reparsed.port == 2222
+    assert reparsed.username == "deploy"
+    assert reparsed.key_file == "/home/deploy/.ssh/id_ed25519"
+    assert reparsed.ssh_config is True
+
+
+def test_secret_resolver_base_dir_prevents_path_traversal(tmp_path) -> None:
+    """SecretResolver и InventoryLoader с base_dir блокируют выход за пределы разрешённой директории."""
+    from uniconn.config.inventory import InventoryLoader
+    from uniconn.config.secrets import SecretResolver
+    from uniconn.exceptions import ConfigurationError
+
+    allowed_dir = tmp_path / "secrets"
+    allowed_dir.mkdir()
+    outside_file = tmp_path / "outside_secret.txt"
+    outside_file.write_text("top_secret", encoding="utf-8")
+    inside_file = allowed_dir / "db_pass.txt"
+    inside_file.write_text("inside_secret\n", encoding="utf-8")
+
+    assert SecretResolver.resolve_str(f"file://{outside_file}") == "top_secret"
+    assert SecretResolver.resolve_str(f"file://{inside_file}", base_dir=allowed_dir) == "inside_secret"
+
+    with pytest.raises(ConfigurationError, match="escapes allowed base_dir"):
+        SecretResolver.resolve_str(f"file://{outside_file}", base_dir=allowed_dir)
+
+    inv_data = {
+        "hosts": {
+            "app1": {
+                "host": "10.0.0.5",
+                "password": f"file://{outside_file}",
+            }
+        }
+    }
+    with pytest.raises(ConfigurationError, match="escapes allowed base_dir"):
+        InventoryLoader.parse_data(inv_data, base_dir=allowed_dir)
+
+
+def test_secret_resolver_only_resolves_secret_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SecretResolver подставляет секреты только в поля секретов, не затрагивая обычные опции."""
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("top-secret-value\n", encoding="utf-8")
+    monkeypatch.setenv("UNICONN_TEST_SECRET", "env-secret-value")
+
+    cfg = ConnectionConfig(
+        transport="ssh",
+        host="10.0.0.1",
+        password="env://UNICONN_TEST_SECRET",  # type: ignore[arg-type]
+        options={
+            "sudo_password": f"file://{secret_file}",
+            "non_secret_note": f"file://{secret_file}",
+        },
+    )
+    assert cfg.password is not None
+    assert cfg.password.get_secret_value() == "env-secret-value"
+    assert cfg.options["sudo_password"] == "top-secret-value"
+    assert cfg.options["non_secret_note"] == f"file://{secret_file}"
+
+
+def test_uri_parser_resolve_secrets_false_skips_resolution(tmp_path: Path) -> None:
+    """URIParser.parse(..., resolve_secrets=False) сохраняет raw ссылки file:// без чтения диска."""
+    secret_file = tmp_path / "pw.txt"
+    secret_file.write_text("leaked", encoding="utf-8")
+    cfg = URIParser.parse(f"ssh://user@host?sudo_password=file://{secret_file}", resolve_secrets=False)
+    assert cfg.options["sudo_password"] == f"file://{secret_file}"
+
+
+@pytest.mark.fuzz
+def test_fuzz_uri_parser_only_raises_expected_errors() -> None:
+    """URIParser.parse либо возвращает валидный ConnectionConfig, либо бросает ConfigurationError/ValueError."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    @settings(max_examples=80, deadline=None)
+    @given(raw=st.text(min_size=0, max_size=150))
+    def _run_case(raw: str) -> None:
+        try:
+            cfg = URIParser.parse(raw)
+            assert isinstance(cfg.transport, str)
+        except (UniconnError, ConfigurationError, ValueError):
+            pass
+
+    _run_case()
 
 

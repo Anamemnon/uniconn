@@ -1,4 +1,5 @@
-"""Unit tests for v0.8.0 features: HostFacts, ensure_*, pool.stream(), SyncConnectionPool, CLI & Dashboard."""
+# tests/unit/services/test_facts_and_provisioning.py
+"""Unit-тесты для FactCollector, HostFacts, diff_facts и идемпотентных сервисных провиженеров."""
 
 from __future__ import annotations
 
@@ -12,7 +13,6 @@ import pytest
 
 from uniconn import (
     Connection,
-    ConnectionPool,
     DiskInfo,
     EnsureResult,
     FactCollector,
@@ -21,8 +21,6 @@ from uniconn import (
     HostFacts,
     NetworkInterface,
     Result,
-    SyncConnectionPool,
-    cli,
 )
 from uniconn.services.facts_models import parse_facts_output
 
@@ -108,7 +106,7 @@ Filesystem           1K-blocks      Used Available Use% Mounted on
 
 
 class TestHostFactsParsingAndCollection:
-    """Тесты парсинга и сбора HostFacts (v0.8.0 2.1)."""
+    """Тесты парсинга и сбора HostFacts."""
 
     def test_parse_ubuntu_facts_full(self) -> None:
         facts = parse_facts_output(SAMPLE_UBUNTU_FACTS_RAW)
@@ -424,102 +422,6 @@ class TestIdempotentEnsureMethods:
 
 
 
-class TestConnectionPoolStreamAndSyncPool:
-    """Тесты мульти-стриминга pool.stream() (v0.8.0 2.2) и SyncConnectionPool (v0.8.0 2.3)."""
-
-    @pytest.mark.asyncio
-    async def test_pool_stream_multiplexes_all_hosts(self) -> None:
-        c1 = Connection.from_uri("local://").with_overrides(host="node-alpha")
-        c2 = Connection.from_uri("local://").with_overrides(host="node-beta")
-        pool = ConnectionPool([c1, c2], max_concurrent=2)
-
-        received: list[tuple[str, str]] = []
-        async with pool:
-            async for host, line in pool.stream("printf 'first\\nsecond\\n'"):
-                received.append((host, line.strip()))
-
-        hosts_seen = {h for h, _ in received}
-        assert hosts_seen == {"node-alpha", "node-beta"}
-        assert len(received) == 4
-
-    @pytest.mark.asyncio
-    async def test_pool_stream_early_break_cancels_cleanly(self) -> None:
-        c1 = Connection.from_uri("local://").with_overrides(host="node-1")
-        c2 = Connection.from_uri("local://").with_overrides(host="node-2")
-        pool = ConnectionPool([c1, c2])
-
-        collected: list[tuple[str, str]] = []
-        async for host, line in pool.stream("python3 -c 'import time; print(\"tick\", flush=True); time.sleep(5)'"):
-            collected.append((host, line.strip()))
-            if len(collected) >= 1:
-                break
-
-        assert len(collected) == 1
-        assert collected[0][1] == "tick"
-
-    def test_sync_connection_pool_full_workflow(self, tmp_path: Path) -> None:
-        c1 = Connection.from_uri("local://").with_overrides(host="sync-node-1")
-        c2 = Connection.from_uri("local://").with_overrides(host="sync-node-2")
-        pool = ConnectionPool([c1, c2], max_concurrent=2)
-
-        target_file = tmp_path / "sync_pool_line.conf"
-        with pool.to_sync() as sync_pool:
-            assert isinstance(sync_pool, SyncConnectionPool)
-            results = sync_pool.map("echo hello-sync-pool")
-            assert len(results) == 2
-            assert all(r.text == "hello-sync-pool" for r in results)
-
-            safe_map = sync_pool.map_safe("echo safe-ok")
-            assert len(safe_map) == 2
-
-            facts_map = sync_pool.gather_facts()
-            assert set(facts_map.keys()) == {"sync-node-1", "sync-node-2"}
-            assert facts_map["sync-node-1"].cpu_count >= 1
-
-            ens_map = sync_pool.state.ensure_line(target_file, "ENABLE_METRICS=1")
-            assert len(ens_map) == 2
-            assert target_file.read_text(encoding="utf-8") == "ENABLE_METRICS=1\n"
-
-            streamed = list(sync_pool.stream("printf 's1\\ns2\\n'"))
-            assert len(streamed) == 4
-
-
-class TestCliAndDashboardV080:
-    """Тесты CLI-команд `uniconn facts` / `uniconn tail` и Dashboard `/api/v080`."""
-
-    def test_cli_facts_and_tail_commands(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        monkeypatch.setattr("sys.argv", ["uniconn", "facts", "local://", "--format", "json"])
-        with pytest.raises(SystemExit) as exc_facts:
-            cli.main()
-        assert exc_facts.value.code == 0
-        out_facts = capsys.readouterr().out
-        assert "os_family" in out_facts
-
-        monkeypatch.setattr("sys.argv", ["uniconn", "facts", "local://", "--format", "table"])
-        with pytest.raises(SystemExit) as exc_tbl:
-            cli.main()
-        assert exc_tbl.value.code == 0
-        out_tbl = capsys.readouterr().out
-        assert "Host Facts" in out_tbl
-
-        log_file = tmp_path / "access.log"
-        log_file.write_text("GET /health 200\nPOST /api/v080 200\n", encoding="utf-8")
-        monkeypatch.setattr(
-            "sys.argv",
-            ["uniconn", "tail", str(log_file), "local://", "-n", "2", "--format", "json"],
-        )
-        with pytest.raises(SystemExit) as exc_tail:
-            cli.main()
-        assert exc_tail.value.code == 0
-        out_tail = capsys.readouterr().out
-        assert "POST /api/v080 200" in out_tail
-
-
 class TestProvisioningPackageDecomposition:
     """Тесты модульной декомпозиции пакета uniconn.services.provisioning и паттернов проектирования."""
 
@@ -734,6 +636,170 @@ class TestProvisioningPackageDecomposition:
         staged_path = conn._transport.write_file.await_args.args[0]
         assert staged_path.startswith("/tmp/uniconn_real123/")
         assert any(isinstance(cmd, list) and cmd == ["rm", "-rf", "/tmp/uniconn_real123"] and dr is False for cmd, dr in ran)
+
+
+def test_diff_facts_detects_configuration_drift() -> None:
+    """Проверить сравнение HostFacts между хостами и формирование FactsDiffReport."""
+    from uniconn import ConnectionPool, FactsDiffReport, HostFacts, diff_facts
+
+    facts_map = {
+        "web-01": HostFacts(
+            os_family="Debian",
+            distro="Ubuntu 24.04",
+            kernel="6.8.0",
+            arch="x86_64",
+            cpu_count=4,
+            memory_total_bytes=8192 * 1024 * 1024,
+        ),
+        "web-02": HostFacts(
+            os_family="Debian",
+            distro="Ubuntu 24.04",
+            kernel="6.8.0",
+            arch="x86_64",
+            cpu_count=4,
+            memory_total_bytes=8192 * 1024 * 1024,
+        ),
+        "web-03": HostFacts(
+            os_family="Debian",
+            distro="Ubuntu 22.04",
+            kernel="5.15.0",
+            arch="x86_64",
+            cpu_count=2,
+            memory_total_bytes=4096 * 1024 * 1024,
+        ),
+    }
+    report = diff_facts(facts_map, baseline_host="web-01")
+    assert isinstance(report, FactsDiffReport)
+    assert report.has_drift is True
+    assert report.baseline_host == "web-01"
+    assert report.in_sync_hosts == ["web-01", "web-02"]
+    assert "web-03" in report.drifted_hosts
+    assert report.drifted_hosts["web-03"]["cpu_count"] == {"expected": 4, "actual": 2}
+    assert report.drifted_hosts["web-03"]["memory_total_mb"] == {"expected": 8192, "actual": 4096}
+    assert report.to_dict()["has_drift"] is True
+
+    from uniconn.exceptions import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="not found in facts_map"):
+        diff_facts(facts_map, baseline_host="unknown-host")
+
+    pool = ConnectionPool(["local://?host=n1", "local://?host=n2"])
+    with pool.to_sync() as sync_pool:
+        live_report = sync_pool.diff_facts()
+        assert live_report.has_drift is False
+        assert len(live_report.in_sync_hosts) == 2
+
+
+def test_package_and_service_strategies() -> None:
+    """Проверка изолированных стратегий пакетных и сервисных менеджеров."""
+    from uniconn.services.provisioning import (
+        AptStrategy,
+        PackageManagerStrategy,
+        ServiceManagerStrategy,
+        SystemdStrategy,
+    )
+
+    apt = PackageManagerStrategy.for_manager("apt")
+    assert isinstance(apt, AptStrategy)
+    assert "dpkg-query" in apt.check_installed_cmd("nginx")
+    assert "apt-get install" in apt.install_cmd(["nginx"])
+    assert "apt-get remove" in apt.remove_cmd(["nginx"])
+
+    systemd = ServiceManagerStrategy.for_system("systemd")
+    assert isinstance(systemd, SystemdStrategy)
+    assert "is-active" in systemd.status_cmd("nginx")
+    assert "systemctl start" in systemd.action_cmd("nginx", "start")
+    assert "systemctl stop" in systemd.action_cmd("nginx", "stop")
+    assert "systemctl restart" in systemd.action_cmd("nginx", "restart")
+    assert "systemctl reload" in systemd.action_cmd("nginx", "reload")
+
+
+@pytest.mark.asyncio
+async def test_external_tool_runner_blocks_unsafe_artifact_glob() -> None:
+    """ExternalToolRunner.run_tool отвергает artifact_glob с шелл-метасимволами."""
+    from uniconn.services.facts import ExternalToolRunner
+    from uniconn.services.facts_models import ExternalToolSpec
+
+    async with Connection.from_uri("local://") as conn:
+        runner = ExternalToolRunner(conn)
+        bad_spec = ExternalToolSpec(
+            name="bad",
+            command="echo ok",
+            output_mode="artifact",
+            artifact_glob="/tmp/*.json; rm -rf /",
+        )
+        res = await runner.run_tool(bad_spec)
+        assert isinstance(res, dict)
+        assert res["ok"] is False
+        assert "Unsafe characters in artifact_glob" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_state_gather_facts_ttl_and_bsd_stat_owner_group() -> None:
+    """state.gather_facts прокидывает ttl, а get_owner_group использует BSD stat -f '%Su:%Sg'."""
+    from uniconn.services.provisioning._plan import get_owner_group
+
+    conn = Connection.from_uri("ssh://bsd-host")
+    conn.gather_facts = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
+    await conn.state.gather_facts(refresh=True, ttl=42.5)
+    conn.gather_facts.assert_awaited_once_with(
+        refresh=True,
+        timeout=None,
+        spec=None,
+        ttl=42.5,
+    )
+
+    conn.run = AsyncMock(  # type: ignore[method-assign]
+        return_value=Result(
+            exit_code=0,
+            stdout="root:wheel\n",
+            stderr="",
+            duration=0.01,
+            command="stat",
+            host="bsd-host",
+        )
+    )
+    owner, group = await get_owner_group(conn, "/etc/hosts")
+    assert (owner, group) == ("root", "wheel")
+    called_cmd = conn.run.call_args[0][0]
+    assert "-f '%Su:%Sg'" in called_cmd
+
+
+def test_sysv_and_universal_service_enable_do_not_hardcode_systemctl() -> None:
+    """SysVStrategy и UniversalServiceStrategy формируют команды автозагрузки без жёсткой привязки к systemctl."""
+    from uniconn.services.provisioning.service_managers import SysVStrategy, UniversalServiceStrategy
+
+    sysv = SysVStrategy()
+    assert "systemctl" not in sysv.is_enabled_cmd("nginx")
+    assert "systemctl" not in sysv.set_enabled_cmd("nginx", True)
+    assert "update-rc.d" in sysv.set_enabled_cmd("nginx", True)
+
+    uni = UniversalServiceStrategy()
+    assert "rc-update" in uni.is_enabled_cmd("nginx")
+    assert "update-rc.d" in uni.set_enabled_cmd("nginx", False)
+
+
+@pytest.mark.posix_only
+@pytest.mark.asyncio
+async def test_gather_facts_custom_only_does_not_pollute_builtin_cache(tmp_path: Path) -> None:
+    """Вызов gather_facts с include_builtin=False не затирает кэш встроенных системных фактов."""
+    marker_file = tmp_path / "release.txt"
+    marker_file.write_text("custom-1.0\n", encoding="utf-8")
+
+    async with Connection.from_uri("local://") as conn:
+        partial = await conn.gather_facts(
+            spec=FactSpec(
+                include_builtin=False,
+                files=[FileSourceSpec(name="rel", path=str(marker_file))],
+            )
+        )
+        assert partial.kernel == "Unknown"
+        assert str(partial.custom["rel"]).strip() == "custom-1.0"
+        assert conn._cached_facts is None
+
+        full = await conn.gather_facts()
+        assert full.kernel != "Unknown"
+        assert conn._cached_facts is full
 
 
 

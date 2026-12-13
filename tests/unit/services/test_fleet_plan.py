@@ -715,7 +715,7 @@ def test_compute_before_digest_includes_actions_and_to_summary_marks_failed_item
 
 @pytest.mark.asyncio
 async def test_pool_plan_and_notification_batch_disambiguate_duplicate_targets(tmp_path: Path) -> None:
-    """B-07: PoolNotificationBatch и PoolPlan/ApplyPlan не перезаписывают одинаковые URI пула."""
+    """PoolNotificationBatch и PoolPlan/ApplyPlan не перезаписывают одинаковые URI пула."""
     notified: list[str] = []
     pool = ConnectionPool(["local://", "local://"])
 

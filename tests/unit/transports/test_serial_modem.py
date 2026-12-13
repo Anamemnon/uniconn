@@ -603,3 +603,24 @@ async def test_xmodem_cancel_event_aborts_and_sends_can() -> None:
     tx = await pair.a_to_b.read(16)
     assert tx.count(CAN) >= 2
 
+
+@pytest.mark.asyncio
+async def test_ymodem_receive_batch_rejects_dotdot_filename(tmp_path: Path) -> None:
+    """YMODEM отклоняет заголовок с небезопасным именем '..' для защиты от path traversal."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn.transports.serial_protocols.exceptions import ModemProtocolError
+    from uniconn.transports.serial_protocols.ymodem import build_ymodem_header_packet
+
+    reader = asyncio.StreamReader()
+    pkt0 = build_ymodem_header_packet(filename="..", filesize=4)
+    reader.feed_data(pkt0)
+
+    writer = MagicMock()
+    writer.drain = AsyncMock()
+    writer.is_closing = MagicMock(return_value=False)
+
+    receiver = AsyncYmodemReceiver(reader, writer, packet_timeout=0.5, max_retries=2)
+    with pytest.raises(ModemProtocolError, match="unsafe filename"):
+        await receiver.receive_batch(tmp_path)
+

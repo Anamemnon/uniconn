@@ -1,5 +1,5 @@
-# tests/unit/test_connection_methods.py
-"""Тесты для новых методов Connection: copy, from_dict, from_file, with_overrides"""
+# tests/unit/core/test_connection_methods.py
+"""Тесты методов Connection: copy, from_dict, from_file, with_overrides"""
 
 import json
 import tempfile
@@ -341,3 +341,111 @@ class TestWithOverrides:
         cloned = original.with_overrides()
 
         assert cloned.config.host == "prod"
+
+
+@pytest.mark.asyncio
+async def test_ping_single_and_pool_async_and_sync() -> None:
+    """Проверить измерение задержки ping() на одиночном подключении и пуле."""
+    from unittest.mock import AsyncMock
+
+    from uniconn import ConnectionPool, PingResult
+    from uniconn.exceptions import ConnectionError as UniconnConnectionError
+
+    async with Connection.from_uri("local://") as conn:
+        pr = await conn.ping()
+        assert isinstance(pr, PingResult)
+        assert pr.alive is True
+        assert bool(pr) is True
+        assert pr.latency_ms >= 0.0
+        assert pr.transport == "local"
+        assert pr.to_dict()["alive"] is True
+
+    dead_conn = Connection.from_uri("local://?host=dead-host")
+    dead_conn._transport.ping = AsyncMock(side_effect=UniconnConnectionError("Host unreachable"))  # type: ignore[method-assign]
+    dead_pr = await dead_conn.ping()
+    assert dead_pr.alive is False
+    assert bool(dead_pr) is False
+    assert "Host unreachable" in (dead_pr.error or "")
+
+    with Connection.from_uri("local://").to_sync() as sync_conn:
+        assert sync_conn.rate_limiter is None
+        assert sync_conn.circuit_breaker is None
+        sync_pr = sync_conn.ping()
+        assert sync_pr.alive is True
+
+    pool = ConnectionPool(["local://?host=n1", "local://?host=n2"], rate_limit=100.0)
+    with pool.to_sync() as sync_pool:
+        assert sync_pool.rate_limiter is not None
+        ping_map = sync_pool.ping()
+        assert len(ping_map) == 2
+        assert all(item.alive for item in ping_map.values())
+
+
+@pytest.mark.posix_only
+@pytest.mark.asyncio
+async def test_run_script_uploads_executes_and_cleans_up(tmp_path) -> None:
+    """Проверить загрузку, исполнение с аргументами/окружением и очистку скрипта."""
+    from pathlib import Path
+
+    from uniconn import ConnectionPool
+
+    script = tmp_path / "test_worker.sh"
+    script.write_text(
+        '#!/bin/sh\necho "ARG1=$1 ARG2=$2 ENV_VAL=$CUSTOM_VAR SCRIPT_PATH=$0"\n',
+        encoding="utf-8",
+    )
+
+    async with Connection.from_uri("local://") as conn:
+        res = await conn.run_script(
+            script,
+            args=["hello", "world"],
+            env={"CUSTOM_VAR": "uniconn_script"},
+        )
+        assert res.ok is True
+        assert "ARG1=hello ARG2=world ENV_VAL=uniconn_script" in res.text
+        remote_script_path = res.text.split("SCRIPT_PATH=")[-1].strip()
+        assert not Path(remote_script_path).exists()
+
+    py_script = tmp_path / "calc.py"
+    py_script.write_text("import sys; print('SUM=' + str(int(sys.argv[1]) + int(sys.argv[2])))\n")
+
+    pool = ConnectionPool(["local://?host=h1", "local://?host=h2"])
+    with pool.to_sync() as sync_pool:
+        res_map = sync_pool.run_script(py_script, args=["15", "27"], interpreter="python3")
+        assert len(res_map) == 2
+        assert all(r.text == "SUM=42" for r in res_map.values())
+
+    with pytest.raises(FileNotFoundError):
+        async with Connection.from_uri("local://") as conn:
+            await conn.run_script(tmp_path / "missing_file.sh")
+
+
+@pytest.mark.asyncio
+async def test_from_dict_hooks_and_clone_isolates_options_and_hitl() -> None:
+    """from_dict принимает хуки before_run/after_run, а copy() изолирует options и перепривязывает HITL."""
+    from uniconn.core.pipeline import HITLApprovalMiddleware
+    from uniconn.mcp.models import HITLPolicy
+
+    events: list[str] = []
+    conn = Connection.from_dict(
+        {"transport": "local", "host": "localhost", "options": {"env": "stage"}},
+        before_run=[lambda cmd, host, kw: events.append(f"before:{cmd}")],
+        after_run=[lambda res: events.append(f"after:{res.command}:{res._dry_run}")],
+    )
+    hitl = HITLApprovalMiddleware(conn, policy=HITLPolicy(enabled=False), is_production=True).attach(conn)
+    assert hitl._conn is conn
+
+    res = await conn.run("echo hook-test", dry_run=True)
+    assert res.ok
+    assert events == ["before:echo hook-test", "after:echo hook-test:True"]
+
+    cloned = conn.copy(host="cloned-host")
+    cloned.config.options["env"] = "prod"
+    assert conn.config.options["env"] == "stage"
+
+    cloned_hitl = [m for m in cloned.pipeline.middlewares if isinstance(m, HITLApprovalMiddleware)]
+    assert len(cloned_hitl) == 1
+    assert cloned_hitl[0] is not hitl
+    assert cloned_hitl[0]._conn is cloned
+    await conn.close()
+    await cloned.close()

@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -31,6 +33,12 @@ from uniconn import (
     supports_capability,
 )
 from uniconn.mock import MockPveServer, MockQgaServer
+from uniconn.transports import NamedPipeQgaChannel, TcpQgaChannel
+from uniconn.transports.virtualization.guest_base import GuestAgentTransportBase
+from uniconn.transports.virtualization.qga_protocol import (
+    is_windows_pipe_path,
+    normalize_windows_pipe_path,
+)
 
 
 class TestVirtualizationURIParsing:
@@ -668,5 +676,351 @@ class TestPveTransportAndMockServer:
             mock_pve._request = _null_exit_req  # type: ignore[method-assign]
             sig_res = await conn.run("echo test")
             assert sig_res.exit_code == 143
+
+
+def test_guest_base_windows_env_injection_switches_to_encoded_command() -> None:
+    """GuestAgentTransportBase на Windows переключается на PowerShell EncodedCommand при спецсимволах в cwd/env."""
+
+    class _DummyGuest(GuestAgentTransportBase):
+        @property
+        def name(self) -> str:
+            return "dummy"
+
+        async def connect(self) -> None:
+            self._connected = True
+
+        async def disconnect(self) -> None:
+            self._connected = False
+
+        async def run(self, command: str, **kwargs):
+            raise NotImplementedError
+
+        async def _guest_exec_raw(self, *args, **kwargs):
+            raise NotImplementedError
+
+    cfg = ConnectionConfig(transport="qga", host="win-vm", options={"os_type": "windows"})
+    tr = _DummyGuest(cfg)
+    prepared = tr._prepare_guest_command(
+        "whoami",
+        cwd="C:\\work&calc",
+        env={"SAFE_KEY": "val&calc"},
+        inject_env_in_shell=True,
+    )
+    assert "-EncodedCommand" in prepared
+    assert prepared.startswith("powershell -NoProfile -NonInteractive -EncodedCommand ")
+
+
+class _MiniQgaResponder:
+    """Минимальный обработчик QGA JSON-RPC для локального TCP-сервера и фейкового Named Pipe."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, bytearray] = {}
+        self.handles: dict[int, tuple[str, str, int]] = {}
+        self._next_handle = 10
+        self._next_pid = 1000
+        self._execs: dict[int, dict[str, Any]] = {}
+
+    def handle_raw_line(self, raw_line: bytes) -> bytes:
+        has_sentinel = b"\xff" in raw_line
+        if has_sentinel:
+            raw_line = raw_line.split(b"\xff")[-1]
+        req = json.loads(raw_line.decode("utf-8"))
+        cmd = req.get("execute")
+        args = req.get("arguments") or {}
+
+        if cmd == "guest-sync-delimited":
+            resp = {"return": args["id"]}
+            return b"stale-garbage\xff" + json.dumps(resp).encode("utf-8") + b"\n"
+        if cmd == "guest-ping":
+            return json.dumps({"return": {}}).encode("utf-8") + b"\n"
+        if cmd == "guest-get-osinfo":
+            return json.dumps(
+                {"return": {"id": "ubuntu", "name": "Ubuntu", "pretty-name": "Ubuntu 24.04"}}
+            ).encode("utf-8") + b"\n"
+        if cmd == "guest-get-host-name":
+            return json.dumps({"return": {"host-name": "qemu-vm-01"}}).encode("utf-8") + b"\n"
+        if cmd == "guest-network-get-interfaces":
+            return json.dumps({"return": []}).encode("utf-8") + b"\n"
+        if cmd == "guest-get-fsinfo":
+            return json.dumps({"return": []}).encode("utf-8") + b"\n"
+        if cmd == "guest-get-vcpus":
+            return json.dumps({"return": [{"logical-id": 0, "online": True}]}).encode("utf-8") + b"\n"
+        if cmd == "guest-exec":
+            pid = self._next_pid
+            self._next_pid += 1
+            cmd_args = args.get("arg") or []
+            shell_cmd = cmd_args[-1] if cmd_args else ""
+            if "fail" in shell_cmd:
+                self._execs[pid] = {
+                    "exited": True,
+                    "exitcode": 7,
+                    "out-data": base64.b64encode(b"").decode("ascii"),
+                    "err-data": base64.b64encode(b"boom\n").decode("ascii"),
+                }
+            else:
+                out = f"ran:{shell_cmd}\n".encode()
+                self._execs[pid] = {
+                    "exited": True,
+                    "exitcode": 0,
+                    "out-data": base64.b64encode(out).decode("ascii"),
+                    "err-data": "",
+                }
+            return json.dumps({"return": {"pid": pid}}).encode("utf-8") + b"\n"
+        if cmd == "guest-exec-status":
+            pid = int(args["pid"])
+            return json.dumps({"return": self._execs[pid]}).encode("utf-8") + b"\n"
+        if cmd == "guest-file-open":
+            path = str(args["path"])
+            mode = str(args.get("mode", "r"))
+            if "w" in mode:
+                self.files[path] = bytearray()
+            elif path not in self.files:
+                return json.dumps({"error": {"class": "GenericError", "desc": "not found"}}).encode("utf-8") + b"\n"
+            h = self._next_handle
+            self._next_handle += 1
+            self.handles[h] = (path, mode, 0)
+            return json.dumps({"return": h}).encode("utf-8") + b"\n"
+        if cmd == "guest-file-write":
+            h = int(args["handle"])
+            path, mode, pos = self.handles[h]
+            raw = base64.b64decode(args.get("buf-b64", ""))
+            self.files[path].extend(raw)
+            self.handles[h] = (path, mode, pos + len(raw))
+            return json.dumps({"return": {"count": len(raw), "eof": False}}).encode("utf-8") + b"\n"
+        if cmd == "guest-file-read":
+            h = int(args["handle"])
+            path, mode, pos = self.handles[h]
+            count = int(args.get("count", 4096))
+            data = bytes(self.files[path][pos : pos + count])
+            new_pos = pos + len(data)
+            self.handles[h] = (path, mode, new_pos)
+            eof = new_pos >= len(self.files[path])
+            return json.dumps(
+                {
+                    "return": {
+                        "count": len(data),
+                        "buf-b64": base64.b64encode(data).decode("ascii"),
+                        "eof": eof,
+                    }
+                }
+            ).encode("utf-8") + b"\n"
+        if cmd in ("guest-file-flush", "guest-file-close"):
+            if cmd == "guest-file-close":
+                self.handles.pop(int(args["handle"]), None)
+            return json.dumps({"return": {}}).encode("utf-8") + b"\n"
+        return json.dumps({"error": {"desc": f"Unknown command: {cmd}"}}).encode("utf-8") + b"\n"
+
+
+class _FakeNamedPipeHandle:
+    """Синхронный бинарный дескриптор, имитирующий Windows Named Pipe поверх ``_MiniQgaResponder``."""
+
+    def __init__(self, responder: _MiniQgaResponder) -> None:
+        self._responder = responder
+        self._rx = bytearray()
+        self._tx = bytearray()
+        self.closed = False
+
+    def write(self, data: bytes) -> int:
+        if self.closed:
+            raise OSError("Pipe closed")
+        self._tx.extend(data)
+        while b"\n" in self._tx:
+            idx = self._tx.find(b"\n")
+            line = bytes(self._tx[: idx + 1])
+            del self._tx[: idx + 1]
+            self._rx.extend(self._responder.handle_raw_line(line))
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+    def read(self, size: int = 4096) -> bytes:
+        if self.closed or not self._rx:
+            return b""
+        chunk = bytes(self._rx[:size])
+        del self._rx[:size]
+        return chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestQgaTcpAndNamedPipe:
+    """Тесты TcpQgaChannel, NamedPipeQgaChannel и URIParser для локального QEMU / Windows."""
+
+    @pytest.mark.asyncio
+    async def test_tcp_qga_channel_end_to_end_over_real_local_server(self) -> None:
+        """Реальный локальный TCP QGA-сервер: автодетект localhost:port, sync, run, read/write, facts."""
+        responder = _MiniQgaResponder()
+
+        async def _client_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        break
+                    writer.write(responder.handle_raw_line(line))
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(_client_handler, "127.0.0.1", 0)
+        port = int(server.sockets[0].getsockname()[1])
+
+        try:
+            async with Connection.from_uri(f"qga://127.0.0.1:{port}") as conn:
+                transport = conn.transport
+                assert isinstance(transport, QgaTransport)
+                assert transport.backend == "tcp"
+                assert isinstance(transport.client.channel, TcpQgaChannel)  # type: ignore[union-attr]
+
+                ping_res = await conn.ping()
+                assert ping_res.alive is True
+                assert bool(ping_res) is True
+                res_ok = await conn.run("uname -a")
+                assert res_ok.ok
+                assert res_ok.text == "ran:uname -a"
+
+                res_fail = await conn.run("fail_cmd")
+                assert res_fail.exit_code == 7
+                assert "boom" in res_fail.stderr
+
+                await conn.files.write_file("/etc/demo.conf", b"hello-tcp-qga")
+                content = await conn.files.read_file("/etc/demo.conf")
+                assert content == "hello-tcp-qga"
+
+                facts = await transport.gather_qga_native_facts()
+                assert facts["hostname"] == "qemu-vm-01"
+                assert facts["osinfo"]["id"] == "ubuntu"
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    @pytest.mark.asyncio
+    async def test_named_pipe_qga_channel_end_to_end_and_platform_guard(self) -> None:
+        """NamedPipeQgaChannel: нормализация путей, отказ на non-Windows и полный протокол с opener."""
+        assert is_windows_pipe_path(r"\\.\pipe\qga-vm1") is True
+        assert is_windows_pipe_path("//./pipe/qga-vm1") is True
+        assert is_windows_pipe_path("/var/run/qga.sock") is False
+
+        assert normalize_windows_pipe_path("qga-vm1") == r"\\.\pipe\qga-vm1"
+        assert normalize_windows_pipe_path("//./pipe/qga-vm1") == r"\\.\pipe\qga-vm1"
+        assert normalize_windows_pipe_path(r"\\.\pipe\qga-vm1") == r"\\.\pipe\qga-vm1"
+
+        with patch("uniconn.transports.virtualization.qga_protocol.sys.platform", "linux"):
+            ch = NamedPipeQgaChannel(r"\\.\pipe\qga-vm1")
+            with pytest.raises(ConnectionError, match="only supported on Windows"):
+                await ch.open(timeout=1.0)
+
+        responder = _MiniQgaResponder()
+        opened_paths: list[str] = []
+
+        def _fake_opener(path: str) -> _FakeNamedPipeHandle:
+            opened_paths.append(path)
+            return _FakeNamedPipeHandle(responder)
+
+        cfg = ConnectionConfig(
+            transport="qga",
+            host=r"\\.\pipe\qga-vm1",
+            options={"backend": "pipe", "pipe": r"\\.\pipe\qga-vm1", "_pipe_opener": _fake_opener},
+        )
+        transport = QgaTransport(cfg)
+        await transport.connect()
+        try:
+            assert transport.backend == "pipe"
+            assert isinstance(transport.client.channel, NamedPipeQgaChannel)  # type: ignore[union-attr]
+            assert opened_paths == [r"\\.\pipe\qga-vm1"]
+            assert await transport.ping() is True
+
+            res = await transport.run("echo pipe-ok")
+            assert res.ok
+            assert res.text == "ran:echo pipe-ok"
+
+            await transport.write_file("/tmp/pipe.txt", b"pipe-payload")
+            assert await transport.read_file("/tmp/pipe.txt") == b"pipe-payload"
+        finally:
+            await transport.disconnect()
+
+    def test_uri_parser_qga_tcp_and_pipe_roundtrip(self) -> None:
+        """Разбор и обратная сборка URI для qga tcp и Windows named pipe."""
+        cfg_tcp_auto = URIParser.parse("qga://127.0.0.1:4444")
+        assert cfg_tcp_auto.host == "127.0.0.1"
+        assert cfg_tcp_auto.port == 4444
+        assert cfg_tcp_auto.options["backend"] == "tcp"
+
+        cfg_tcp_remote = URIParser.parse("qemu-ga://qemu-lab.local:4455?backend=tcp")
+        assert cfg_tcp_remote.transport == "qemu-ga"
+        assert cfg_tcp_remote.host == "qemu-lab.local"
+        assert cfg_tcp_remote.port == 4455
+        assert cfg_tcp_remote.options["backend"] == "tcp"
+        rebuilt_tcp = URIParser.from_config(cfg_tcp_remote)
+        reparsed_tcp = URIParser.parse(rebuilt_tcp)
+        assert reparsed_tcp.host == "qemu-lab.local"
+        assert reparsed_tcp.port == 4455
+        assert reparsed_tcp.options["backend"] == "tcp"
+
+        cfg_pipe = URIParser.parse(r"qga://?backend=pipe&pipe=\\.\pipe\qga-win11")
+        assert cfg_pipe.options["backend"] == "pipe"
+        assert cfg_pipe.options["pipe"] == r"\\.\pipe\qga-win11"
+        rebuilt_pipe = URIParser.from_config(cfg_pipe)
+        reparsed_pipe = URIParser.parse(rebuilt_pipe)
+        assert reparsed_pipe.options["backend"] == "pipe"
+        assert reparsed_pipe.options["pipe"] == r"\\.\pipe\qga-win11"
+
+        cfg_pipe_auto = URIParser.parse(r"qga://?socket=\\.\pipe\qga-auto")
+        assert cfg_pipe_auto.options["backend"] == "pipe"
+        assert cfg_pipe_auto.options["pipe"] == r"\\.\pipe\qga-auto"
+
+        cfg_ipv6 = URIParser.parse("qga://[::1]:4444")
+        assert cfg_ipv6.host == "::1"
+        assert cfg_ipv6.port == 4444
+        assert cfg_ipv6.options["backend"] == "tcp"
+        rebuilt_ipv6 = URIParser.from_config(cfg_ipv6)
+        assert "[::1]:4444" in rebuilt_ipv6
+        reparsed_ipv6 = URIParser.parse(rebuilt_ipv6)
+        assert reparsed_ipv6.host == "::1"
+        assert reparsed_ipv6.port == 4444
+        assert reparsed_ipv6.options["backend"] == "tcp"
+
+    def test_qga_invalid_backend_raises_configuration_error(self) -> None:
+        """Неподдерживаемый backend в QgaTransport явно отвергается с ConfigurationError."""
+        cfg = ConnectionConfig(
+            transport="qga",
+            host="127.0.0.1",
+            port=4444,
+            options={"backend": "grpc"},
+        )
+        with pytest.raises(ConfigurationError, match="Unsupported QGA backend"):
+            QgaTransport(cfg)
+
+    @pytest.mark.asyncio
+    async def test_named_pipe_qga_open_timeout_closes_orphaned_handle(self) -> None:
+        """Если opener вернул дескриптор уже после таймаута open(), дескриптор закрывается без утечки."""
+        opened_handles: list[_FakeNamedPipeHandle] = []
+        release_open = threading.Event()
+        closed_evt = threading.Event()
+
+        class _TrackedPipeHandle(_FakeNamedPipeHandle):
+            def close(self) -> None:
+                super().close()
+                closed_evt.set()
+
+        def _slow_opener(path: str) -> _TrackedPipeHandle:
+            _ = path
+            release_open.wait(timeout=2.0)
+            handle = _TrackedPipeHandle(_MiniQgaResponder())
+            opened_handles.append(handle)
+            return handle
+
+        ch = NamedPipeQgaChannel(r"\\.\pipe\qga-slow", opener=_slow_opener)
+        with pytest.raises(TimeoutError, match="Timed out opening QGA named pipe"):
+            await ch.open(timeout=0.05)
+
+        release_open.set()
+        assert await asyncio.to_thread(closed_evt.wait, 1.0) is True
+        assert len(opened_handles) == 1
+        assert opened_handles[0].closed is True
+        assert ch.is_open is False
 
 

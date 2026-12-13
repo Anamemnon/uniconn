@@ -76,7 +76,7 @@ def test_uri_parser_structured_network_schemes(monkeypatch: pytest.MonkeyPatch) 
     assert gnmi_cfg.options["origin"] == "openconfig"
 
 
-# ─── 2. Кадрирование NETCONF (RFC 4742 v1.0 / RFC 6242 v1.1) и XXE ─
+# ─── 2. Кадрирование NETCONF (RFC 4742 / RFC 6242) и XXE ─
 
 
 async def test_netconf_frame_codec_v10_and_v11() -> None:
@@ -945,7 +945,7 @@ async def test_restconf_polling_timeout_mid_request_vs_first_poll(
 
 
 async def test_h2_grpc_client_and_server_serialize_concurrent_drains() -> None:
-    """B-02: AsyncGrpcHttp2Client и _GrpcServerSession не вызывают writer.drain() конкурентно."""
+    """AsyncGrpcHttp2Client и _GrpcServerSession не вызывают writer.drain() конкурентно."""
     from uniconn.transports.network._h2_grpc import (
         AsyncGrpcHttp2Client,
         GrpcServerStream,
@@ -1205,8 +1205,8 @@ async def test_h2_grpc_concurrent_connect_and_cancelled_close_cleanup(
 
 
 @pytest.mark.asyncio
-async def test_aud08_restconf_netconf_pve_virsh_cancellation_and_no_recursion() -> None:
-    """AUD-08: Отмена connect/execute очищает ресурсы Restconf/Netconf/Pve/Virsh, а discover_root без рекурсии."""
+async def test_restconf_netconf_pve_virsh_cancellation_and_no_recursion() -> None:
+    """Отмена connect/execute очищает ресурсы Restconf/Netconf/Pve/Virsh, а discover_root без рекурсии."""
     from unittest.mock import AsyncMock, MagicMock, patch
 
     from uniconn.config.models import ConnectionConfig
@@ -1399,5 +1399,154 @@ async def test_aud08_restconf_netconf_pve_virsh_cancellation_and_no_recursion() 
     assert qga_tr.is_connected is False
     assert qga_tr.client is None
     mock_qga_disc.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_restconf_client_closes_session_when_root_discovery_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """При сбое root discovery внутри RestconfClient.connect() HTTP-сессия корректно закрывается."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn.exceptions import ConnectionError as UniconnConnectionError
+    from uniconn.transports.network.restconf import RestconfClient
+
+    fake_session = MagicMock()
+    fake_session.close = AsyncMock()
+    client = RestconfClient(base_url="https://10.0.0.1", discover_root=True)
+    monkeypatch.setattr(client, "_build_session", lambda **_kw: fake_session)
+
+    async def _boom() -> str:
+        raise UniconnConnectionError("discovery failed", host="10.0.0.1")
+
+    monkeypatch.setattr(client, "_discover_restconf_root", _boom)
+
+    with pytest.raises(UniconnConnectionError, match="discovery failed"):
+        await client.connect()
+
+    assert client.is_connected is False
+    assert client.session is None
+    fake_session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_transports_enforce_strict_tls_and_known_hosts_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сетевые, BMC и QGA транспорты включают строгую проверку сертификатов и ключей хоста по умолчанию."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from uniconn.config.models import ConnectionConfig
+    from uniconn.transports.bmc.redfish import RedfishTransport
+    from uniconn.transports.network.gnmi import GnmiTransport
+    from uniconn.transports.network.netconf import NetconfTransport
+    from uniconn.transports.network.restconf import RestconfTransport
+    from uniconn.transports.virtualization.qga import QgaTransport
+
+    monkeypatch.setattr(Path, "home", lambda: Path("/nonexistent_home_for_strict_test"))
+
+    rc = RestconfTransport(ConnectionConfig(transport="restconf", host="router.local", username="admin"))
+    assert rc._client.verify_ssl is True
+
+    rf = RedfishTransport(ConnectionConfig(transport="redfish", host="bmc.local", username="root"))
+    assert rf._verify is True
+
+    gnmi = GnmiTransport(ConnectionConfig(transport="gnmi", host="spine.local", options={"tls": True}))
+    assert gnmi._insecure is False
+    ssl_ctx = gnmi._build_ssl_context()
+    assert ssl_ctx is not None and ssl_ctx.verify_mode.name == "CERT_REQUIRED"
+
+    qga = QgaTransport(ConnectionConfig(transport="qga", host="10.0.0.50", username="root", port=22))
+    chan = qga._build_channel()
+    assert chan.known_hosts == ()
+
+    fake_ssh_conn = MagicMock()
+    fake_ssh_conn.close = MagicMock()
+    fake_ssh_conn.wait_closed = AsyncMock()
+    fake_proc = MagicMock()
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.read = AsyncMock(
+        return_value=b'<hello xmlns="urn:ietf:params:xml:ns:netconf:base:1.0"><session-id>1</session-id></hello>]]>]]>'
+    )
+    fake_ssh_conn.create_process = AsyncMock(return_value=fake_proc)
+
+    with patch("uniconn.transports.network.netconf.asyncssh.connect", new_callable=AsyncMock) as mock_connect:
+        mock_connect.return_value = fake_ssh_conn
+        nc = NetconfTransport(ConnectionConfig(transport="netconf", host="10.0.0.99", username="admin"))
+        await nc.connect()
+        try:
+            assert mock_connect.await_args is not None
+            assert mock_connect.await_args.kwargs["known_hosts"] == ()
+        finally:
+            await nc.disconnect()
+
+
+def test_uri_and_transports_handle_string_false_ssl_flags() -> None:
+    """Строковые 'false'/'no'/'0' для verify_ssl/ssl/tls корректно распознаются транспортами."""
+    from uniconn.config.models import ConnectionConfig
+    from uniconn.transports._winrm import WinRMTransport
+    from uniconn.transports.network.gnmi import GnmiTransport
+    from uniconn.transports.network.restconf import RestconfTransport
+    from uniconn.transports.virtualization.pve import PveTransport
+
+    winrm_cfg = URIParser.parse("winrm://user:pass@10.0.0.5?ssl=false&verify_ssl=false")
+    assert winrm_cfg.port == 5985
+    tr = WinRMTransport(winrm_cfg)
+    assert tr.use_ssl is False
+    assert tr.server_cert_validation == "ignore"
+
+    gnmi_cfg = ConnectionConfig(
+        transport="gnmi",
+        host="10.0.0.10",
+        options={"insecure": "false", "verify_tls": "true", "tls": "False"},
+    )
+    gnmi_tr = GnmiTransport(gnmi_cfg)
+    assert gnmi_tr._insecure is False
+    assert gnmi_tr._build_ssl_context() is None
+
+    pve_tr = PveTransport(
+        ConnectionConfig(transport="pve", host="10.0.0.20", options={"vmid": 100, "verify_ssl": "false"})
+    )
+    assert pve_tr.verify_ssl is False
+
+    restconf_tr = RestconfTransport(
+        ConnectionConfig(transport="restconf", host="10.0.0.30", options={"insecure": "false"})
+    )
+    assert restconf_tr._client.verify_ssl is True
+
+
+@pytest.mark.asyncio
+async def test_netconf_read_frame_enforces_max_frame_bytes() -> None:
+    """NetconfFrameCodec.read_frame отклоняет кадры, превышающие max_frame_bytes."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    reader = MagicMock()
+    reader.read = AsyncMock(return_value=b"A" * 4096)
+    with pytest.raises(ExecutionError, match="maximum allowed size"):
+        await NetconfFrameCodec.read_frame(
+            reader,
+            bytearray(b"\n#50000\n"),
+            version="1.1",
+            max_frame_bytes=2048,
+        )
+
+
+def test_netconf_filter_xml_escapes_and_validates_tags() -> None:
+    """NetconfVendorAdapter.build_filter_xml экранирует спецсимволы XML и отклоняет невалидные теги."""
+    xpath = NetconfVendorAdapter.build_filter_xml("/a/b[@x='<1>&\"2\"']", filter_type="xpath")
+    assert "&lt;1&gt;&amp;&quot;2&quot;" in xpath
+    subtree = NetconfVendorAdapter.build_filter_xml("/interfaces/interface[name=eth0<bad>]", filter_type="subtree")
+    assert "<name>eth0&lt;bad&gt;</name>" in subtree
+    with pytest.raises(ValueError, match="Invalid XML element name"):
+        NetconfVendorAdapter.build_filter_xml("/interfaces/bad<tag>", filter_type="subtree")
+
+
+def test_gnmi_transport_defaults_to_tls_true() -> None:
+    """GnmiTransport использует tls=True по умолчанию."""
+    from uniconn.config.models import ConnectionConfig
+    from uniconn.transports.network.gnmi import GnmiTransport
+
+    cfg = ConnectionConfig(transport="gnmi", host="10.0.0.1", port=9339)
+    tr = GnmiTransport(cfg)
+    assert tr._tls_mode is True
 
 

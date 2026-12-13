@@ -1,4 +1,4 @@
-# tests/unit/test_shell.py
+# tests/unit/core/test_shell.py
 """Unit-тесты для PTY shell (ShellSession, SSHTransport.open_shell, Connection.open_shell)."""
 
 from __future__ import annotations
@@ -435,8 +435,8 @@ class TestTransportsOpenShell:
 
 
 @pytest.mark.asyncio
-async def test_aud05_posix_marker_comments_bg_literal_newlines_and_split_utf8() -> None:
-    """AUD-05: Комментарии, '&', литеральный '\\n' и разрыв UTF-8 чанков обрабатываются корректно."""
+async def test_posix_marker_comments_bg_literal_newlines_and_split_utf8() -> None:
+    """Комментарии, '&', литеральный '\\n' и разрыв UTF-8 чанков обрабатываются корректно."""
     import asyncio
     import re
     from unittest.mock import AsyncMock, MagicMock
@@ -496,8 +496,8 @@ async def test_aud05_posix_marker_comments_bg_literal_newlines_and_split_utf8() 
 
 
 @pytest.mark.asyncio
-async def test_aud05_resync_runs_before_next_command_after_cancellation() -> None:
-    """AUD-05: Отмена ожидания выставляет _needs_resync=True и синхронизация идёт ДО следующей команды."""
+async def test_resync_runs_before_next_command_after_cancellation() -> None:
+    """Отмена ожидания выставляет _needs_resync=True и синхронизация идёт ДО следующей команды."""
     import asyncio
     import re
     from unittest.mock import AsyncMock, MagicMock
@@ -562,4 +562,119 @@ async def test_aud05_resync_runs_before_next_command_after_cancellation() -> Non
         assert decoded[3].startswith("pwd\n")
     finally:
         await session.close()
+
+
+@pytest.mark.asyncio
+async def test_shell_session_execute_list_command() -> None:
+    """ShellSession.execute() принимает список аргументов и экранирует их через shlex.join."""
+    proc = MagicMock()
+    proc.returncode = None
+    proc.exit_status = None
+    proc.stdin = MagicMock()
+    proc.stdout = MagicMock()
+
+    written: list[str] = []
+    proc.stdin.write.side_effect = lambda data: written.append(data)
+    proc.stdout.read = AsyncMock(
+        return_value="hello world\n__UNICONN_fixeduuid__0\n"
+    )
+
+    session = ShellSession(proc=proc, host="testhost", session_uuid="fixeduuid")
+    result = await session.execute(["echo", "hello world"])
+
+    assert result.ok
+    assert result.stdout == "hello world"
+    assert result.command == "echo 'hello world'"
+    assert written[-1] == "echo 'hello world'\nprintf '\\n__UNICONN_fixeduuid__%d\\n' $?\n"
+
+
+def test_marker_protocol_wrap_search_and_clean() -> None:
+    """Проверка PosixMarkerProtocol: wrap_command, search и clean_output."""
+    from uniconn.shell.marker_protocol import PosixMarkerProtocol
+
+    marker = PosixMarkerProtocol()
+    wrapped = marker.wrap_command("ls -la")
+    assert marker.uuid in wrapped
+    sample_buf = f"ls -la\nfile1\n__UNICONN_{marker.uuid}__0\n"
+    match = marker.search(sample_buf)
+    assert match is not None
+    assert int(match.group(1)) == 0
+    cleaned = marker.clean_output("ls -la\nfile1\n", "ls -la", wrapped)
+    assert cleaned == "file1"
+
+
+@pytest.mark.asyncio
+async def test_shell_session_non_posix_and_resync_after_timeout() -> None:
+    """ShellSession с shell_type='network' не шлёт export PS1, а после таймаута сбрасывает устаревший буфер."""
+    proc = MagicMock()
+    proc.returncode = None
+    proc.exit_status = None
+    written: list[str] = []
+    proc.stdin = MagicMock()
+    proc.stdin.write = MagicMock(side_effect=lambda s: written.append(s))
+    proc.stdin.drain = AsyncMock()
+    proc.close = MagicMock()
+    proc.terminate = MagicMock()
+    proc.wait_closed = AsyncMock()
+
+    net_session = ShellSession(proc, host="sw1", shell_type="cisco_ios")
+    await net_session.initialize()
+    assert not any("export PS1" in w for w in written)
+
+    posix_session = ShellSession(proc, host="srv1", session_uuid="sync1234", default_timeout=0.05)
+    call_idx = 0
+
+    async def fake_read(_n: int = 4096) -> str:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            await asyncio.sleep(0.3)
+            return "stale slow output\n"
+        if call_idx == 2:
+            return "stale residual chunk\n__UNICONN_sync1234__0\n"
+        return "fresh_ok\n__UNICONN_sync1234__0\n"
+
+    proc.stdout = MagicMock()
+    proc.stdout.read = AsyncMock(side_effect=fake_read)
+
+    with pytest.raises(TimeoutError):
+        await posix_session.execute("slow_cmd", timeout=0.05)
+    assert posix_session._needs_resync is True
+
+    res2 = await posix_session.execute("echo fresh_ok", timeout=1.0)
+    assert res2.stdout == "fresh_ok"
+    assert "stale residual chunk" not in res2.stdout
+
+
+@pytest.mark.fuzz
+def test_fuzz_posix_marker_protocol_extracts_exact_exit_code() -> None:
+    """PosixMarkerProtocol корректно выделяет маркер и код возврата из произвольного вывода."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from uniconn.shell.marker_protocol import PosixMarkerProtocol
+
+    @settings(max_examples=80, deadline=None)
+    @given(
+        body=st.text(
+            alphabet=st.characters(blacklist_characters="\r\x00"),
+            min_size=0,
+            max_size=120,
+        ),
+        exit_code=st.integers(min_value=0, max_value=255),
+    )
+    def _run_case(body: str, exit_code: int) -> None:
+        proto = PosixMarkerProtocol()
+        wrapped = proto.wrap_command("echo test")
+        assert proto.uuid in wrapped
+
+        simulated_output = f"{wrapped}{body}\n__UNICONN_{proto.uuid}__{exit_code}\n"
+        match = proto.search(simulated_output)
+        assert match is not None
+        assert int(match.group(1)) == exit_code
+
+        cleaned = proto.clean_output(simulated_output[: match.start()], "echo test", wrapped)
+        assert f"__UNICONN_{proto.uuid}__" not in cleaned
+
+    _run_case()
 

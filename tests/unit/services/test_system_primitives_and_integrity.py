@@ -1,5 +1,5 @@
-# tests/unit/releases/test_v0150_features.py
-"""Приёмочные unit-тесты для возможностей релиза v0.15.0 (файловые операции и системные примитивы)."""
+# tests/unit/services/test_system_primitives_and_integrity.py
+"""Unit-тесты файловых операций и системных примитивов (ensure_user, ensure_authorized_key, systemd, sysctl)."""
 
 from __future__ import annotations
 
@@ -488,8 +488,8 @@ async def test_ensure_sysctl_present_and_absent(tmp_path: Path, mocker: pytest.M
 # ─── Unit 3: Паритет SyncConnection, ConnectionPool, SyncConnectionPool и CLI ───
 
 
-def test_sync_connection_v0150_parity(tmp_path: Path, mocker: pytest.MonkeyPatch) -> None:
-    """SyncConnection поддерживает atomic, checksum, verify и все 4 новых системных примитива через .files/.state."""
+def test_sync_connection_files_and_state_parity(tmp_path: Path, mocker: pytest.MonkeyPatch) -> None:
+    """SyncConnection поддерживает atomic, checksum, verify и системные примитивы через .files/.state."""
     from uniconn import SyncConnection
 
     f_path = tmp_path / "sync_atomic.txt"
@@ -529,88 +529,6 @@ def test_sync_connection_v0150_parity(tmp_path: Path, mocker: pytest.MonkeyPatch
         )
         assert res.changed is True
         assert "vm.swappiness = 10" in sysctl_conf.read_text(encoding="utf-8")
-
-
-@pytest.mark.asyncio
-async def test_connection_pool_and_sync_pool_v0150_methods(tmp_path: Path) -> None:
-    """ConnectionPool и SyncConnectionPool пробрасывают checksum через .files и ensure_* через .state."""
-    from uniconn import ConnectionPool
-
-    sample = tmp_path / "pool_check.txt"
-    sample.write_text("pool-data\n", encoding="utf-8", newline="\n")
-    expected_sha = hashlib.sha256(b"pool-data\n").hexdigest()
-
-    async with ConnectionPool(["local://localhost"]) as pool:
-        hashes = await pool.files.checksum(sample, "sha256")
-        assert hashes["local://localhost"] == expected_sha
-
-        for name in (
-            "ensure_user",
-            "ensure_authorized_key",
-            "ensure_systemd_unit",
-            "ensure_sysctl",
-        ):
-            assert hasattr(pool.state, name)
-
-    sync_pool = ConnectionPool(["local://localhost"]).to_sync()
-    try:
-        sync_hashes = sync_pool.files.checksum(sample, "sha256")
-        assert sync_hashes["local://localhost"] == expected_sha
-        for name in (
-            "ensure_user",
-            "ensure_authorized_key",
-            "ensure_systemd_unit",
-            "ensure_sysctl",
-        ):
-            assert hasattr(sync_pool.state, name)
-    finally:
-        sync_pool.close()
-
-
-def test_cli_v0150_commands(tmp_path: Path) -> None:
-    """CLI поддерживает подкоманды checksum, ensure-user, ensure-sysctl и ensure-unit."""
-    from uniconn.cli import CliRunner, create_cli_app
-
-    cli_app = create_cli_app()
-    runner = CliRunner()
-
-    sample = tmp_path / "cli_sample.txt"
-    sample.write_bytes(b"cli-test-bytes")
-    expected = hashlib.sha256(b"cli-test-bytes").hexdigest()
-
-    res_checksum = runner.invoke(
-        cli_app,
-        [
-            "checksum",
-            str(sample),
-            "local://localhost",
-            "--algorithm",
-            "sha256",
-            "--format",
-            "json",
-        ],
-    )
-    assert res_checksum.exit_code == 0
-    assert expected in res_checksum.output
-
-    sysctl_file = tmp_path / "cli_sysctl.conf"
-    res_sysctl = runner.invoke(
-        cli_app,
-        [
-            "ensure-sysctl",
-            "net.core.somaxconn",
-            "4096",
-            "local://localhost",
-            "--config-file",
-            str(sysctl_file),
-            "--dry-run",
-            "--format",
-            "json",
-        ],
-    )
-    assert res_sysctl.exit_code == 0
-    assert "net.core.somaxconn" in res_sysctl.output
-    assert "changed" in res_sysctl.output
 
 
 # ─── Unit 3: Обработчики событий изменения (Change Handlers / notify & batch_notifications) ───
@@ -1009,3 +927,107 @@ def test_facade_lazy_impl_caching_and_mock_patch_cleanup() -> None:
 
     with pytest.raises(AttributeError):
         _ = facade._nonexistent_provisioning_impl
+
+
+class TestProvisioningSystemValidation:
+    """Проверка валидации параметров в ensure_user, ensure_authorized_key, ensure_systemd_unit и ensure_sysctl."""
+
+    @pytest.mark.asyncio
+    async def test_ensure_systemd_unit_rejects_path_traversal(self) -> None:
+        from uniconn import Connection
+
+        async with Connection.from_uri("local://", dry_run=True) as conn:
+            for bad_unit in ("../../etc/cron.d/pwn", "../evil.service", "/etc/passwd", "-bad.service"):
+                with pytest.raises(ValueError, match="Invalid systemd unit name"):
+                    await conn.state.ensure_systemd_unit(bad_unit, content="[Unit]\n")
+
+    @pytest.mark.asyncio
+    async def test_ensure_sysctl_rejects_key_and_value_injection(self) -> None:
+        from uniconn import Connection
+
+        async with Connection.from_uri("local://", dry_run=True) as conn:
+            for bad_key in ("../etc/passwd", "net.ipv4.ip_forward\nkernel.sysrq", "-e", "a..b"):
+                with pytest.raises(ValueError, match="Invalid sysctl parameter name"):
+                    await conn.state.ensure_sysctl(bad_key, 1)
+
+            with pytest.raises(ValueError, match="Invalid sysctl parameter value"):
+                await conn.state.ensure_sysctl("net.ipv4.ip_forward", "1\nkernel.sysrq = 1")
+
+    @pytest.mark.asyncio
+    async def test_ensure_user_validates_username_and_updates_groups_without_primary_group(
+        self,
+    ) -> None:
+        from typing import Any
+
+        from uniconn import Connection, Result
+
+        async with Connection.from_uri("local://", dry_run=True) as conn:
+            for bad_user in ("-o", "root;id", "user name", "../etc", ""):
+                with pytest.raises(ValueError, match="Invalid system username"):
+                    await conn.state.ensure_user(bad_user)
+
+            with pytest.raises(ValueError, match="Invalid system username"):
+                await conn.state.ensure_authorized_key("root/../../etc", "ssh-ed25519 AAAAC3Nza...")
+            with pytest.raises(ValueError, match="Invalid system username"):
+                await conn.state.ensure_user("alice", groups=["docker,sudo"])
+
+        conn_mock = Connection.from_uri("local://")
+        recorded_cmds: list[str] = []
+
+        async def _fake_run(cmd: str, **kwargs: Any) -> Result:
+            recorded_cmds.append(cmd)
+            if cmd.startswith("getent passwd"):
+                return Result(
+                    exit_code=0,
+                    stdout="deploy:x:1001:1001::/home/deploy:/bin/bash\n",
+                    stderr="",
+                    duration=0.01,
+                    command=cmd,
+                )
+            if cmd.startswith("id -Gn"):
+                return Result(
+                    exit_code=0,
+                    stdout="deploy\n",
+                    stderr="",
+                    duration=0.01,
+                    command=cmd,
+                )
+            return Result(exit_code=0, stdout="", stderr="", duration=0.01, command=cmd)
+
+        conn_mock.run = _fake_run  # type: ignore[method-assign]
+        res = await conn_mock.state.ensure_user("deploy", groups=["docker", "wheel"])
+        assert res.ok is True
+        assert res.changed is True
+        assert any("usermod -G" in c for c in recorded_cmds)
+
+
+def test_useradd_uid_validation_rejects_non_int_and_bool() -> None:
+    """build_useradd_command отклоняет bool и строковые значения в uid."""
+    from uniconn.services.provisioning.system import build_useradd_command
+
+    cmd = build_useradd_command(
+        "deploy", uid=1001, group=None, groups=None, shell=None, home=None, create_home=True, system=False
+    )
+    assert "-u 1001" in cmd
+    with pytest.raises(ValueError, match="Invalid numeric UID"):
+        build_useradd_command(
+            "deploy",
+            uid="1001; id",  # type: ignore[arg-type]
+            group=None,
+            groups=None,
+            shell=None,
+            home=None,
+            create_home=True,
+            system=False,
+        )
+    with pytest.raises(ValueError, match="Invalid numeric UID"):
+        build_useradd_command(
+            "deploy",
+            uid=True,
+            group=None,
+            groups=None,
+            shell=None,
+            home=None,
+            create_home=True,
+            system=False,
+        )

@@ -1,4 +1,4 @@
-# tests/unit/test_exceptions.py
+# tests/unit/core/test_exceptions.py
 """Тесты для иерархии исключений"""
 
 

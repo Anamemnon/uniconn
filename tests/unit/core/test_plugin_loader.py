@@ -575,3 +575,43 @@ class TestStorageAndHITLChannelPlugins:
         assert len(mgr._channels) == 1
         assert isinstance(mgr._channels[0], CustomTerminalChannel)
         assert mgr._channels[0].policy == mgr.policy
+
+
+class TestTransportLoader:
+    """Прямые тесты TransportLoader (get, list_available, clear_cache)."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_transport_cache(self):
+        TransportLoader.clear_cache()
+        yield
+        TransportLoader.clear_cache()
+
+    def test_get_local(self) -> None:
+        from uniconn.transports._local import LocalTransport
+
+        assert TransportLoader.get("local") is LocalTransport
+
+    def test_get_caches(self) -> None:
+        cls1 = TransportLoader.get("local")
+        assert "local" in TransportLoader._cache
+        cls2 = TransportLoader.get("local")
+        assert cls2 is cls1
+
+    def test_get_unknown_transport(self) -> None:
+        with pytest.raises(TransportNotFoundError) as exc_info:
+            TransportLoader.get("no_such_transport_xyz")
+        message = str(exc_info.value)
+        assert "'no_such_transport_xyz' not found" in message
+        assert "Available:" in message
+        assert "Failed to load" not in message
+
+    def test_list_available(self) -> None:
+        available = TransportLoader.list_available()
+        for name in ("local", "ssh", "telnet", "serial", "ipmi", "redfish"):
+            assert name in available
+
+    def test_clear_cache(self) -> None:
+        TransportLoader.get("local")
+        assert TransportLoader._cache
+        TransportLoader.clear_cache()
+        assert not TransportLoader._cache

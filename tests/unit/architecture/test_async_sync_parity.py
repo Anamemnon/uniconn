@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import inspect
-from pathlib import Path
 
 import uniconn.sync as sync_pkg
 from uniconn import (
@@ -152,18 +151,3 @@ def test_sync_and_facade_methods_use_descriptors_without_boilerplate() -> None:
     assert isinstance(SyncPoolStateManagementService.__dict__["ensure_package"], _SyncMethodDescriptor)
     assert isinstance(SyncPoolNetworkOperationsService.__dict__["get"], _SyncMethodDescriptor)
     assert isinstance(SyncConnectionPool.__dict__["map"], _SyncMethodDescriptor)
-
-
-def test_file_methods_accept_pathlib_path(tmp_path: Path) -> None:
-    """Все файловые методы SyncConnection.files принимают объекты pathlib.Path."""
-    target_file = tmp_path / "sample.txt"
-    with Connection.from_uri("local://").to_sync() as conn:
-        conn.files.write_file(target_file, "hello path")
-        assert conn.files.exists(target_file)
-        assert conn.files.read_file(target_file) == "hello path"
-        stat_info = conn.files.stat(target_file)
-        assert stat_info["size"] == 10
-        assert "sample.txt" in conn.files.listdir(tmp_path)
-        conn.files.chmod(target_file, 0o644)
-        conn.files.remove_file(target_file)
-        assert not conn.files.exists(target_file)

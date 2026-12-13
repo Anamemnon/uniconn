@@ -1,11 +1,11 @@
-# tests/unit/screen/test_screen_session.py
+# tests/unit/background/test_background_session.py
 """Тесты BackgroundSession и стратегий (TmuxBackend, ScreenBackend, NohupBackend, resolve_backend)."""
 
-from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.helpers import make_result
 from uniconn.background import (
     BackgroundBackendStrategy,
     BackgroundSession,
@@ -21,18 +21,6 @@ from uniconn.exceptions import (
     ConfigurationError,
 )
 from uniconn.result import Result
-
-
-def make_result(stdout: str = "", exit_code: int = 0, command: str = "") -> Result:
-    """Создать Result для мока."""
-    return Result(
-        exit_code=exit_code,
-        stdout=stdout,
-        stderr="",
-        duration=0.1,
-        command=command,
-        timestamp=datetime.now(),
-    )
 
 
 def make_connection(handler) -> MagicMock:
