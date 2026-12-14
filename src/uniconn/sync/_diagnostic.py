@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
@@ -76,21 +77,77 @@ class SyncDiagnosticSession(SyncProxyMixin):
         """Список событий зависания потоков ``StallEvent``."""
         return self._async_session.stall_events
 
+    @property
+    def static_artifacts(self) -> dict[str, str]:
+        """Словарь сохранённых статических логов по фазам."""
+        return self._async_session.static_artifacts
+
+    @property
+    def clock_skew_ms(self) -> float | None:
+        """Измеренное расхождение системных часов хоста и контроллера (мс)."""
+        return self._async_session.clock_skew_ms
+
+    @property
+    def recovered_after_reboot(self) -> bool:
+        """Вернулся ли хост после перезагрузки к моменту финализации."""
+        return self._async_session.recovered_after_reboot
+
+    @property
+    def stop_reason(self) -> str | None:
+        """Причина запроса остановки сессии."""
+        return self._async_session.stop_reason
+
+    @property
+    def stop_requested(self) -> bool:
+        """Был ли выставлен сигнал остановки сессии."""
+        return self._async_session.stop_requested
+
+    def request_stop(self, reason: str = "manual") -> None:
+        """Запросить мягкую остановку сессии (потокобезопасно)."""
+        self._async_session.request_stop(reason=reason)
+
+    def wait_until_stopped(
+        self,
+        timeout: float | None = None,
+        *,
+        raise_on_abort: bool = False,
+    ) -> bool:
+        """Ожидать сигнала остановки/отмены синхронно без ограничения портала 30s."""
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        ev = self._async_session._sync_stop_event
+        while not ev.is_set():
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                step = min(remaining, 0.2)
+            else:
+                step = 0.2
+            if ev.wait(timeout=step):
+                break
+        if raise_on_abort:
+            self._async_session.check_abort()
+        return True
+
     def check_abort(self) -> None:
         """Выбросить ``HardwareFaultDetectedError``, если сработало правило с ``abort_on_match=True``."""
         self._async_session.check_abort()
 
     snapshot = sync_method(DiagnosticSession.snapshot)
     emit_custom_log = sync_method(DiagnosticSession.emit_custom_log)
+    archive_now = sync_method(DiagnosticSession.archive_now)
 
     def __enter__(self) -> Self:
-        self._sync_conn._run_coro(self._async_session.__aenter__())
+        enter_timeout = max(float(self._async_session._config.finalize_timeout), 60.0)
+        self._portal.call(self._async_session.__aenter__(), timeout=enter_timeout)
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        exit_timeout = max(float(self._async_session._config.finalize_timeout) + 15.0, 60.0)
         return bool(
-            self._sync_conn._run_coro(
-                self._async_session.__aexit__(exc_type, exc_val, exc_tb)
+            self._portal.call(
+                self._async_session.__aexit__(exc_type, exc_val, exc_tb),
+                timeout=exit_timeout,
             )
         )
 

@@ -287,6 +287,54 @@ class SFTPClientAdapter:
                 host=self._transport.config.host,
             ) from e
 
+    async def read_file_tail(
+        self,
+        asyncssh_mod: Any,
+        remote_path: str,
+        max_bytes: int = 65536,
+    ) -> bytes:
+        """Прочитать последние ``max_bytes`` байт удалённого файла через SFTP (seek от конца)."""
+        if max_bytes <= 0:
+            return b""
+        conn = self._require_conn(asyncssh_mod)
+        try:
+            sftp = await self._get_sftp(asyncssh_mod)
+            size = 0
+            with contextlib.suppress(asyncssh_mod.Error):
+                attrs = await sftp.stat(remote_path)
+                size = int(getattr(attrs, "size", 0) or 0)
+            offset = max(0, size - max_bytes)
+            async with sftp.open(remote_path, "rb") as f:
+                if offset > 0:
+                    await f.seek(offset)
+                    chunks: list[bytes] = []
+                    remaining = max_bytes
+                    while remaining > 0:
+                        chunk = await f.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        raw = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+                        chunks.append(raw)
+                        remaining -= len(raw)
+                    return b"".join(chunks)
+                # Виртуальные файлы (/proc, sysfs) часто возвращают size == 0
+                buf = bytearray()
+                read_limit = max(max_bytes * 4, 1024 * 1024)
+                while len(buf) < read_limit:
+                    chunk = await f.read(min(65536, read_limit - len(buf)))
+                    if not chunk:
+                        break
+                    raw = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+                    buf.extend(raw)
+                return bytes(buf[-max_bytes:])
+        except asyncssh_mod.Error as e:
+            if self._is_conn_closed(conn, e):
+                await self.close()
+            raise ConnectionError(
+                f"SFTP read_file_tail failed: {remote_path}: {e}",
+                host=self._transport.config.host,
+            ) from e
+
     async def write_file(
         self,
         asyncssh_mod: Any,

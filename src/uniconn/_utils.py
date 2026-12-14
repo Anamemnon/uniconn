@@ -225,9 +225,22 @@ class IncrementalUTF8Decoder:
         self._decoder.reset()
 
 
+def bound_stream_line(line: str, max_line_bytes: int | None) -> str:
+    """Ограничить длину строки потока в байтах UTF-8 без разрыва многобайтовых символов."""
+    if max_line_bytes is None or max_line_bytes <= 0:
+        return line
+    if len(line) * 4 <= max_line_bytes:
+        return line
+    raw = line.encode("utf-8", errors="replace")
+    if len(raw) <= max_line_bytes:
+        return line
+    return raw[:max_line_bytes].decode("utf-8", errors="ignore")
+
+
 __all__ = [
     "IncrementalUTF8Decoder",
     "await_task_gracefully",
+    "bound_stream_line",
     "compute_unified_diff",
     "has_cmd_metacharacters",
     "is_current_task_cancelling",

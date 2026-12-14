@@ -3,17 +3,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import contextlib
 import json
 import re
 import shlex
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import aclosing
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from .._logging import get_logger
+from .._logging import SecretMaskingFilter, get_logger
 from ..exceptions import UniconnError
 from .facts_models import (
     DEFAULT_DIFF_FIELDS,
@@ -41,6 +44,47 @@ _logger = get_logger("uniconn.services.facts")
 _ARTIFACT_PATH_RE = re.compile(
     r"(/[A-Za-z0-9._/-]+\.(?:tar\.xz|tar\.gz|tgz|tar\.bz2|zip|log|json|txt))"
 )
+
+
+def _mask_fact_text(value: str, *, enabled: bool) -> str:
+    """Замаскировать секреты в собранных выводах команд и файлах при ``enabled=True``."""
+    if not enabled or not value:
+        return value
+    return SecretMaskingFilter._mask_string(value)
+
+
+def _should_run_when(when: str, phase: Literal["pre", "post", "post_reboot"] | None) -> bool:
+    """Определить, должен ли источник выполняться для заданной фазы."""
+    if phase is None:
+        return True
+    if phase == "pre":
+        return when in ("pre", "both")
+    if phase == "post":
+        return when in ("post", "both")
+    return when == "post_reboot"
+
+
+def _build_spec_run_kwargs(
+    spec: Any,
+    timeout: float | None,
+    *,
+    include_env_cwd: bool = True,
+) -> dict[str, Any]:
+    """Собрать только ненулевые аргументы запуска для ``conn.run``."""
+    kw: dict[str, Any] = {"timeout": timeout, "raise_on_error": False}
+    if getattr(spec, "sudo", False):
+        kw["sudo"] = True
+    sudo_user = getattr(spec, "sudo_user", None)
+    if sudo_user is not None:
+        kw["sudo_user"] = sudo_user
+    if include_env_cwd:
+        env = getattr(spec, "env", None)
+        if env is not None:
+            kw["env"] = dict(env)
+        cwd = getattr(spec, "cwd", None)
+        if cwd is not None:
+            kw["cwd"] = cwd
+    return kw
 
 
 def _collect_windows_local_facts(default_host: str) -> HostFacts:
@@ -97,13 +141,15 @@ class ExternalToolRunner:
 
         binary = tool.resolved_binary()
         if binary:
+            probe_kw: dict[str, Any] = {"raise_on_error": False}
+            if tool.sudo:
+                probe_kw["sudo"] = True
+                if tool.sudo_user is not None:
+                    probe_kw["sudo_user"] = tool.sudo_user
             if _is_windows_remote_connection(self._conn):
                 ps_bin = "'" + binary.replace("'", "''") + "'"
                 probe = f"if (Get-Command {ps_bin} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
-                chk = await self._conn.run(
-                    probe,
-                    raise_on_error=False,
-                )
+                chk = await self._conn.run(probe, **probe_kw)
                 found = chk.ok
             elif (
                 self._conn.config.transport == "local"
@@ -116,10 +162,7 @@ class ExternalToolRunner:
                 found = binary.lower() in win_builtins or shutil.which(binary) is not None
             else:
                 probe = f"command -v {shlex.quote(binary)} >/dev/null 2>&1"
-                chk = await self._conn.run(
-                    probe,
-                    raise_on_error=False,
-                )
+                chk = await self._conn.run(probe, **probe_kw)
                 found = chk.ok
             if not found:
                 return {
@@ -131,12 +174,11 @@ class ExternalToolRunner:
         eff_timeout = tool.timeout if tool.timeout is not None else default_timeout
         res = await self._conn.run(
             tool.command,
-            timeout=eff_timeout,
-            raise_on_error=False,
+            **_build_spec_run_kwargs(tool, eff_timeout),
         )
 
         if tool.output_mode == "json":
-            raw = res.stdout.strip()
+            raw = _mask_fact_text(res.stdout.strip(), enabled=tool.mask_secrets)
             if raw:
                 try:
                     return json.loads(raw)
@@ -146,7 +188,7 @@ class ExternalToolRunner:
                 "ok": res.ok,
                 "exit_code": res.exit_code,
                 "raw": raw,
-                "stderr": res.stderr.strip(),
+                "stderr": _mask_fact_text(res.stderr.strip(), enabled=tool.mask_secrets),
             }
 
         if tool.output_mode == "artifact":
@@ -205,11 +247,12 @@ class ExternalToolRunner:
             }
 
         if res.ok:
-            return res.stdout.strip()
+            return _mask_fact_text(res.stdout.strip(), enabled=tool.mask_secrets)
+        err_txt = _mask_fact_text(res.stderr.strip() or res.stdout.strip(), enabled=tool.mask_secrets)
         return {
             "ok": False,
             "exit_code": res.exit_code,
-            "error": res.stderr.strip() or res.stdout.strip(),
+            "error": err_txt,
         }
 
 
@@ -331,6 +374,9 @@ class FactCollector:
         spec: FactSpec | Mapping[str, Any] | str | Path | None = None,
         artifact_dir: str | Path | None = None,
         ttl: float | None = None,
+        phase: Literal["pre", "post", "post_reboot"] | None = None,
+        mask_secrets: bool = True,
+        static_file_writer: Callable[..., Any] | None = None,
     ) -> HostFacts:
         """Собрать системные факты (базовые + декларативные источники ``FactSpec``)."""
         resolved_spec = FactSpec.coerce(spec)
@@ -442,6 +488,9 @@ class FactCollector:
                 resolved_spec,
                 default_timeout=timeout,
                 artifact_dir=artifact_dir,
+                phase=phase,
+                mask_secrets=mask_secrets,
+                static_file_writer=static_file_writer,
             )
 
         if include_builtin:
@@ -564,31 +613,152 @@ class FactCollector:
                 return json.loads(raw)
         return raw
 
+    def _has_overridden_read_file(self) -> bool:
+        """Проверить, переопределён ли ``conn.files.read_file`` (например, моком в тестах)."""
+        from .files import FileOperationsService
+
+        files_svc = getattr(self._conn, "files", None)
+        if files_svc is None:
+            return False
+        read_fn = getattr(files_svc, "read_file", None)
+        if read_fn is None:
+            return False
+        return getattr(read_fn, "__func__", None) is not FileOperationsService.read_file
+
+    def _supports_native_streaming_read(self) -> bool:
+        """Проверить поддержку потокового чтения чанков транспортом (не ReplayTransport)."""
+        tr = getattr(self._conn, "transport", None)
+        if tr is None or type(tr).__name__ == "ReplayTransport":
+            return False
+        return callable(getattr(tr, "iter_file_chunks", None))
+
+    async def _read_file_via_transport(
+        self,
+        file_spec: FileSourceSpec,
+        max_bytes: int | None,
+    ) -> str | None:
+        """Попытаться прочитать источник через SFTP/Local транспорт, вернув ``None`` при необходимости fallback."""
+        if file_spec.sudo:
+            return None
+        mode = file_spec.read_from
+        tr = getattr(self._conn, "transport", None)
+        overridden = self._has_overridden_read_file()
+
+        if (
+            mode == "tail"
+            and max_bytes is not None
+            and tr is not None
+            and type(tr).__name__ != "ReplayTransport"
+            and callable(getattr(tr, "read_file_tail", None))
+            and not overridden
+        ):
+            try:
+                resolved = self._conn.context.resolve_path(file_spec.path)
+                raw_tail = await tr.read_file_tail(resolved, max_bytes=max_bytes)
+                return bytes(raw_tail).decode("utf-8", errors="replace").strip()
+            except (OSError, UniconnError, NotImplementedError, UnicodeDecodeError) as exc:
+                _logger.debug("read_file_tail fallback for fact source %s: %s", file_spec.path, exc)
+
+        if mode in ("head", "full") and not overridden and self._supports_native_streaming_read():
+            try:
+                resolved = self._conn.context.resolve_path(file_spec.path)
+                chunk_sz = min(65536, max(1, max_bytes)) if max_bytes is not None else 65536
+                buf = bytearray()
+                stream_iter = tr.iter_file_chunks(resolved, chunk_size=chunk_sz)  # type: ignore[union-attr]
+                async with aclosing(stream_iter):
+                    async for chunk in stream_iter:
+                        buf.extend(chunk)
+                        if max_bytes is not None and len(buf) >= max_bytes:
+                            del buf[max_bytes:]
+                            break
+                return bytes(buf).decode("utf-8", errors="replace").strip()
+            except (OSError, UniconnError, NotImplementedError, UnicodeDecodeError) as exc:
+                _logger.debug("iter_file_chunks fallback for fact source %s: %s", file_spec.path, exc)
+
+        try:
+            content = await self._conn.files.read_file(file_spec.path, encoding="utf-8")
+            raw_str = (
+                content.decode("utf-8", errors="replace")
+                if isinstance(content, bytes)
+                else (content if isinstance(content, str) else "")
+            )
+            if max_bytes is not None:
+                if mode == "tail":
+                    return raw_str[-max_bytes:].strip() if max_bytes > 0 else ""
+                if mode == "head":
+                    return raw_str[:max_bytes].strip()
+            return raw_str.strip()
+        except (OSError, UniconnError, UnicodeDecodeError) as exc:
+            _logger.debug("files.read_file fallback for fact source %s: %s", file_spec.path, exc)
+            return None
+
+    async def _read_file_via_shell(
+        self,
+        file_spec: FileSourceSpec,
+        max_bytes: int | None,
+        eff_timeout: float | None,
+    ) -> str:
+        """Прочитать файл через Windows PowerShell или POSIX ``head``/``tail``/``cat``."""
+        mode = file_spec.read_from
+        run_kw = _build_spec_run_kwargs(file_spec, eff_timeout, include_env_cwd=False)
+        try:
+            if _is_windows_remote_connection(self._conn):
+                ps_path = "'" + file_spec.path.replace("'", "''") + "'"
+                limit_bytes = 65536 if max_bytes is None else max_bytes
+                if mode == "tail":
+                    ps_cmd = (
+                        f"$fs = [System.IO.File]::OpenRead({ps_path}); try {{ "
+                        f"$n = {limit_bytes}; "
+                        "if ($fs.Length -gt $n) { $null = $fs.Seek(-$n, [System.IO.SeekOrigin]::End) }; "
+                        "$sz = [int][Math]::Min($n, $fs.Length); $buf = New-Object byte[] $sz; "
+                        "$r = $fs.Read($buf, 0, $sz); [Convert]::ToBase64String($buf, 0, $r) "
+                        "} finally { $fs.Dispose() }"
+                    )
+                elif mode == "head" and max_bytes is not None:
+                    ps_cmd = (
+                        f"$fs = [System.IO.File]::OpenRead({ps_path}); try {{ "
+                        f"$sz = [int][Math]::Min({max_bytes}, $fs.Length); $buf = New-Object byte[] $sz; "
+                        "$r = $fs.Read($buf, 0, $sz); [Convert]::ToBase64String($buf, 0, $r) "
+                        "} finally { $fs.Dispose() }"
+                    )
+                else:
+                    ps_cmd = f"[Convert]::ToBase64String([System.IO.File]::ReadAllBytes({ps_path}))"
+                enc = base64.b64encode(ps_cmd.encode("utf-16-le")).decode("ascii")
+                res = await self._conn.run(
+                    f"powershell -NoProfile -NonInteractive -EncodedCommand {enc}",
+                    **run_kw,
+                )
+                if res.ok and res.stdout.strip():
+                    with contextlib.suppress(ValueError):
+                        return base64.b64decode(res.stdout.strip()).decode("utf-8", errors="replace").strip()
+                return ""
+
+            q_path = shlex.quote(file_spec.path)
+            if mode == "tail":
+                n_bytes = 65536 if max_bytes is None else max_bytes
+                cmd = f"tail -c {n_bytes} {q_path} 2>/dev/null || true"
+            elif mode == "head" and max_bytes is not None:
+                cmd = f"head -c {max_bytes} {q_path} 2>/dev/null || true"
+            else:
+                cmd = f"cat {q_path} 2>/dev/null || true"
+            res = await self._conn.run(cmd, **run_kw)
+            return res.stdout.strip()
+        except (OSError, UniconnError) as exc:
+            _logger.debug("shell fallback failed for fact source %s: %s", file_spec.path, exc)
+            return ""
+
     async def _read_file_source(
         self,
         file_spec: FileSourceSpec,
         default_timeout: float | None = None,
     ) -> str:
-        """Прочитать содержимое файла с ограничением по байтам и безопасным fallback."""
-        max_bytes = int(file_spec.max_bytes)
-        try:
-            content = await self._conn.files.read_file(file_spec.path, encoding="utf-8")
-            if isinstance(content, str):
-                return content[:max_bytes].strip()
-            if isinstance(content, bytes):
-                return content[:max_bytes].decode("utf-8", errors="replace").strip()
-        except (OSError, UniconnError, UnicodeDecodeError) as exc:
-            _logger.debug("files.read_file fallback for fact source %s: %s", file_spec.path, exc)
-
-        # Fallback через shell-команду head -c (для совместимости с моками или хостами без SFTP)
-        try:
-            q_path = shlex.quote(file_spec.path)
-            cmd = f"head -c {max_bytes} {q_path} 2>/dev/null || true"
-            res = await self._conn.run(cmd, timeout=default_timeout, raise_on_error=False)
-            return res.stdout.strip()
-        except (OSError, UniconnError) as exc:
-            _logger.debug("head fallback failed for fact source %s: %s", file_spec.path, exc)
-            return ""
+        """Прочитать содержимое файла с ограничением по байтам (head/tail/full) и безопасным fallback."""
+        max_bytes = None if file_spec.max_bytes is None else max(0, int(file_spec.max_bytes))
+        eff_timeout = file_spec.timeout if file_spec.timeout is not None else default_timeout
+        native = await self._read_file_via_transport(file_spec, max_bytes)
+        if native is not None:
+            return native
+        return await self._read_file_via_shell(file_spec, max_bytes, eff_timeout)
 
     async def _collect_spec_sources(
         self,
@@ -596,27 +766,135 @@ class FactCollector:
         spec: FactSpec,
         default_timeout: float | None = None,
         artifact_dir: str | Path | None = None,
+        *,
+        phase: Literal["pre", "post", "post_reboot"] | None = None,
+        mask_secrets: bool = True,
+        static_file_writer: Callable[..., Any] | None = None,
     ) -> None:
         """Собрать пользовательские команды, файлы и внешние утилиты по ``FactSpec``."""
-        for cmd_spec in spec.commands:
+        tr = getattr(self._conn, "transport", None)
+        is_replay = type(tr).__name__ == "ReplayTransport"
+        concurrency = 1 if is_replay else max(1, int(getattr(spec, "max_concurrency", 1)))
+        sem = asyncio.Semaphore(concurrency) if concurrency > 1 else None
+
+        async def _store_spec_output(
+            item_spec: CustomCommandSpec | FileSourceSpec,
+            raw_text: str,
+            meta: dict[str, Any],
+            kind: str,
+        ) -> None:
+            facts.command_meta[item_spec.name] = meta
+            if (
+                ((not item_spec.compare_in_diff) or item_spec.save_as == "file")
+                and item_spec.name not in facts.excluded_diff_keys
+            ):
+                facts.excluded_diff_keys.append(item_spec.name)
+
+            store_in_custom = item_spec.save_as in ("fact", "both") or (
+                item_spec.save_as == "file" and static_file_writer is None and artifact_dir is None
+            )
+            if store_in_custom:
+                facts.custom[item_spec.name] = self._parse_custom_value(
+                    raw_text.strip(), item_spec.parse_json
+                )
+            if item_spec.save_as not in ("file", "both"):
+                return
+            payload = raw_text if (not raw_text or raw_text.endswith("\n")) else f"{raw_text}\n"
+            if static_file_writer is not None:
+                res_path = static_file_writer(
+                    name=item_spec.name,
+                    text=payload,
+                    filename=item_spec.filename,
+                    meta=meta,
+                    kind=kind,
+                    uri=item_spec.uri,
+                )
+                resolved = (
+                    await res_path
+                    if asyncio.iscoroutine(res_path) or isinstance(res_path, Awaitable)
+                    else res_path
+                )
+                if resolved is not None:
+                    meta["saved_path"] = str(resolved)
+            elif artifact_dir is not None:
+                dest_dir = Path(artifact_dir)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                safe_name = Path(item_spec.filename or f"{item_spec.name}.log").name
+                dest_file = dest_dir / safe_name
+                dest_file.write_text(payload, encoding="utf-8")
+                meta["saved_path"] = str(dest_file)
+
+        async def _collect_cmd(cmd_spec: CustomCommandSpec) -> None:
             eff_timeout = cmd_spec.timeout if cmd_spec.timeout is not None else default_timeout
+            t0 = time.monotonic()
             res = await self._conn.run(
                 cmd_spec.command,
-                timeout=eff_timeout,
-                raise_on_error=False,
+                **_build_spec_run_kwargs(cmd_spec, eff_timeout),
             )
-            facts.custom[cmd_spec.name] = self._parse_custom_value(res.stdout.strip(), cmd_spec.parse_json)
+            dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            do_mask = bool(mask_secrets and cmd_spec.mask_secrets)
+            stdout_masked = _mask_fact_text(res.stdout, enabled=do_mask)
+            stderr_masked = _mask_fact_text(res.stderr, enabled=do_mask)
 
-        for file_spec in spec.files:
+            if cmd_spec.merge_stderr and stderr_masked:
+                sep = "" if (not stdout_masked or stdout_masked.endswith("\n")) else "\n"
+                combined = f"{stdout_masked}{sep}{stderr_masked}" if stdout_masked else stderr_masked
+            else:
+                combined = stdout_masked
+
+            meta: dict[str, Any] = {
+                "ok": bool(res.ok),
+                "exit_code": int(res.exit_code),
+                "duration_ms": dur_ms,
+                "stderr": stderr_masked.strip(),
+                "when": cmd_spec.when,
+                "save_as": cmd_spec.save_as,
+            }
+            await _store_spec_output(cmd_spec, combined, meta, "command")
+
+        async def _collect_file(file_spec: FileSourceSpec) -> None:
             raw_file = await self._read_file_source(file_spec, default_timeout=default_timeout)
-            facts.custom[file_spec.name] = self._parse_custom_value(raw_file, file_spec.parse_json)
+            do_mask = bool(mask_secrets and file_spec.mask_secrets)
+            masked_file = _mask_fact_text(raw_file, enabled=do_mask)
+            meta: dict[str, Any] = {
+                "ok": bool(masked_file),
+                "path": file_spec.path,
+                "read_from": file_spec.read_from,
+                "when": file_spec.when,
+                "save_as": file_spec.save_as,
+            }
+            await _store_spec_output(file_spec, masked_file, meta, "file")
 
-        for tool_spec in spec.tools:
+        async def _collect_tool(tool_spec: ExternalToolSpec) -> None:
             facts.tools[tool_spec.name] = await self._tool_runner.run_tool(
                 tool_spec,
                 default_timeout=default_timeout,
                 artifact_dir=artifact_dir,
             )
+
+        async def _with_sem(coro: Awaitable[None]) -> None:
+            if sem is None:
+                await coro
+            else:
+                async with sem:
+                    await coro
+
+        tasks: list[Awaitable[None]] = []
+        for cmd_spec in spec.commands:
+            if _should_run_when(cmd_spec.when, phase):
+                tasks.append(_with_sem(_collect_cmd(cmd_spec)))
+        for file_spec in spec.files:
+            if _should_run_when(file_spec.when, phase):
+                tasks.append(_with_sem(_collect_file(file_spec)))
+        for tool_spec in spec.tools:
+            if _should_run_when(tool_spec.when, phase):
+                tasks.append(_with_sem(_collect_tool(tool_spec)))
+
+        if concurrency > 1 and len(tasks) > 1:
+            await asyncio.gather(*tasks)
+        else:
+            for task_coro in tasks:
+                await task_coro
 
 
 __all__ = [

@@ -200,7 +200,29 @@
        report = await pool.run_flow(flow, vars={"version": "2.4.0", "port": 9000})
        report.raise_for_status()
 
-6. Сетевая автоматизация (NETCONF, RESTCONF, gNMI), виртуализация, Windows и железо
+6. Диагностика серверов, статические и рантайм-логи (``diagnostic_session``)
+----------------------------------------------------------------------------
+
+Комбинируйте разовый сбор пользовательских логов и фактов (``static_logs``: ``dmesg``, ``ipmitool fru``, ``dmidecode``), непрерывный стриминг/опрос до сигнала отмены (``SIGINT``/``SIGTERM``), зеркалирование в реальном времени на резервный сервер и итоговую упаковку (``tar.gz``, ``zip``, ``7z`` через ``uniconn[archive]``):
+
+.. code-block:: python
+
+   async with conn.diagnostic_session(
+       static_logs={
+           "fru": {"command": "ipmitool fru", "sudo": True},
+           "dmidecode_t7": {"command": "dmidecode -t 7", "filename": "%Y-%m-%d %H-%M-%S_dmidecode_t7.log"},
+       },
+       streams=["dmesg -w", "journalctl -f"],
+       watch_rules=["kernel_panic", "hardware_errors"],
+       local_dir="./diagnostics",
+       forward_to="ssh://ops@backup-01",
+       archive_format="tar.gz",
+       handle_signals=True,
+   ) as diag:
+       await conn.run("stress-ng --cpu 8 --timeout 60s")
+       diag.check_abort()
+
+7. Сетевая автоматизация (NETCONF, RESTCONF, gNMI), виртуализация, Windows и железо
 -------------------------------------------------------------------------------------
 
 Для кроссплатформенного управления сетевыми устройствами (YANG / SSE / HTTP/2 gRPC), Windows-узлами (``winrm://``), гостевыми агентами QEMU (``qga://`` TCP/Named Pipe), контроллерами BMC (``redfish://``, ``ipmi://``) и последовательными портами (``serial://``, ``uart://``) изучите подробный обзор :doc:`transports` и готовые скрипты в разделе :doc:`examples`:

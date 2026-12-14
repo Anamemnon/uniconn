@@ -155,6 +155,7 @@ Or pick only what you need:
 | **Telemetry** | `uv add "uniconn[otel]"` | OpenTelemetry distributed tracing hooks |
 | **Security** | `uv add "uniconn[security]"` | Tree-sitter Bash AST parsing for Policy-as-Code (`tree-sitter`, `tree-sitter-bash`) |
 | **MCP HTTP** | `uv add "uniconn[mcp-http]"` | HTTP/SSE MCP server transport with JWT auth (`starlette`, `uvicorn`, `pyjwt`, `cryptography`) |
+| **Archive (7z)** | `uv add "uniconn[archive]"` | 7z archive support for `DiagnosticSession` (`py7zr`) |
 
 ---
 

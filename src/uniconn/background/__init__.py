@@ -31,12 +31,19 @@ from ._diagnostic import (
     DiagnosticSession,
     StreamSourceSpec,
 )
+from ._fleet_diagnostic import (
+    FleetDiagnosticResult,
+    FleetDiagnosticSession,
+    SyncFleetDiagnosticSession,
+)
 from ._log_collector import BackgroundLogCollector
 from ._log_pipeline import (
+    ARCHIVE_EXTENSIONS,
     BUILTIN_WATCH_RULES,
     HARDWARE_ERROR_RULES,
     KERNEL_PANIC_RULES,
     TELECOM_BS_RULES,
+    ArchiveFormat,
     ArchiveHandler,
     DirectStreamCollector,
     ForwardHandler,
@@ -46,6 +53,7 @@ from ._log_pipeline import (
     LogWatchRule,
     NullHandler,
     PatternTriggerHandler,
+    PollCollector,
     StreamHandler,
     TimelineHandler,
     resolve_watch_rules,
@@ -61,10 +69,12 @@ from ._pool import BackgroundPool
 from ._session import BackgroundSession
 
 __all__ = [
+    "ARCHIVE_EXTENSIONS",
     "BUILTIN_WATCH_RULES",
     "HARDWARE_ERROR_RULES",
     "KERNEL_PANIC_RULES",
     "TELECOM_BS_RULES",
+    "ArchiveFormat",
     "ArchiveHandler",
     "BackgroundBackendError",
     "BackgroundBackendStrategy",
@@ -82,6 +92,8 @@ __all__ = [
     "DiagnosticResult",
     "DiagnosticSession",
     "DirectStreamCollector",
+    "FleetDiagnosticResult",
+    "FleetDiagnosticSession",
     "ForwardHandler",
     "HardwareFaultDetectedError",
     "LocalFileHandler",
@@ -95,11 +107,13 @@ __all__ = [
     "NohupBackend",
     "NullHandler",
     "PatternTriggerHandler",
+    "PollCollector",
     "ScreenBackend",
     "StallEvent",
     "StatusEvent",
     "StreamHandler",
     "StreamSourceSpec",
+    "SyncFleetDiagnosticSession",
     "TimelineHandler",
     "TmuxBackend",
     "WindowsJobBackend",

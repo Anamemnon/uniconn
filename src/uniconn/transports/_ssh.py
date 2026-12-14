@@ -19,6 +19,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+from .._utils import bound_stream_line
 from ..config.models import ConnectionConfig
 from ..exceptions import (
     AuthenticationError,
@@ -535,54 +536,87 @@ class SSHTransport(BaseTransport):
         env = kwargs.get("env")
         cwd = kwargs.get("cwd")
         input_data = kwargs.get("input")
+        merge_stderr = bool(kwargs.get("merge_stderr", False))
+        pty = bool(kwargs.get("pty", False))
+        raw_max_line = kwargs.get("max_line_bytes")
+        max_line_bytes = int(raw_max_line) if isinstance(raw_max_line, (int, float)) and raw_max_line > 0 else None
+
         effective_cmd = self._wrap_cwd(command, cwd)
+        proc_kwargs: dict[str, Any] = {"env": env}
+        if merge_stderr:
+            stderr_stdout = getattr(asyncssh, "STDOUT", None)
+            if stderr_stdout is not None:
+                proc_kwargs["stderr"] = stderr_stdout
+        if pty:
+            proc_kwargs["term_type"] = str(kwargs.get("term_type") or "xterm")
+            if input_data is not None:
+                pty_echo = getattr(asyncssh, "PTY_ECHO", None)
+                if pty_echo is not None:
+                    proc_kwargs["term_modes"] = {pty_echo: 0}
+
         deadline = (time.monotonic() + timeout) if timeout is not None else None
+        eof_reached = False
+        terminated = False
+
+        def _terminate_once(target_proc: Any) -> None:
+            nonlocal terminated
+            if terminated:
+                return
+            terminated = True
+            terminate_fn = getattr(target_proc, "terminate", None)
+            if callable(terminate_fn):
+                with contextlib.suppress(Exception):
+                    terminate_fn()
+
         try:
-            async with self._conn.create_process(effective_cmd, env=env) as proc:
-                if input_data is not None and getattr(proc, "stdin", None) is not None:
-                    proc.stdin.write(self._coerce_text_input(input_data))
-                    drain_fn = getattr(proc.stdin, "drain", None)
-                    if callable(drain_fn):
-                        res_drain = drain_fn()
-                        if inspect.isawaitable(res_drain):
-                            await res_drain
-                    write_eof = getattr(proc.stdin, "write_eof", None)
-                    if callable(write_eof):
-                        write_eof()
-                if deadline is None:
-                    async for line in proc.stdout:
-                        yield line.rstrip()
-                    return
-                stdout_iter = aiter(proc.stdout)
+            async with self._conn.create_process(effective_cmd, **proc_kwargs) as proc:
                 try:
-                    while True:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise builtins.TimeoutError
-                        try:
-                            line = await asyncio.wait_for(
-                                anext(stdout_iter),
-                                timeout=remaining,
-                            )
-                        except StopAsyncIteration:
-                            break
-                        yield line.rstrip()
-                except builtins.TimeoutError as exc:
-                    aclose_fn = getattr(stdout_iter, "aclose", None)
-                    if callable(aclose_fn):
-                        with contextlib.suppress(Exception):
-                            res_close = aclose_fn()
-                            if inspect.isawaitable(res_close):
-                                await res_close
-                    terminate_fn = getattr(proc, "terminate", None)
-                    if callable(terminate_fn):
-                        with contextlib.suppress(Exception):
-                            terminate_fn()
-                    raise TimeoutError(
-                        f"SSH stream timed out after {timeout}s",
-                        command=command,
-                        host=self.config.host,
-                    ) from exc
+                    if input_data is not None and getattr(proc, "stdin", None) is not None:
+                        proc.stdin.write(self._coerce_text_input(input_data))
+                        drain_fn = getattr(proc.stdin, "drain", None)
+                        if callable(drain_fn):
+                            res_drain = drain_fn()
+                            if inspect.isawaitable(res_drain):
+                                await res_drain
+                        write_eof = getattr(proc.stdin, "write_eof", None)
+                        if callable(write_eof):
+                            write_eof()
+                    if deadline is None:
+                        async for line in proc.stdout:
+                            yield bound_stream_line(line.rstrip(), max_line_bytes)
+                        eof_reached = True
+                        return
+                    stdout_iter = aiter(proc.stdout)
+                    try:
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise builtins.TimeoutError
+                            try:
+                                line = await asyncio.wait_for(
+                                    anext(stdout_iter),
+                                    timeout=remaining,
+                                )
+                            except StopAsyncIteration:
+                                eof_reached = True
+                                break
+                            yield bound_stream_line(line.rstrip(), max_line_bytes)
+                    except builtins.TimeoutError as exc:
+                        aclose_fn = getattr(stdout_iter, "aclose", None)
+                        if callable(aclose_fn):
+                            with contextlib.suppress(Exception):
+                                res_close = aclose_fn()
+                                if inspect.isawaitable(res_close):
+                                    await res_close
+                        _terminate_once(proc)
+                        raise TimeoutError(
+                            f"SSH stream timed out after {timeout}s",
+                            command=command,
+                            host=self.config.host,
+                        ) from exc
+                finally:
+                    if not eof_reached and not terminated:
+                        _terminate_once(proc)
         except Exception as exc:
             wrapped = self._maybe_wrap_asyncssh_error(
                 exc,
@@ -643,6 +677,10 @@ class SSHTransport(BaseTransport):
             asyncssh, remote_path, chunk_size=chunk_size
         ):
             yield chunk
+
+    async def read_file_tail(self, remote_path: str, max_bytes: int = 65536) -> bytes:
+        """Прочитать последние ``max_bytes`` байт удалённого файла через SFTP."""
+        return await self._sftp.read_file_tail(asyncssh, remote_path, max_bytes=max_bytes)
 
     async def write_file(
         self,

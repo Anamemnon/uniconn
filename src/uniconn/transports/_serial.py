@@ -32,6 +32,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+from .._utils import bound_stream_line
 from ..exceptions import (
     ConfigurationError,
     ConnectionError,
@@ -713,6 +714,8 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
         )
         line_ending = kwargs.get("line_ending", "\n")
         encoding = kwargs.get("encoding", self.config.options.get("encoding", "utf-8"))
+        raw_max_line = kwargs.get("max_line_bytes")
+        max_line_bytes = int(raw_max_line) if isinstance(raw_max_line, (int, float)) and raw_max_line > 0 else None
 
         if command is not None:
             full_command = command + line_ending
@@ -728,17 +731,20 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
                 chunk = await self._read_chunk(4096, cmd_timeout)
                 if not chunk:
                     if buffer:
-                        yield buffer.rstrip("\r\n")
+                        yield bound_stream_line(buffer.rstrip("\r\n"), max_line_bytes)
                     break
 
                 buffer += chunk.decode(encoding, errors="replace")
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
-                    yield line.rstrip("\r\n")
+                    yield bound_stream_line(line.rstrip("\r\n"), max_line_bytes)
+                if max_line_bytes is not None and len(buffer.encode("utf-8", errors="replace")) >= max_line_bytes:
+                    yield bound_stream_line(buffer.rstrip("\r\n"), max_line_bytes)
+                    buffer = ""
 
             except TimeoutError:
                 if buffer:
-                    yield buffer.rstrip("\r\n")
+                    yield bound_stream_line(buffer.rstrip("\r\n"), max_line_bytes)
                     buffer = ""
                 break
             except Exception as e:

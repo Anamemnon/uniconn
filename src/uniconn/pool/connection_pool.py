@@ -35,6 +35,9 @@ from ..services.facts_models import FactsDiffReport, FactSpec, diff_facts
 from .stream_mux import PoolStreamMultiplexer
 
 if TYPE_CHECKING:
+    from ..background._diagnostic import DiagnosticConfig, StreamSourceSpec
+    from ..background._fleet_diagnostic import FleetDiagnosticSession
+    from ..background._log_pipeline import LogWatchRule, MatchCallback, StallCallback
     from ..sync.pool import SyncConnectionPool
     from ._files_service import PoolFileOperationsService
     from ._net_service import PoolNetworkOperationsService
@@ -1112,6 +1115,65 @@ class ConnectionPool:
             expected_plan=expected_plan,
             strict_plan=strict_plan,
             rollback_on_failure=rollback_on_failure,
+        )
+
+    def diagnostic_session(
+        self,
+        config: DiagnosticConfig | Mapping[str, Any] | str | Path | None = None,
+        *,
+        spec: FactSpec | Mapping[str, Any] | str | Path | None = None,
+        static_logs: FactSpec | Sequence[Any] | Mapping[str, Any] | None = None,
+        streams: Sequence[StreamSourceSpec | Mapping[str, Any] | str] | None = None,
+        watch_rules: Sequence[LogWatchRule | Mapping[str, Any] | str]
+        | Mapping[str, Any]
+        | str
+        | None = None,
+        on_match: MatchCallback | None = None,
+        on_stall: StallCallback | None = None,
+        enable_timeline: bool | None = None,
+        local_dir: str | Path | None = None,
+        archive_path: str | Path | None = None,
+        archive_format: Literal[
+            "tar", "tar.gz", "tgz", "tar.bz2", "tar.xz", "zip", "7z", "none"
+        ]
+        | None = None,
+        forward_to: Connection | str | None = None,
+        forward_remote_dir: str | None = None,
+        fsync_realtime: bool | None = None,
+        gather_pre_facts: bool | None = None,
+        gather_post_facts: bool | None = None,
+        handle_signals: bool | None = None,
+        stop_event: asyncio.Event | None = None,
+        finalize_timeout: float | None = None,
+        fail_fast: bool = False,
+        max_concurrent_setup: int | None = None,
+    ) -> FleetDiagnosticSession:
+        """Открыть комплексную групповую диагностику ``FleetDiagnosticSession`` для всех хостов пула."""
+        from ..background._fleet_diagnostic import FleetDiagnosticSession
+
+        return FleetDiagnosticSession(
+            self,
+            config=config,
+            spec=spec,
+            static_logs=static_logs,
+            streams=streams,
+            watch_rules=watch_rules,
+            on_match=on_match,
+            on_stall=on_stall,
+            enable_timeline=enable_timeline,
+            local_dir=local_dir,
+            archive_path=archive_path,
+            archive_format=archive_format,
+            forward_to=forward_to,
+            forward_remote_dir=forward_remote_dir,
+            fsync_realtime=fsync_realtime,
+            gather_pre_facts=gather_pre_facts,
+            gather_post_facts=gather_post_facts,
+            handle_signals=handle_signals,
+            stop_event=stop_event,
+            finalize_timeout=finalize_timeout,
+            fail_fast=fail_fast,
+            max_concurrent_setup=max_concurrent_setup,
         )
 
     def to_sync(self) -> SyncConnectionPool:

@@ -155,6 +155,7 @@ uv add "uniconn[all]"
 | **Telemetry** | `uv add "uniconn[otel]"` | Трассировка OpenTelemetry |
 | **Security** | `uv add "uniconn[security]"` | AST-разбор Bash для Policy-as-Code (`tree-sitter`, `tree-sitter-bash`) |
 | **MCP HTTP** | `uv add "uniconn[mcp-http]"` | HTTP/SSE транспорт MCP-сервера и JWT-авторизация (`starlette`, `uvicorn`, `pyjwt`, `cryptography`) |
+| **Архивы (7z)** | `uv add "uniconn[archive]"` | Поддержка 7z-архивов для `DiagnosticSession` (`py7zr`) |
 
 ---
 

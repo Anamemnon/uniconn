@@ -297,9 +297,16 @@ Stream ``dmesg`` and ``journalctl`` in the background while running workloads, a
 .. code-block:: python
 
    async with conn.diagnostic_session(
+       static_logs={
+           "fru": {"command": "ipmitool fru", "sudo": True},
+           "dmidecode_t7": {"command": "dmidecode -t 7", "filename": "%Y-%m-%d %H-%M-%S_dmidecode_t7.log"},
+       },
        streams=["dmesg -w", "journalctl -f"],
        watch_rules=["kernel_panic", "hardware_errors"],
        local_dir="./diagnostics",
+       forward_to="ssh://ops@backup-01",
+       archive_format="tar.gz",  # Also supports zip, 7z (via uniconn[archive]), tar.bz2, tar.xz
+       handle_signals=True,
    ) as diag:
        await conn.run("stress-ng --cpu 8 --timeout 60s")
        diag.check_abort()  # Raises HardwareFaultDetectedError if any critical watch rule matched

@@ -19,7 +19,7 @@ from ..exceptions import ConfigurationError
 
 
 class CustomCommandSpec(BaseModel):
-    """Спецификация пользовательской команды для сбора фактов."""
+    """Спецификация пользовательской команды для сбора фактов и статических логов."""
 
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -27,17 +27,38 @@ class CustomCommandSpec(BaseModel):
     command: str
     parse_json: bool = False
     timeout: float | None = None
+    sudo: bool = False
+    sudo_user: str | None = None
+    env: dict[str, str] | None = None
+    cwd: str | None = None
+    merge_stderr: bool = False
+    when: Literal["pre", "post", "both", "post_reboot"] = "pre"
+    save_as: Literal["fact", "file", "both"] = "fact"
+    filename: str | None = None
+    uri: str | None = None
+    compare_in_diff: bool = True
+    mask_secrets: bool = True
 
 
 class FileSourceSpec(BaseModel):
-    """Спецификация системного или конфигурационного файла для сбора фактов."""
+    """Спецификация системного, лог- или конфигурационного файла для сбора фактов."""
 
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     name: str
     path: str
-    max_bytes: int = 65536
+    max_bytes: int | None = 65536
+    read_from: Literal["head", "tail", "full"] = "head"
     parse_json: bool = False
+    sudo: bool = False
+    sudo_user: str | None = None
+    timeout: float | None = None
+    when: Literal["pre", "post", "both", "post_reboot"] = "pre"
+    save_as: Literal["fact", "file", "both"] = "fact"
+    filename: str | None = None
+    uri: str | None = None
+    compare_in_diff: bool = True
+    mask_secrets: bool = True
 
 
 class ExternalToolSpec(BaseModel):
@@ -53,6 +74,13 @@ class ExternalToolSpec(BaseModel):
     local_dir: str | None = None
     cleanup_remote: bool = True
     timeout: float | None = 120.0
+    sudo: bool = False
+    sudo_user: str | None = None
+    env: dict[str, str] | None = None
+    cwd: str | None = None
+    when: Literal["pre", "post", "both", "post_reboot"] = "pre"
+    uri: str | None = None
+    mask_secrets: bool = True
 
     def resolved_binary(self) -> str:
         """Определить имя исполняемого файла для проверки наличия на хосте."""
@@ -74,6 +102,7 @@ class FactSpec(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     include_builtin: bool = True
+    max_concurrency: int = 1
     commands: list[CustomCommandSpec] = Field(default_factory=list)
     files: list[FileSourceSpec] = Field(default_factory=list)
     tools: list[ExternalToolSpec] = Field(default_factory=list)
@@ -117,6 +146,7 @@ class FactSpec(BaseModel):
 
         return cls(
             include_builtin=bool(payload.get("include_builtin", True)),
+            max_concurrency=max(1, int(payload.get("max_concurrency", 1))),
             commands=[
                 c if isinstance(c, CustomCommandSpec) else CustomCommandSpec(**c)
                 for c in cmds
@@ -210,6 +240,8 @@ class HostFacts(BaseModel):
     interfaces: list[NetworkInterface] = Field(default_factory=list)
     custom: dict[str, Any] = Field(default_factory=dict)
     tools: dict[str, Any] = Field(default_factory=dict)
+    command_meta: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    excluded_diff_keys: list[str] = Field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Сериализует системные факты в словарь JSON-совместимых типов."""
@@ -904,8 +936,13 @@ def diff_facts(
         checked = list(fields)
     else:
         checked = list(DEFAULT_DIFF_FIELDS)
+        excluded_custom: set[str] = set()
+        for hf in facts_map.values():
+            excluded_custom.update(hf.excluded_diff_keys)
         for hf in facts_map.values():
             for custom_key in hf.custom:
+                if custom_key in excluded_custom:
+                    continue
                 prefixed = f"custom.{custom_key}"
                 if prefixed not in checked:
                     checked.append(prefixed)

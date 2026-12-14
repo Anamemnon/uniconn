@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -554,6 +555,7 @@ def open_diagnostic_session(
     config: DiagnosticConfig | Mapping[str, Any] | str | Path | None = None,
     *,
     spec: FactSpec | Mapping[str, Any] | str | Path | None = None,
+    static_logs: FactSpec | Sequence[Any] | Mapping[str, Any] | None = None,
     streams: Sequence[StreamSourceSpec | Mapping[str, Any] | str] | None = None,
     watch_rules: Sequence[LogWatchRule | Mapping[str, Any] | str]
     | Mapping[str, Any]
@@ -564,12 +566,18 @@ def open_diagnostic_session(
     enable_timeline: bool | None = None,
     local_dir: str | Path | None = None,
     archive_path: str | Path | None = None,
-    archive_format: Literal["tar.gz", "zip", "none"] | None = None,
+    archive_format: Literal[
+        "tar", "tar.gz", "tgz", "tar.bz2", "tar.xz", "zip", "7z", "none"
+    ]
+    | None = None,
     forward_to: Connection | str | None = None,
     forward_remote_dir: str | None = None,
     fsync_realtime: bool | None = None,
     gather_pre_facts: bool | None = None,
     gather_post_facts: bool | None = None,
+    handle_signals: bool | None = None,
+    stop_event: asyncio.Event | None = None,
+    finalize_timeout: float | None = None,
 ) -> DiagnosticSession:
     """Открыть комплексную диагностическую сессию (слепки + фоновые потоки логов + архивация)."""
     from ..background._diagnostic import DiagnosticSession
@@ -578,6 +586,7 @@ def open_diagnostic_session(
         conn,
         config=config,
         spec=spec,
+        static_logs=static_logs,
         streams=streams,
         watch_rules=watch_rules,
         on_match=on_match,
@@ -591,6 +600,9 @@ def open_diagnostic_session(
         fsync_realtime=fsync_realtime,
         gather_pre_facts=gather_pre_facts,
         gather_post_facts=gather_post_facts,
+        handle_signals=handle_signals,
+        stop_event=stop_event,
+        finalize_timeout=finalize_timeout,
     )
 
 

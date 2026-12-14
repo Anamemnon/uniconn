@@ -306,7 +306,7 @@ class CommandPipeline:
                 await raw_rl.acquire()
             async for line in self._stream_from_transport(
                 None,
-                timeout=timeout if timeout is not None else self._conn.config.timeout,
+                timeout=timeout,
                 sensitive=sensitive,
                 cmd_label="<stream>",
                 transport_kwargs=kwargs,
@@ -339,7 +339,7 @@ class CommandPipeline:
         )
         async for line in self._stream_from_transport(
             stream_cmd,
-            timeout=req.timeout if req.timeout is not None else self._conn.config.timeout,
+            timeout=req.timeout,
             sensitive=req.sensitive,
             cmd_label=req.command,
             transport_kwargs=req.transport_kwargs,

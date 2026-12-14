@@ -16,37 +16,20 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, PrivateAttr, field_validator
 
+from .._utils import is_current_task_cancelling as _unused_check  # noqa: F401
 from ..exceptions import ConfigurationError, HardwareFaultDetectedError
+from ..parsing.base import strip_ansi
 from ._models import LogMatchEvent, StallEvent
+from ._naming import _ALLOWED_TEMPLATE_FIELDS, _SAFE_NAME_CHARS
+from ._naming import sanitize_name as _sanitize_name
 
 if TYPE_CHECKING:
     from ._log_handlers import TimelineHandler
 
 logger = logging.getLogger(__name__)
 
-# Символы, безопасные для подстановки в имя файла (без разделителей путей)
-_SAFE_NAME_CHARS = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
-)
-_ALLOWED_TEMPLATE_FIELDS = frozenset(
-    {"pool_id", "session_id", "idx", "timestamp", "host", "command"}
-)
-
 MatchCallback = Callable[[LogMatchEvent], Any]
 StallCallback = Callable[[StallEvent], Any]
-
-
-def _sanitize_name(value: str) -> str:
-    r"""Санитизировать значение для подстановки в шаблон имени файла.
-
-    Все символы вне ``[A-Za-z0-9._-]`` (в т.ч. ``/``, ``\\``, пробелы)
-    заменяются на ``_``; значение из одних точек (``""``, ``"."``, ``".."``)
-    тоже заменяется — иначе возможен выход за пределы ``local_dir``.
-    """
-    sanitized = "".join(c if c in _SAFE_NAME_CHARS else "_" for c in value)
-    if not sanitized.strip("."):
-        return "_"
-    return sanitized
 
 
 def _utc_now_iso() -> str:
@@ -79,6 +62,8 @@ class LogWatchRule(BaseModel):
     severity: Literal["info", "warning", "critical"] = "critical"
     abort_on_match: bool = False
     context_lines: int = 5
+    trigger_capture: dict[str, Any] | list[str] | str | bool = False
+    trigger_cooldown_seconds: float = 30.0
     _compiled: re.Pattern[str] = PrivateAttr()
 
     def __init__(self, **data: Any) -> None:
@@ -102,6 +87,11 @@ class LogWatchRule(BaseModel):
     @classmethod
     def _validate_context_lines(cls, value: int) -> int:
         return max(0, int(value))
+
+    @field_validator("trigger_cooldown_seconds")
+    @classmethod
+    def _validate_trigger_cooldown(cls, value: float) -> float:
+        return max(0.0, float(value))
 
     def model_post_init(self, __context: Any) -> None:
         try:
@@ -300,13 +290,19 @@ class PatternTriggerHandler(LogHandler):
         | None = None,
         *,
         on_match: MatchCallback | None = None,
+        on_abort: Callable[[LogMatchEvent], Any] | None = None,
+        on_trigger_capture: Callable[[LogWatchRule, LogMatchEvent], Any] | None = None,
         timeline: TimelineHandler | None = None,
         host: str | None = None,
+        strip_ansi_for_match: bool = True,
     ) -> None:
         self._rules = resolve_watch_rules(rules)
         self._on_match = on_match
+        self._on_abort = on_abort
+        self._on_trigger_capture = on_trigger_capture
         self._timeline = timeline
         self._host = host
+        self._strip_ansi_for_match = strip_ansi_for_match
         self._max_context = max((r.context_lines for r in self._rules), default=0)
         self._ring_buffers: dict[str, deque[str]] = {}
         self._matches: list[LogMatchEvent] = []
@@ -359,8 +355,9 @@ class PatternTriggerHandler(LogHandler):
             self._ring_buffers[session_id] = ring
 
         for clean_line in lines:
+            match_line = strip_ansi(clean_line) if self._strip_ansi_for_match else clean_line
             for rule in self._rules:
-                if rule.matches(clean_line):
+                if rule.matches(match_line):
                     ctx_before: tuple[str, ...] = ()
                     if ring is not None and rule.context_lines > 0:
                         buf_list = list(ring)
@@ -382,6 +379,15 @@ class PatternTriggerHandler(LogHandler):
                         if self._first_abort_match is None:
                             self._first_abort_match = event
                         self._abort_event.set()
+                        if self._on_abort is not None:
+                            try:
+                                abort_res = self._on_abort(event)
+                                if inspect.isawaitable(abort_res):
+                                    await abort_res
+                            except Exception as exc:
+                                logger.warning(
+                                    f"Ошибка в обработчике on_abort для {rule.name!r}: {exc}"
+                                )
 
                     if self._timeline is not None:
                         self._timeline.record_event(
@@ -395,6 +401,16 @@ class PatternTriggerHandler(LogHandler):
                                 "context_before": list(ctx_before),
                             },
                         )
+
+                    if rule.trigger_capture and self._on_trigger_capture is not None:
+                        try:
+                            cap_res = self._on_trigger_capture(rule, event)
+                            if inspect.isawaitable(cap_res):
+                                await cap_res
+                        except Exception as exc:
+                            logger.warning(
+                                f"Ошибка запуска trigger_capture для {rule.name!r}: {exc}"
+                            )
 
                     if self._on_match is not None:
                         try:

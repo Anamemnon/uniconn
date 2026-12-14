@@ -65,6 +65,21 @@ Contract Testing Cassettes & In-Process Mock Servers
    uniconn replay ./cassettes/node.yaml -- uptime
    uniconn cassette diff ./cassettes/baseline.yaml ./cassettes/candidate.yaml --fail-on-diff
 
+Server Diagnostics & Continuous Log Collection (``uniconn diag``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block:: bash
+
+   # Collect user-defined static commands/files + live streams until Ctrl+C (or --duration),
+   # forward logs to a backup server in real time, and package into tar.gz / zip / 7z
+   uniconn diag "ssh://root@node-01" \
+       --cmd "fru=ipmitool fru" \
+       --cmd "dmi=dmidecode -t 7" \
+       --stream "dmesg=dmesg -w" \
+       --forward-to "ssh://ops@backup-01" \
+       --archive-format tar.gz --sha256 \
+       --name-template "%Y-%m-%d %H-%M-%S_{name}.log"
+
 2. Official MCP Server for AI Agents (``uniconn mcp``)
 ------------------------------------------------------
 

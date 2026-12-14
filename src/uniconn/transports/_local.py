@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from .._utils import bound_stream_line
 from ..exceptions import ConnectionError, ExecutionError, FileTransferError, TimeoutError
 from ..result import Result
 from .base import (
@@ -698,6 +699,32 @@ class LocalTransport(BaseTransport):
                 host="localhost",
             ) from e
 
+    @staticmethod
+    def _read_file_tail_sync(remote_path: str, max_bytes: int) -> bytes:
+        if max_bytes <= 0:
+            return b""
+        p = Path(remote_path)
+        with p.open("rb") as f:
+            try:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                offset = max(0, size - max_bytes)
+                f.seek(offset, os.SEEK_SET)
+                return f.read(max_bytes)
+            except OSError:
+                data = f.read()
+                return data[-max_bytes:]
+
+    async def read_file_tail(self, remote_path: str, max_bytes: int = 65536) -> bytes:
+        """Прочитать последние ``max_bytes`` байт локального файла без полной буферизации."""
+        try:
+            return await asyncio.to_thread(self._read_file_tail_sync, remote_path, max_bytes)
+        except OSError as e:
+            raise ConnectionError(
+                f"Local read_file_tail failed for {remote_path}: {e}",
+                host="localhost",
+            ) from e
+
     async def write_file(
         self,
         remote_path: str,
@@ -854,13 +881,18 @@ class LocalTransport(BaseTransport):
         timeout: float | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
+        merge_stderr = bool(kwargs.pop("merge_stderr", True))
+        raw_max_line = kwargs.pop("max_line_bytes", None)
+        max_line_bytes = int(raw_max_line) if isinstance(raw_max_line, (int, float)) and raw_max_line > 0 else None
         exec_parts, cmd_to_exec, proc_kwargs, raw_cmd_str, stdin_bytes = (
             self._prepare_subprocess_call(
                 command,
-                merge_stderr_to_stdout=True,
+                merge_stderr_to_stdout=merge_stderr,
                 **kwargs,
             )
         )
+        if not merge_stderr:
+            proc_kwargs["stderr"] = asyncio.subprocess.DEVNULL
         proc = await self._spawn_process(exec_parts, cmd_to_exec, proc_kwargs)
         deadline = (time.monotonic() + timeout) if timeout is not None else None
         try:
@@ -883,7 +915,7 @@ class LocalTransport(BaseTransport):
                         line = await proc.stdout.readline()
                     if not line:
                         break
-                    yield line.decode("utf-8", errors="replace").rstrip()
+                    yield bound_stream_line(line.decode("utf-8", errors="replace").rstrip(), max_line_bytes)
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

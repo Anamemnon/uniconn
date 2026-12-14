@@ -8,7 +8,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, overload
 
 from ..config.inventory_providers import InventoryProvider
 from ..core.bridge import (
@@ -25,6 +25,10 @@ from ..core.resilience import CircuitBreaker, RateLimiter
 from ..pool.connection_pool import ConnectionPool
 
 if TYPE_CHECKING:
+    from ..background._diagnostic import DiagnosticConfig, StreamSourceSpec
+    from ..background._fleet_diagnostic import SyncFleetDiagnosticSession
+    from ..background._log_pipeline import LogWatchRule, MatchCallback, StallCallback
+    from ..services.facts_models import FactSpec
     from ._files_service import SyncPoolFileOperationsService
     from ._net_service import SyncPoolNetworkOperationsService
     from ._state_service import SyncPoolStateManagementService
@@ -280,6 +284,71 @@ class SyncConnectionPool(SyncProxyMixin):
                 max_fail_ratio=max_fail_ratio,
             )
         )
+
+    def diagnostic_session(
+        self,
+        config: DiagnosticConfig | Mapping[str, Any] | str | Path | None = None,
+        *,
+        spec: FactSpec | Mapping[str, Any] | str | Path | None = None,
+        static_logs: FactSpec | Sequence[Any] | Mapping[str, Any] | None = None,
+        streams: Sequence[StreamSourceSpec | Mapping[str, Any] | str] | None = None,
+        watch_rules: Sequence[LogWatchRule | Mapping[str, Any] | str]
+        | Mapping[str, Any]
+        | str
+        | None = None,
+        on_match: MatchCallback | None = None,
+        on_stall: StallCallback | None = None,
+        enable_timeline: bool | None = None,
+        local_dir: str | Path | None = None,
+        archive_path: str | Path | None = None,
+        archive_format: Literal[
+            "tar", "tar.gz", "tgz", "tar.bz2", "tar.xz", "zip", "7z", "none"
+        ]
+        | None = None,
+        forward_to: SyncConnection | Connection | str | None = None,
+        forward_remote_dir: str | None = None,
+        fsync_realtime: bool | None = None,
+        gather_pre_facts: bool | None = None,
+        gather_post_facts: bool | None = None,
+        handle_signals: bool | None = None,
+        stop_event: asyncio.Event | None = None,
+        finalize_timeout: float | None = None,
+        fail_fast: bool = False,
+        max_concurrent_setup: int | None = None,
+    ) -> SyncFleetDiagnosticSession:
+        """Открыть групповую диагностику пула (синхронный контекстный менеджер)."""
+        from ..background._fleet_diagnostic import SyncFleetDiagnosticSession
+        from .connection import SyncConnection
+
+        async_fwd: Connection | str | None = (
+            forward_to._async_conn
+            if isinstance(forward_to, SyncConnection)
+            else forward_to
+        )
+        async_fleet = self._async_pool.diagnostic_session(
+            config=config,
+            spec=spec,
+            static_logs=static_logs,
+            streams=streams,
+            watch_rules=watch_rules,
+            on_match=on_match,
+            on_stall=on_stall,
+            enable_timeline=enable_timeline,
+            local_dir=local_dir,
+            archive_path=archive_path,
+            archive_format=archive_format,
+            forward_to=async_fwd,
+            forward_remote_dir=forward_remote_dir,
+            fsync_realtime=fsync_realtime,
+            gather_pre_facts=gather_pre_facts,
+            gather_post_facts=gather_post_facts,
+            handle_signals=handle_signals,
+            stop_event=stop_event,
+            finalize_timeout=finalize_timeout,
+            fail_fast=fail_fast,
+            max_concurrent_setup=max_concurrent_setup,
+        )
+        return SyncFleetDiagnosticSession(async_fleet, self)
 
     # ─── Fan-out операции ядра пула (ParamSpec-дескрипторы к ConnectionPool) ─
 

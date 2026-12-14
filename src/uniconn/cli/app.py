@@ -9,6 +9,7 @@ from typing import Annotated, Any
 from .._logging import configure_logging
 from .cmd_bg import register_bg_commands
 from .cmd_cassette import register_cassette_commands
+from .cmd_diag import register_diag_commands
 from .cmd_exec import register_exec_commands
 from .cmd_files import register_file_commands
 from .cmd_flow import register_flow_commands
@@ -62,6 +63,7 @@ def create_cli_app(*, console: Any = None) -> Any:
     register_file_commands(app, active_console, renderer)
     register_ops_commands(app, active_console, renderer)
     register_bg_commands(app, active_console, renderer)
+    register_diag_commands(app, active_console, renderer)
     register_cassette_commands(app, active_console, renderer)
     register_flow_commands(app, active_console, renderer)
     register_mock_commands(app, active_console, renderer)

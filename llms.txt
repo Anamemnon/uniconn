@@ -136,14 +136,17 @@ facts: HostFacts = await conn.gather_facts(
     spec: FactSpec | Mapping[str, Any] | str | Path | None = None,
     artifact_dir: str | Path | None = None,
     ttl: float | None = None,
+    phase: Literal["pre", "post", "post_reboot"] | None = None,
+    mask_secrets: bool = True,
 )
-# StreamSourceSpec(name, command, mode="auto", restart_on_exit=False, interval=None, timestamp_lines=False, timeout=None, max_silence_seconds=None)
-# LogWatchRule(name, pattern, severity="critical", abort_on_match=False, context_lines=5)
+# StreamSourceSpec(name, command, mode="auto"|"stream"|"background"|"poll", restart_on_exit=False, interval=None, timestamp_lines=False, timeout=None, max_silence_seconds=None, uri=None, strip_ansi=False)
+# LogWatchRule(name, pattern, severity="critical", abort_on_match=False, context_lines=5, trigger_capture=False, trigger_cooldown_seconds=30.0)
 # Built-in watch rule presets: "kernel_panic", "hardware_errors", "telecom_bs", "all"
 async with conn.diagnostic_session(
     config: DiagnosticConfig | Mapping[str, Any] | str | Path | None = None,  # YAML/JSON/TOML path, dict, or DiagnosticConfig
     *,
     spec: FactSpec | Mapping[str, Any] | str | Path | None = None,
+    static_logs: FactSpec | Sequence[Any] | Mapping[str, Any] | None = None,
     streams: Sequence[StreamSourceSpec | Mapping[str, Any] | str] | None = None,
     watch_rules: Sequence[LogWatchRule | Mapping[str, Any] | str] | Mapping[str, Any] | None = None,
     on_match: Callable[[LogMatchEvent], Any] | None = None,
@@ -151,14 +154,23 @@ async with conn.diagnostic_session(
     enable_timeline: bool | None = True,
     local_dir: str | Path = "./diagnostics",
     archive_path: str | Path | None = None,
-    archive_format: Literal["tar.gz", "zip", "none"] = "tar.gz",
+    archive_format: Literal["tar", "tar.gz", "tgz", "tar.bz2", "tar.xz", "zip", "7z", "none"] = "tar.gz",
     forward_to: Connection | str | None = None,
     forward_remote_dir: str = "/tmp/uniconn_diagnostics",
     fsync_realtime: bool = True,
+    handle_signals: bool | None = None,
+    stop_event: asyncio.Event | None = None,
+    finalize_timeout: float | None = None,
 ) as diag:
     await diag.emit_custom_log("stress", "Starting stress-ng workload")
     diag.check_abort()  # raises HardwareFaultDetectedError if any abort_on_match=True rule fired
     await diag.snapshot("mid_load")
+    await diag.archive_now("checkpoint")
+    await diag.wait_until_stopped()  # wait for SIGINT/SIGTERM/request_stop()
+
+# Multi-host fleet diagnostics (also available synchronously via SyncConnectionPool.diagnostic_session)
+async with pool.diagnostic_session(config=cfg) as fleet_diag:
+    await fleet_diag.wait_until_stopped()
 
 # Idempotent State Management, Windows Provisioning (`winrm://`), Change Handlers (`notify`) & Unified Diff via `conn.state`
 pkg_res: EnsureResult = await conn.state.ensure_package(package, state="present", manager="auto", update_cache=False, sudo=True, dry_run=None, *, notify: NotifySpec = None)  # manager: "auto" | "apt" | "dnf" | "yum" | "apk" | "pacman" | "zypper" | "winget" | "choco" | "scoop"
@@ -587,6 +599,9 @@ uniconn flow list deploy.py [--format table|json]
 uniconn flow inspect deploy.py:deploy_flow [--format tree|json]
 uniconn flow plan deploy.py:deploy_flow ssh://node-01 ssh://node-02 [--var env=prod] [--check-drift] [--out plan.json] [--format table|json|diff]  # exit 2 on drift with --check-drift
 uniconn flow run deploy.py:deploy_flow ssh://node-01 ssh://node-02 [--plan plan.json] [--strict-plan/--no-strict-plan] [--mode barrier|independent] [--batch-size 2] [--max-fail-ratio 0.0] [--tags preflight,deploy] [--var env=prod] [--dry-run] [--format table|json]
+
+# Server Diagnostics & Streaming Log Collection CLI:
+uniconn diag ssh://root@node-01 --cmd "fru=ipmitool fru" --cmd "dmi=dmidecode -t 7" --stream "dmesg=dmesg -w" --mode poll --watch-rule kernel_panic --forward-to ssh://ops@backup --archive-format 7z --sha256 --name-template "%Y-%m-%d %H-%M-%S_{name}.log" [--duration 120] [--checkpoint-interval 60] [--format panel|json]
 
 # Official MCP Server over JSON-RPC 2.0 stdio or Remote Streamable HTTP / SSE (OAuth 2.1/OIDC, mTLS, Multi-Tenant, HITL, Flow-as-Tool, Policy-as-Code):
 uniconn mcp [--inventory hosts.yaml] [--uri ssh://node-01] [--group web] [--local] [--allow-write] [--allow-sudo] [--allow-dynamic-uri] [--dry-run] [--allowlist "df,uptime"] [--blocklist "..."] [--audit-log audit.jsonl] [--hitl] [--state-db ~/.uniconn/state.db] [--checkpoint-secret ...] [--flows deploy.py,ops_flows.py] [--policy-engine embedded|opa] [--policy-preset default|prod-guard|least-privilege|strict] [--policy-file policy.yaml] [--opa-url http://localhost:8181/v1/data/uniconn/authz] [--agent-role operator] [--print-config]

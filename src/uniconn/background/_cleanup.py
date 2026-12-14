@@ -43,11 +43,14 @@ class BackgroundCleanupManager:
         logger: logging.Logger | None = None,
         stale_ttl_seconds: float | None = None,
         runtime_dir: str | None = None,
+        *,
+        install_signals: bool = True,
     ):
         self._pool_id = pool_id
         self._logger = logger or logging.getLogger(__name__)
         self._stale_ttl_seconds = stale_ttl_seconds
         self._runtime_dir = runtime_dir
+        self._install_signals = install_signals
         self._sessions: dict[str, BackgroundSession] = {}
         self._signal_count = 0
         self._installed = False
@@ -103,21 +106,26 @@ class BackgroundCleanupManager:
         self._sessions[session.session_id] = session
         self._install_hooks()
 
+    def unregister_session(self, session_id: str) -> None:
+        """Удалить сессию из реестра очистки после успешной остановки."""
+        self._sessions.pop(session_id, None)
+
     def _install_hooks(self) -> None:
-        """Установить atexit и signal handlers (однократно)."""
+        """Установить atexit и опционально signal handlers (однократно)."""
         if self._installed:
             return
         atexit.register(self.cleanup_local)
-        try:
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                self._previous_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, self._on_signal)
-        except ValueError:
-            # signal handlers можно ставить только в main thread
-            self._previous_handlers.clear()
-            self._logger.debug(
-                "Signal handlers недоступны (не main thread), только atexit"
-            )
+        if self._install_signals:
+            try:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    self._previous_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, self._on_signal)
+            except ValueError:
+                # signal handlers можно ставить только в main thread
+                self._previous_handlers.clear()
+                self._logger.debug(
+                    "Signal handlers недоступны (не main thread), только atexit"
+                )
         self._installed = True
 
     def uninstall(self) -> None:

@@ -8,7 +8,7 @@ import logging
 import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import SecretStr
 from tenacity import wait_exponential_jitter
@@ -339,12 +339,23 @@ class Connection:
     diagnostic_session = _factories.open_diagnostic_session
 
     async def gather_facts(
-        self, refresh: bool = False, timeout: float | None = None,
+        self,
+        refresh: bool = False,
+        timeout: float | None = None,
         spec: FactSpec | Mapping[str, Any] | str | Path | None = None,
-        artifact_dir: str | Path | None = None, ttl: float | None = None,
+        artifact_dir: str | Path | None = None,
+        ttl: float | None = None,
+        phase: Literal["pre", "post", "post_reboot"] | None = None,
+        mask_secrets: bool = True,
     ) -> HostFacts:
         return await self._facts_collector.gather(
-            refresh=refresh, timeout=timeout, spec=spec, artifact_dir=artifact_dir, ttl=ttl
+            refresh=refresh,
+            timeout=timeout,
+            spec=spec,
+            artifact_dir=artifact_dir,
+            ttl=ttl,
+            phase=phase,
+            mask_secrets=mask_secrets,
         )
 
     async def run_flow(self, flow: Any, **kwargs: Any) -> Any:

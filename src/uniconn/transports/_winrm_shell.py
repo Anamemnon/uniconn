@@ -578,6 +578,13 @@ class _WinRMShellMixin:
         cwd = kwargs.get("cwd")
         env = kwargs.get("env")
         input_data = kwargs.get("input")
+        merge_stderr = bool(kwargs.get("merge_stderr", False))
+        raw_max_line = kwargs.get("max_line_bytes")
+        max_line_bytes = (
+            int(raw_max_line)
+            if isinstance(raw_max_line, (int, float)) and raw_max_line > 0
+            else None
+        )
 
         exec_cmd, exec_args, _, _ = self._prepare_execution(
             command,
@@ -598,9 +605,12 @@ class _WinRMShellMixin:
                 yield line
             return
 
+        from .._utils import bound_stream_line
+
         shell_id: str | None = None
         command_id: str | None = None
         buffer = ""
+        err_buffer = ""
         try:
             async with self._protocol_lock:
                 if not self._connected:
@@ -627,7 +637,7 @@ class _WinRMShellMixin:
                 )
                 if poll_res is None:
                     break
-                raw_out, _raw_err, _rc, command_done = poll_res
+                raw_out, raw_err, _rc, command_done = poll_res
                 if raw_out:
                     chunk_str = (
                         raw_out.decode("utf-8", errors="replace")
@@ -637,9 +647,32 @@ class _WinRMShellMixin:
                     buffer += chunk_str
                     while "\n" in buffer:
                         line, buffer = buffer.split("\n", 1)
-                        yield line + "\n"
+                        yield bound_stream_line(line + "\n", max_line_bytes)
+                    if max_line_bytes is not None:
+                        buf_bytes = len(buffer.encode("utf-8", errors="replace"))
+                        if buf_bytes >= max_line_bytes:
+                            yield bound_stream_line(buffer, max_line_bytes)
+                            buffer = ""
+                if merge_stderr and raw_err:
+                    err_str = (
+                        raw_err.decode("utf-8", errors="replace")
+                        if isinstance(raw_err, bytes)
+                        else str(raw_err)
+                    )
+                    err_str = clean_clixml_stderr(err_str)
+                    err_buffer += err_str
+                    while "\n" in err_buffer:
+                        eline, err_buffer = err_buffer.split("\n", 1)
+                        yield bound_stream_line(eline + "\n", max_line_bytes)
+                    if max_line_bytes is not None:
+                        err_bytes = len(err_buffer.encode("utf-8", errors="replace"))
+                        if err_bytes >= max_line_bytes:
+                            yield bound_stream_line(err_buffer, max_line_bytes)
+                            err_buffer = ""
             if buffer:
-                yield buffer
+                yield bound_stream_line(buffer, max_line_bytes)
+            if merge_stderr and err_buffer:
+                yield bound_stream_line(err_buffer, max_line_bytes)
         except Exception as exc:
             raise self._map_exception(exc, command=command) from exc
         finally:
@@ -647,16 +680,26 @@ class _WinRMShellMixin:
                 sid = shell_id
                 cid = command_id
                 with contextlib.suppress(Exception):
-                    await self._call_existing_protocol(
-                        lambda proto: proto.cleanup_command(sid, cid),
-                        apply_timeouts=False,
+                    await asyncio.wait_for(
+                        asyncio.shield(
+                            self._call_existing_protocol(
+                                lambda proto: proto.cleanup_command(sid, cid),
+                                apply_timeouts=False,
+                            )
+                        ),
+                        timeout=5.0,
                     )
             if shell_id is not None:
                 sid = shell_id
                 with contextlib.suppress(Exception):
-                    await self._call_existing_protocol(
-                        lambda proto: proto.close_shell(sid),
-                        apply_timeouts=False,
+                    await asyncio.wait_for(
+                        asyncio.shield(
+                            self._call_existing_protocol(
+                                lambda proto: proto.close_shell(sid),
+                                apply_timeouts=False,
+                            )
+                        ),
+                        timeout=5.0,
                     )
 
     async def ping(self, timeout: float | None = None) -> bool:
