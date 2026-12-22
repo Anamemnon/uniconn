@@ -168,6 +168,7 @@ def test_readme_and_docs_contain_no_outdated_api_patterns() -> None:
         "uniconn screen-kill",
         "uniconn.transports._base",
         "uniconn._config",
+        ".all_alive",
     )
 
     import re
@@ -512,8 +513,17 @@ def test_readmes_document_all_extras_transports_mcp_and_valid_links() -> None:
     tools_resp = asyncio.run(mcp_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
     assert tools_resp is not None
     mcp_tools = sorted(tool["name"] for tool in tools_resp["result"]["tools"])
+    resources_resp = asyncio.run(mcp_server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}))
+    assert resources_resp is not None
+    mcp_resources = sorted(res["uri"] for res in resources_resp["result"]["resources"])
+    templates_resp = asyncio.run(
+        mcp_server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "resources/templates/list"})
+    )
+    assert templates_resp is not None
+    mcp_resource_templates = sorted(tpl["uriTemplate"] for tpl in templates_resp["result"]["resourceTemplates"])
 
     rel_link_re = re.compile(r'\]\(([^)]+)\)|src="([^"]+)"')
+    hardcoded_uri_secrets = ("ipmi://admin:password@", "telnet://admin:pass@")
 
     for readme_name in ("README.md", "README.ru.md"):
         text = (root_dir / readme_name).read_text(encoding="utf-8")
@@ -526,6 +536,15 @@ def test_readmes_document_all_extras_transports_mcp_and_valid_links() -> None:
 
         for tool_name in mcp_tools:
             assert f"`{tool_name}`" in text, f"MCP tool {tool_name} missing in {readme_name}"
+
+        for resource_uri in mcp_resources:
+            assert f"`{resource_uri}`" in text, f"MCP resource {resource_uri} missing in {readme_name}"
+
+        for uri_template in mcp_resource_templates:
+            assert f"`{uri_template}`" in text, f"MCP resource template {uri_template} missing in {readme_name}"
+
+        for bad_uri in hardcoded_uri_secrets:
+            assert bad_uri not in text, f"Hardcoded password URI {bad_uri!r} found in {readme_name}"
 
         for example_rel in example_files:
             assert f"({example_rel})" in text, f"Example link {example_rel} missing in {readme_name}"

@@ -2,11 +2,12 @@
 
 **Unified Async/Sync Infrastructure Automation & Execution Engine for Python**
 
+[![Version](https://img.shields.io/badge/version-v0.25.0-blue.svg)](FEATURES.md)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Code Style: Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Type Checker: Pyright](https://img.shields.io/badge/type%20checking-pyright-brightgreen.svg)](https://github.com/microsoft/pyright)
-[![Tests](https://img.shields.io/badge/tests-1%2C484%2B-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-1%2C600%2B-brightgreen.svg)](tests/)
 [![Cold Import](https://img.shields.io/badge/import-~11ms-brightgreen.svg)](benchmarks/overhead_bench.py)
 [![Poe Tasks](https://img.shields.io/badge/tasks-poethepoet-blueviolet.svg)](https://github.com/nat-n/poethepoet)
 
@@ -14,15 +15,18 @@
 
 ### Language: **[ English ]** &nbsp;|&nbsp; **[Русский](README.ru.md)** &nbsp;
 
-**📚 Documentation:** **[Overview & Cheat Sheet](docs/index.rst)** · **[5-Min Quickstart](docs/quickstart.rst)** · **[Transports (13+)](docs/transports.rst)** · **[Core Architecture & Pipeline](docs/architecture.rst)** · **[Inventory & URI Reference](docs/inventory_and_uris.rst)** · **[Cookbook Recipes](docs/cookbook.rst)** · **[Examples](docs/examples.rst)** · **[Debugging & Troubleshooting](docs/troubleshooting.rst)** · **[Migration Guides](docs/migration.rst)** · **[CLI, MCP & Policy](docs/cli_and_mcp.rst)** · **[API Reference](docs/api.rst)**
+**📚 Docs:** **[Quickstart](docs/quickstart.rst)** · **[Transports (13)](docs/transports.rst)** · **[Architecture](docs/architecture.rst)** · **[Cookbook](docs/cookbook.rst)** · **[CLI, MCP & Policy](docs/cli_and_mcp.rst)** · **[All Docs ↓](#-documentation-suite-docs--docsru)**  
+**🤖 AI / Agents:** **[llms.txt](llms.txt)** (compact API reference) · **[AGENTS.md](AGENTS.md)** (architecture guide) · **[FEATURES.md](FEATURES.md)** (changelog & feature catalog)
 
 ---
 
-`uniconn` eliminates infrastructure glue code by providing a single, resilient `Connection` facade and a built-in **MCP Server (`uniconn mcp`)** for command execution, file synchronization, idempotent state enforcement, DAG task orchestration, and hardware diagnostics across **SSH, WinRM, QEMU Guest Agent (QGA), Proxmox VE, NETCONF/RESTCONF/gNMI, Serial/UART, IPMI, Redfish BMC, Telnet, and Local systems** — with **100% Async + Sync parity**, **~11 ms lazy startup**, and zero boilerplate.
+`uniconn` eliminates infrastructure glue code by providing a single, resilient `Connection` facade and a built-in **MCP Server (`uniconn mcp`)** for command execution, file synchronization, idempotent state enforcement, DAG task orchestration, and hardware diagnostics across **SSH, WinRM, QEMU Guest Agent (QGA), Proxmox VE, NETCONF/RESTCONF/gNMI, Serial/UART, IPMI, Redfish BMC, Telnet, and Local systems** — with **100% Async + Sync parity** and zero boilerplate.
 
 <p align="center">
   <img src="./docs/assets/terminal_demo.svg" alt="uniconn interactive terminal demo" width="100%" />
 </p>
+
+**Contents:** [Quick Start](#-5-line-quick-start) · [Why uniconn?](#-why-uniconn) · [Installation](#-installation) · [Transports & URIs](#-supported-transports--uri-syntax) · [Production Recipes](#-production-recipes--advanced-examples) · [MCP Server](#12-official-mcp-server-for-ai-agents-uniconn-mcp) · [CLI](#-modular-cli) · [Local & Dev](#-local-quickstart--development) · [Docs](#-documentation-suite-docs--docsru) · [Examples](#-runnable-examples-catalog-examples) · [Community](#-community--governance)
 
 ---
 
@@ -30,7 +34,7 @@
 
 ### 🚀 Asynchronous (`Connection`)
 
-Execute commands, parse structured output, write configs atomically, and enforce service states with `sudo`:
+Inside an `async def` coroutine (Python 3.11+) — execute commands, parse structured output, write configs atomically, and enforce service states with `sudo`:
 
 ```python
 from uniconn import Connection
@@ -61,7 +65,7 @@ Modern infrastructure is fundamentally heterogeneous: Linux servers run alongsid
 
 Traditionally, teams maintain a fragmented stack: `AsyncSSH` or `Paramiko` for SSH, `pywinrm` for Windows, `ncclient` or `Scrapli` for network devices, `Pyinfra` or `Ansible` for provisioning, `pyserial` for serial devices, and `Testinfra` for assertions.
 
-`uniconn` unifies all of these into a **single, lightweight, sub-millisecond execution engine** with PEP 562 lazy loading (~11 ms cold import):
+`uniconn` unifies all of these into a **single, lightweight, sub-millisecond execution engine** with PEP 562 lazy loading:
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
@@ -81,9 +85,11 @@ Traditionally, teams maintain a fragmented stack: `AsyncSSH` or `Paramiko` for S
                                             │
                   ┌─────────────────────────▼──────────────────────────┐
                   │            RESILIENCE & MIDDLEWARE PIPELINE        │
-                  │  [Context] ──► [Policy/AST] ──► [HITL] ──► [Sudo]  │
-                  │  ──► [Hooks/OTel] ──► [DryRun] ──► [CircuitBreaker]│
-                  │  ──► [RateLimiter] ──► [Retry] ──► [Cassettes]     │
+                  │  [Context] ──► [Policy/AST*] ──► [HITL*]           │
+                  │  ──► [Hooks] ──► [DryRun] ──► [Observability/OTel] │
+                  │  ──► [AutoDiagnostic] ──► [Sudo]                   │
+                  │  ──► [CircuitBreaker] ──► [RateLimiter] ──► [Retry]│
+                  │  ──► [Transport / Cassettes*]                      │
                   └─────────────────────────┬──────────────────────────┘
                                             │
 ┌───────────────────────────────────────────▼────────────────────────────────────────────┐
@@ -94,6 +100,7 @@ Traditionally, teams maintain a fragmented stack: `AsyncSSH` or `Paramiko` for S
 │           │           │ qemu-ga://│   gnmi://  │           │            │              │
 └───────────┴───────────┴───────────┴────────────┴───────────┴────────────┴──────────────┘
 ```
+*`*` Optional middleware / proxy layers attached when Policy-as-Code, HITL, or Replay Cassettes are enabled.*
 
 ### 📊 Competitive Comparison Matrix
 
@@ -101,7 +108,7 @@ Traditionally, teams maintain a fragmented stack: `AsyncSSH` or `Paramiko` for S
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Core Paradigm** | **Python SDK** | YAML Playbooks | CLI Runner | Python Deploy | Network SDK |
 | **Async + Sync Parity** | **✅ 100%** | ❌ Process | ❌ Sync only | ❌ Threads | ⚠️ Scrapli only |
-| **13+ Transports** | **✅ Unified** | ⚠️ Plugins | ❌ SSH only | ⚠️ Linux/SSH | ❌ Network CLI |
+| **13 Transports (16 URI Schemes)** | **✅ Unified** | ⚠️ Plugins | ❌ SSH only | ⚠️ Linux/SSH | ❌ Network CLI |
 | **Idempotent State (`ensure_*`)** | **✅ Built-in** | ✅ YAML | ❌ None | ✅ Python ops | ❌ None |
 | **DAG Orchestration (`@task`)** | **✅ Built-in** | ✅ Playbooks | ❌ None | ⚠️ Linear | ⚠️ Runners |
 | **Zero-Fork RPC (`run_python`)** | **✅ < 2 ms** | ⚠️ Mitogen plugin | ❌ None | ⚠️ Connector | ❌ None |
@@ -113,7 +120,7 @@ Traditionally, teams maintain a fragmented stack: `AsyncSSH` or `Paramiko` for S
 | **Cold Import Startup** | **⚡ ~11 ms** | ~ 400–900 ms | ~ 80–150 ms | ~ 150–300 ms | ~ 100–200 ms |
 | **Task Overhead** | **⚡ < 0.3 ms** | ~ 500–2000 ms | ~ 3–8 ms | ~ 5–15 ms | ~ 1–5 ms |
 
-> 💡 *Note: Testinfra assertions and Scrapli network drivers integrate seamlessly with uniconn via its pluggable transport layer and pytest plugin.*
+> 📊 *`uniconn` latency figures are measured via the reproducible benchmark suite (`uv run poe bench` / [`benchmarks/overhead_bench.py`](benchmarks/overhead_bench.py)); competitor ranges are approximate order-of-magnitude estimates on a typical Python environment.*
 
 ---
 
@@ -145,16 +152,16 @@ Or pick only what you need:
 | **WinRM** | `uv add "uniconn[winrm]"` | Windows Remote Management (`pywinrm`) |
 | **BMC** | `uv add "uniconn[bmc]"` | IPMI (`pyghmi`) and Redfish HTTP/2 (`niquests`) |
 | **Proxmox VE** | `uv add "uniconn[pve]"` | Proxmox VE API & QEMU Guest Agent (`niquests`) |
-| **NETCONF** | `uv add "uniconn[netconf]"` | NETCONF over SSH (`asyncssh`) |
+| **NETCONF** | `uv add "uniconn[netconf]"` | Convenience alias (`asyncssh` is already included in core dependencies) |
 | **RESTCONF** | `uv add "uniconn[restconf]"` | RESTCONF HTTP/2 client (`niquests`) |
 | **gNMI** | `uv add "uniconn[gnmi]"` | gNMI HTTP/2 gRPC telemetry & config (`jh2` / `h2`) |
-| **Serial** | `uv add "uniconn[serial]"` | Serial/UART console (`pyserial-asyncio`) & X/Y/ZMODEM |
+| **Serial** | `uv add "uniconn[serial]"` | Serial/UART console (`pyserial-asyncio`; X/Y/ZMODEM protocols are pure Python) |
 | **Telnet** | `uv add "uniconn[telnet]"` | Telnet transport (`telnetlib3`) |
 | **Templates** | `uv add "uniconn[templates]"` | Jinja2 templating engine for `write_template()` |
 | **Parsing** | `uv add "uniconn[parsing]"` | Semantic parsers (`jc`, `ttp`, `textfsm`, `ntc-templates`) |
 | **Telemetry** | `uv add "uniconn[otel]"` | OpenTelemetry distributed tracing hooks |
-| **Security** | `uv add "uniconn[security]"` | Tree-sitter Bash AST parsing for Policy-as-Code (`tree-sitter`, `tree-sitter-bash`) |
-| **MCP HTTP** | `uv add "uniconn[mcp-http]"` | HTTP/SSE MCP server transport with JWT auth (`starlette`, `uvicorn`, `pyjwt`, `cryptography`) |
+| **Security** | `uv add "uniconn[security]"` | Tree-sitter Bash AST parsing (`tree-sitter`, `tree-sitter-bash`; built-in POSIX/PowerShell fallback works without it) |
+| **MCP HTTP** | `uv add "uniconn[mcp-http]"` | Streamable HTTP/SSE MCP server, OAuth 2.1 / OIDC JWKS, mTLS (X.509/SPIFFE, RFC 8705) & Multi-Tenant (`starlette`, `uvicorn`, `pyjwt`, `cryptography`) |
 | **Archive (7z)** | `uv add "uniconn[archive]"` | 7z archive support for `DiagnosticSession` (`py7zr`) |
 
 ---
@@ -173,9 +180,9 @@ Every transport is represented via a standardized, human-readable URI with autom
 | **QEMU Guest Agent** | `qga://`, `qemu-ga://` | `qga://root@kvm-host-01/vm-prod-01?backend=virsh` or `qga:///var/run/qemu/vm1.sock` |
 | **Proxmox VE** | `pve://` | `pve://root@pam!uniconn:env://PVE_SECRET@pve-host:8006/105?node=pve1&verify_ssl=false&chunk_size=49152` |
 | **Redfish BMC** | `redfish://` | `redfish://admin:env://BMC_PASS@bmc.local?verify_ssl=false&system_id=1&sse_uri=...` |
-| **IPMI BMC** | `ipmi://` | `ipmi://admin:password@bmc.local:623?reuse_session=true` (`power status`, `sensors`, `sel list`, `boot device`) |
+| **IPMI BMC** | `ipmi://` | `ipmi://admin:env://IPMI_PASS@bmc.local:623?reuse_session=true` (`power status`, `sensors`, `sel list`, `boot device`) |
 | **Serial / UART** | `serial://`, `uart://` | `uart:///dev/ttyUSB0:115200?parity=N&stopbits=1` or `uart://COM3?vid=10c4&pid=ea60` |
-| **Telnet** | `telnet://` | `telnet://admin:pass@switch.local:23?term_type=vt100` |
+| **Telnet** | `telnet://` | `telnet://admin:env://TELNET_PASS@switch.local:23?term_type=vt100` |
 | **Replay (Cassette)** | `replay://` | `replay://node-01?cassette=tests/cassettes/node.yaml&mode=none` |
 | **Local** | `local://` | `local://?timeout=30&rate_limit=50` (or `Connection.local()`) |
 
@@ -185,11 +192,12 @@ Every transport is represented via a standardized, human-readable URI with autom
 
 ## 🛠️ Production Recipes & Advanced Examples
 
-### 1. Declarative DAG Task Orchestration (`uniconn.orchestration`)
+### 1. Declarative DAG Task Orchestration, Saga Rollback & Drift-Safe Plans (`uniconn.orchestration`)
 
-Build dependency graphs with prerequisites (`depends_on`), cleanup post-actions (`post`), condition guards (`when`), and wave-synchronized execution (`mode="barrier"`) across a fleet:
+Build dependency graphs with prerequisites (`depends_on`), cleanup post-actions (`post`), condition guards (`when`), Saga rollback handlers (`compensate`), wave synchronization (`mode="barrier"`), and `Plan → Diff → Apply` drift protection (`FleetChangePlan` / `StateDriftError`):
 
 ```python
+import shlex
 from uniconn import Connection, ConnectionPool
 from uniconn.orchestration import Flow, FlowContext, task
 
@@ -210,30 +218,46 @@ async def cleanup_artifacts(conn: Connection):
     when=lambda conn, ctx: ctx.host_get(conn, "os_family") == "Linux",
     retries=2,
     retry_delay=1.0,
+    compensate=lambda conn, ctx: (  # Saga reverse rollback on failure
+        conn.run(f"mv -f {shlex.quote(ctx.outputs['deploy_application'].backup_path)} /etc/app.conf")
+        if ctx.outputs.get("deploy_application") and ctx.outputs["deploy_application"].backup_path
+        else None
+    ),
+    on_failure=lambda conn, ctx: conn.run("journalctl -u app -n 50"),
 )
 async def deploy_application(conn: Connection):
     return await conn.state.ensure_file(
         "/etc/app.conf",
         content="PORT=8080\nWORKERS=4\n",
         mode=0o644,
+        backup=True,
         atomic=True,
         notify=("reload_app", lambda c: c.state.ensure_service("app", state="reloaded", sudo=True)),
     )
 
-# Orchestrate rollout across nodes with wave synchronization and deduplicated service reloads
+# Orchestrate rollout across nodes with wave synchronization, Saga unwind, and deduplicated reloads
 flow = Flow(
     name="production_release",
     tasks=[deploy_application],  # Transitively pulls in check_environment and cleanup_artifacts
     mode="barrier",              # All nodes pass each task wave before advancing to the next
     batch_size=2,                # Roll out 2 nodes at a time
     max_fail_ratio=0.0,          # Abort immediately if any batch fails
+    rollback_on_failure=True,    # Unwind completed tasks in reverse topological order on error
     batch_notifications=True,    # Execute 'reload_app' only ONCE per host at the end of the flow
 )
 
 async with ConnectionPool.from_file("fleet.yaml", group="prod") as pool:
-    report = await pool.run_flow(flow, vars={"release": "v2.5.0"})
+    # Plan -> Diff -> Apply (raises StateDriftError if pre-state changes before apply)
+    plan = await flow.plan(pool, vars={"release": "v2.5.0"})
+    if plan.has_drift:
+        print(plan.to_diff())
+    report = await pool.run_flow(
+        flow, vars={"release": "v2.5.0"}, expected_plan=plan, strict_plan=True
+    )
     report.raise_for_status()
 ```
+
+> 💡 For ad-hoc provisioning without a `Flow`, use `async with conn.state.plan() as plan:` and `async with conn.state.apply_plan(plan, strict=True):` directly on a connection or pool.
 
 ---
 
@@ -370,7 +394,7 @@ async def deploy_fleet():
     async with ConnectionPool(hosts, max_concurrent=10, batch_size=2, max_fail_ratio=0.0) as pool:
         # 1. Canary check on subset (reuses persistent connections)
         canary = pool.select(["web-01"])
-        assert (await canary.ping()).all_alive
+        assert all(r.alive for r in (await canary.ping()).values())
 
         # 2. Wave rollout with zero-tolerance failure guard (raises BatchAbortedError)
         try:
@@ -433,14 +457,81 @@ async def test_server_provisioning():
 
 ---
 
-### 9. Official MCP Server for AI Agents (`uniconn mcp`)
+### 9. Network YANG Automation & Telemetry (`conn.net` & `ensure_yang`)
 
-Expose your infrastructure inventory safely to AI agents and IDEs (**Claude Desktop, Cursor, Windsurf, Cline**) over the **Model Context Protocol (MCP, JSON-RPC 2.0 over `stdio` or HTTP/SSE with JWT via `uniconn[mcp-http]`)** with zero external MCP SDK dependencies.
+Manage network devices uniformly over `netconf://`, `restconf://`, and `gnmi://` with transactional edits, idempotent YANG state diffs, and streaming telemetry:
+
+```python
+from uniconn import Connection
+
+# Candidate transaction + idempotent YANG enforcement over NETCONF / RESTCONF
+async with Connection.from_uri("netconf://admin:env://NET_PASS@router-01:830") as nc:
+    await nc.state.ensure_yang("/system", data={"hostname": "core-edge-01"}, validate=True)
+
+# Transactional edit + streaming telemetry over RESTCONF (SSE) or gNMI (HTTP/2 gRPC)
+async with Connection.from_uri("gnmi://admin:env://NET_PASS@spine-01:9339") as gnmi:
+    async with gnmi.net.transaction(datastore="candidate"):
+        await gnmi.net.edit({"config": {"hostname": "spine-01"}}, path="/system", operation="merge")
+    async for sample in gnmi.net.subscribe(["/interfaces/interface[name=Ethernet1/1]/state/counters"], mode="sample"):
+        print(sample.path, sample.values)
+        break
+```
+
+---
+
+### 10. Windows Remote Management (`winrm://` & Windows State)
+
+Configure Windows servers over WinRM / WS-Management with idempotent SCM, registry, and ServerManager/DISM primitives:
+
+```python
+from uniconn import Connection
+
+uri = "winrm://Administrator:env://WIN_PASS@win-srv-01:5986?ssl=true&transport=ntlm&shell=ps"
+async with Connection.from_uri(uri) as win:
+    svc = await win.state.ensure_windows_service("W32Time", state="started", startup_type="automatic")
+    reg = await win.state.ensure_registry_key(
+        path=r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+        name="NoAutoUpdate",
+        value=1,
+        type="DWORD",
+    )
+    feat = await win.state.ensure_windows_feature("Web-Server", include_management_tools=True)
+    print(svc.changed, reg.diff, feat.reboot_required)
+```
+
+---
+
+### 11. Auto-Diagnostics & SSH Port Forwarding (`diagnose=True` & `conn.tunnels`)
+
+Enrich failed commands with structured root-cause diagnostics (`DiagnosticSummary`) and forward local/remote TCP ports through SSH:
+
+```python
+from uniconn import Connection
+
+async with Connection.from_uri("ssh://admin@node-01") as conn:
+    # 1. Self-healing diagnostic context attached to failed Result objects
+    res = await conn.run("systemctl restart nginx", sudo=True, diagnose=True)
+    if not res.ok and res.diagnostic:
+        print(res.diagnostic.category, res.diagnostic.root_cause_hint)
+        print("Suggested:", res.diagnostic.suggested_actions)
+
+    # 2. Local SSH tunnel to a remote internal service
+    async with conn.tunnels.forward_local_port(remote_host="127.0.0.1", remote_port=5432) as local_port:
+        print(f"PostgreSQL reachable locally at 127.0.0.1:{local_port}")
+```
+
+*(For long-running streaming diagnostics and background jobs, see [stress_test_diagnostics.py](examples/stress_test_diagnostics.py) and [screen_monitoring.py](examples/screen_monitoring.py).)*
+
+---
+
+### 12. Official MCP Server for AI Agents (`uniconn mcp`)
+
+Expose your infrastructure inventory safely to AI agents and IDEs (**Claude Desktop, Cursor, Windsurf, Cline**) over the **Model Context Protocol (MCP, JSON-RPC 2.0 over `stdio` or Streamable HTTP/SSE via `uniconn[cli,mcp-http]`)** with zero external MCP SDK dependencies.
 
 By default, `uniconn mcp` runs in **Safe Mode**:
 
 - File modification (`uniconn_write_file`) and privileged execution (`sudo=True`) are disabled by default.
-- Destructive commands (`rm -rf /`, `mkfs`, `shutdown`, etc.) are blocked via `blocklist_hook`, with optional Tree-sitter AST Policy-as-Code (`uniconn[security]`) and Human-in-the-Loop (HITL) approvals.
+- Destructive commands (`rm -rf /`, `mkfs`, `shutdown`, etc.) are blocked via `blocklist_hook`, with optional Tree-sitter AST Policy-as-Code (`uniconn[cli,security]`) and Human-in-the-Loop (HITL) approvals.
 - Credentials, tokens, and `SecretResolver` references (`env://`, `file://`) are automatically redacted in URIs (`mask_uri_secrets`) and outputs (`SecretMaskingFilter`).
 - Multi-host operations (`uniconn_ping`, `uniconn_diff_facts`, `uniconn_checksum`) run concurrently via `asyncio.gather` with per-host error isolation.
 
@@ -453,7 +544,21 @@ uniconn mcp --inventory hosts.yaml --group web --allow-write --allowlist "df,upt
 
 # Generate ready-to-paste mcpServers JSON config for Claude Desktop / Cursor
 uniconn mcp --inventory hosts.yaml --group web --max-read-bytes 131072 --print-config
+
+# Remote Streamable HTTP/SSE with OAuth 2.1/OIDC + mTLS + per-tenant isolation (requires uniconn[cli,mcp-http])
+# Direct mTLS under Uvicorn requires TLS termination behind a trusted reverse proxy (--trusted-proxy-cidrs)
+uniconn mcp --transport http --bind 0.0.0.0 --port 8443 --mcp-path /mcp \
+  --auth-mode both \
+  --oidc-issuer https://idp.example.com \
+  --oidc-audience https://mcp.example.com/mcp \
+  --tls-cert server.crt --tls-key server.key --tls-client-ca ca.pem \
+  --trusted-proxy-cidrs 10.0.0.0/8 \
+  --tenant-inventory acme=acme.yaml,globex=globex.yaml \
+  --state-db ~/.uniconn/state.db \
+  --checkpoint-secret "$UNICONN_CHECKPOINT_SECRET"
 ```
+
+Manage policies and pending HITL approvals directly via `uniconn policy parse|eval` and `uniconn approval list|show|approve|reject`.
 
 Example `mcp.json` / `claude_desktop_config.json` configuration:
 
@@ -483,7 +588,7 @@ Example `mcp.json` / `claude_desktop_config.json` configuration:
 | :--- | :--- | :--- |
 | `uniconn_list_hosts` | List registered hosts, groups, transport schemes, and active security policy. | Read-only (secrets masked) |
 | `uniconn_ping` | Concurrent connectivity check and RTT measurement across target hosts. | Read-only (per-host fault isolation) |
-| `uniconn_run` | Execute a command with automatic semantic output parsing (`parse="auto"`). | `blocklist_hook` / `allowlist_hook`; `sudo` requires `--allow-sudo` |
+| `uniconn_run` | Execute a command with automatic semantic output parsing (`parse="auto"` / `true`). | `blocklist_hook` / `allowlist_hook`; `sudo` requires `--allow-sudo` |
 | `uniconn_gather_facts` | Collect structured `HostFacts` (OS, kernel, CPU, RAM, disks, network, uptime). | Read-only |
 | `uniconn_diff_facts` | Concurrently collect and compare facts across hosts/groups for drift detection (`has_drift`). | Read-only |
 | `uniconn_read_file` | Read UTF-8 file content with size truncation (`max_bytes`) and secret masking. | Read-only (capped by `--max-read-bytes`) |
@@ -499,6 +604,9 @@ Example `mcp.json` / `claude_desktop_config.json` configuration:
 | `uniconn_run_flow` | Execute a registered DAG Flow across hosts/groups with HITL approval and checkpointing. | Policy + HITL approval |
 | `uniconn_resume_flow` | Resume a failed Flow from a `run_id` or signed `checkpoint_token`, skipping completed tasks. | Policy + signed checkpoint |
 | `uniconn://inventory/hosts` | Static resource returning the host manifest, groups, and active security policy. | Read-only |
+| `uniconn://approvals/pending` | Static resource returning active HITL approval requests awaiting operator decision. | Read-only |
+| `uniconn://flows` | Static resource returning registered DAG orchestration Flows exported as tools and resumable checkpoints. | Read-only |
+| `uniconn://security/guardrails` | Static resource returning active Policy-as-Code config, preset rules, maintenance windows, and AST settings. | Read-only |
 | `uniconn://hosts/{host}/facts` | Resource Template returning live `HostFacts` JSON for any registered host. | Read-only |
 
 #### Programmatic `MCPServer` Usage in Python
@@ -518,7 +626,7 @@ response = await server.handle_message({
     "method": "tools/call",
     "params": {
         "name": "uniconn_run",
-        "arguments": {"target": "web-01", "command": "df -h", "parse": True},
+        "arguments": {"target": "web-01", "command": "df -h", "parse": "auto"},
     },
 })
 ```
@@ -548,13 +656,13 @@ Full user guides, task-to-solution matrices, architectural deep dives, and refer
 | **[Overview & Cheat Sheet](docs/index.rst)** | **[Обзор и шпаргалка](docs/ru/index.rst)** | 10-second Task-to-Solution matrix and role-based entry paths |
 | **[5-Minute Quickstart](docs/quickstart.rst)** | **[Быстрый старт за 5 мин](docs/ru/quickstart.rst)** | Installation extras (`uniconn[all]`, `[winrm]`, `[bmc]`), zero-setup sandbox, Async vs. Sync vs. CLI |
 | **[Core Architecture & Pipeline](docs/architecture.rst)** | **[Архитектура ядра и пайплайн](docs/ru/architecture.rst)** | `CommandPipeline`, exact 11-step middleware execution order, `EventLoopPortal`, `RemotePythonWorker`, ISP protocols |
-| **[Inventory & URI Reference](docs/inventory_and_uris.rst)** | **[Схемы инвентаря и URI](docs/ru/inventory_and_uris.rst)** | Full YAML/TOML/JSON schemas, `defaults`/`groups` merge rules, `env://` & `file://` secrets, all 13+ transport options |
+| **[Inventory & URI Reference](docs/inventory_and_uris.rst)** | **[Схемы инвентаря и URI](docs/ru/inventory_and_uris.rst)** | Full YAML/TOML/JSON schemas, `defaults`/`groups` merge rules, `env://` & `file://` secrets, all 13 transport options |
 | **[Step-by-Step Cookbook](docs/cookbook.rst)** | **[Кулинарная книга (Cookbook)](docs/ru/cookbook.rst)** | Production recipes for auto-parsing, Zero-Fork RPC (`run_python`), `RemotePath`, `ensure_*`, `Flow`, NETCONF/YANG, BMC/UART, and cassettes |
 | **[Debugging & Troubleshooting](docs/troubleshooting.rst)** | **[Отладка и исключения](docs/ru/troubleshooting.rst)** | Full `UniconnError` inheritance tree, `diagnose=True` root-cause strategies, debug logging, and Symptom → Fix matrix |
-| **[Migration Guides](docs/migration.rst)** | **[Гайд по миграции](docs/migration.rst)** | Side-by-side translation tables from **Ansible**, **Paramiko**, **Fabric**, and **Netmiko / Scrapli** |
-| **[Transports Overview](docs/transports.rst)** | **[Обзор 13+ транспортов](docs/ru/transports.rst)** | Quick summary of all 13+ transport URI schemes |
-| **[CLI, MCP & Security](docs/cli_and_mcp.rst)** | **[CLI, MCP и Policy](docs/cli_and_mcp.rst)** | Modular CLI commands, `uniconn mcp` AI server, HITL approvals, and `CommandASTParser` Policy-as-Code |
-| **[API Reference](docs/api.rst)** | **[Справочник API](docs/api.rst)** | Complete class and function reference synchronized with `llms.txt` |
+| **[Migration Guides](docs/migration.rst)** | **[Гайд по миграции (EN)](docs/migration.rst)** | Side-by-side translation tables from **Ansible**, **Paramiko**, **Fabric**, and **Netmiko / Scrapli** |
+| **[Transports Overview](docs/transports.rst)** | **[Обзор 13 транспортов](docs/ru/transports.rst)** | Quick summary of all 13 transports (16 URI schemes) |
+| **[CLI, MCP & Security](docs/cli_and_mcp.rst)** | **[CLI, MCP и Policy (EN)](docs/cli_and_mcp.rst)** | Modular CLI commands, `uniconn mcp` AI server, HITL approvals, and `CommandASTParser` Policy-as-Code |
+| **[API Reference](docs/api.rst)** | **[API Reference (EN)](docs/api.rst)** | Complete class and function reference synchronized with `llms.txt` |
 | **[Runnable Examples Hub](docs/examples.rst)** | **[Каталог примеров (RU)](docs/ru/examples.rst)** | Sphinx pages embedding every self-contained script from `examples/` |
 
 ---
@@ -620,8 +728,49 @@ uniconn record "ssh://user@host" -c ./cassettes/node.yaml --sanitize-ip -- uptim
 uniconn replay ./cassettes/node.yaml -- uptime
 uniconn cassette diff ./cassettes/v1.yaml ./cassettes/v2.yaml --fail-on-diff
 
+# Streaming diagnostics, watch rules, forwarding & archiving
+uniconn diag "ssh://root@node-01" --cmd "fru=ipmitool fru" --stream "dmesg=dmesg -w" \
+  --mode auto --watch-rule kernel_panic --archive-format tar.gz --sha256 --duration 120
+
+# Declarative Task DAG Orchestration (Plan -> Diff -> Apply)
+uniconn flow list deploy.py
+uniconn flow inspect deploy.py:deploy_flow --format tree
+uniconn flow plan deploy.py:deploy_flow -i fleet.yaml -g prod --check-drift --out plan.json --format diff
+uniconn flow run deploy.py:deploy_flow -i fleet.yaml -g prod --plan plan.json --strict-plan --mode barrier --batch-size 2
+
+# AST Policy-as-Code & HITL Approval Management
+uniconn policy parse "sudo find /var/tmp -exec rm -rf {} \;" --format panel
+uniconn policy eval "systemctl restart postgresql" --host prod-db-01 --env prod --role operator --sudo --preset prod-guard
+uniconn approval list --status PENDING --state-db ~/.uniconn/state.db
+uniconn approval approve appr_123456789abc --by operator --reason "Verified rollout"
+
+# Background task sessions (tmux / screen / nohup)
+uniconn bg-run "ssh://node-01" -c "stress-ng --cpu 4" --backend auto --instances 1
+uniconn bg-status "ssh://node-01" --format table
+uniconn bg-logs "ssh://node-01" --session-id SESSION_ID --follow
+uniconn bg-kill "ssh://node-01" --session-id SESSION_ID
+
+# Local socket mock server for offline testing
+uniconn mock-server ./cassettes/node.yaml --type ssh --host 127.0.0.1 --port 2222 --strict
+
 # Launch Official MCP Server for AI Agents (JSON-RPC 2.0 stdio)
 uniconn mcp --inventory fleet.yaml --allowlist "df,uptime,systemctl status,journalctl"
+```
+
+> Additional built-in commands: `facts`, `tail`, `bmc`, `template`, `exec-script`, `expect`, `serial-ports`, `ensure-authorized-key`, `ensure-sysctl`, and `cassette info|sanitize|verify`.
+
+---
+
+## 💻 Local Quickstart & Development
+
+Try `uniconn` without any external servers using `local://`, `uniconn mock-server`, or any script in `examples/`. Common development tasks use `uv` and `poethepoet`:
+
+```bash
+uv sync                 # Install all dependencies and optional extras
+uv run poe test         # Run the unit test suite
+uv run poe check        # Run lint (ruff) + typecheck (pyright) + architecture tests
+uv run poe bench        # Run core overhead benchmarks (SLA check)
+uv run poe docs-check   # Build Sphinx docs strictly (-W)
 ```
 
 ---
