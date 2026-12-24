@@ -11,13 +11,18 @@ from uniconn.config.models import ConnectionConfig
 from uniconn.transports._local import LocalTransport, _apply_windows_polyfills
 
 
-def _run_cmd(cmd: list[str], input_data: str | None = None) -> subprocess.CompletedProcess[str]:
+def _run_cmd(
+    cmd: list[str],
+    input_data: str | None = None,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Вспомогательный запуск команды через subprocess для прямой проверки полифиллов."""
     return subprocess.run(
         cmd,
         input=input_data,
         capture_output=True,
         text=True,
+        cwd=cwd,
     )
 
 
@@ -79,16 +84,16 @@ def test_echo_polyfill_basic_and_flags():
     assert proc3.stdout == "line1\nline2\ttab\n"
 
 
-def test_echo_polyfill_safety_against_injection():
+def test_echo_polyfill_safety_against_injection(tmp_path: Path):
     """Полифилл echo защищает от инъекций спецсимволов &, |, >, <."""
     dangerous_arg = "foo & dir | echo injected > should_not_exist.txt"
     cmd = _apply_windows_polyfills(["echo", dangerous_arg])
     assert cmd is not None
 
-    proc = _run_cmd(cmd)
+    proc = _run_cmd(cmd, cwd=tmp_path)
     assert proc.returncode == 0
     assert dangerous_arg in proc.stdout
-    assert not Path("should_not_exist.txt").exists()
+    assert not (tmp_path / "should_not_exist.txt").exists()
 
 
 def test_touch_polyfill_no_args_error(monkeypatch: pytest.MonkeyPatch):
@@ -110,10 +115,10 @@ def test_touch_polyfill_creates_file_and_ignores_flags(tmp_path: Path, monkeypat
     target1 = tmp_path / "sub" / "file1.txt"
     cmd1 = _apply_windows_polyfills(["touch", "-a", str(target1)])
     assert cmd1 is not None
-    proc1 = _run_cmd(cmd1)
+    proc1 = _run_cmd(cmd1, cwd=tmp_path)
     assert proc1.returncode == 0
     assert target1.exists()
-    assert not Path("-a").exists()
+    assert not (tmp_path / "-a").exists()
 
     # 2. touch -c nonexistent.txt не должен создавать отсутствующий файл
     target2 = tmp_path / "nonexistent.txt"
@@ -253,3 +258,85 @@ async def test_local_transport_integration_with_polyfills(tmp_path: Path):
         assert r5.stdout == "Item: Widget, Qty: 0007\n"
     finally:
         await transport.disconnect()
+
+
+def test_echo_polyfill_env_and_flag_combinations(monkeypatch: pytest.MonkeyPatch):
+    """echo корректно раскрывает $VAR/${VAR}, комбинирует флаги -ne/-E и не путает -n в середине строки."""
+    monkeypatch.setenv("UNICONN_ECHO_VAR", "alpha")
+
+    cmd_env = _apply_windows_polyfills(["echo", "$UNICONN_ECHO_VAR", "${UNICONN_ECHO_VAR}_2", "$UNSET_XYZ"])
+    assert cmd_env is not None
+    p_env = _run_cmd(cmd_env)
+    assert p_env.returncode == 0
+    assert p_env.stdout == "alpha alpha_2 $UNSET_XYZ\n"
+
+    cmd_ne_env = _apply_windows_polyfills(["echo", "-ne", r"$UNICONN_ECHO_VAR\tline"])
+    assert cmd_ne_env is not None
+    p_ne_env = _run_cmd(cmd_ne_env)
+    assert p_ne_env.returncode == 0
+    assert p_ne_env.stdout == "alpha\tline"
+
+    cmd_disable_esc = _apply_windows_polyfills(["echo", "-e", "-E", r"a\nb"])
+    assert cmd_disable_esc is not None
+    p_disable_esc = _run_cmd(cmd_disable_esc)
+    assert p_disable_esc.returncode == 0
+    assert p_disable_esc.stdout == r"a\nb" + "\n"
+
+    cmd_mid_flag = _apply_windows_polyfills(["echo", "hello", "-n", "world"])
+    assert cmd_mid_flag is not None
+    p_mid_flag = _run_cmd(cmd_mid_flag)
+    assert p_mid_flag.returncode == 0
+    assert p_mid_flag.stdout == "hello -n world\n"
+
+
+def test_touch_existing_file_and_cat_large_file_and_dir(tmp_path: Path):
+    """touch не усекает существующий файл, а cat читает >64 KiB и возвращает ошибку на каталог."""
+    import os
+
+    existing = tmp_path / "keep.txt"
+    existing.write_text("preserve me", encoding="utf-8")
+    old_ts = 1_600_000_000
+    os.utime(existing, (old_ts, old_ts))
+
+    cmd_touch = _apply_windows_polyfills(["touch", str(existing)])
+    assert cmd_touch is not None
+    p_touch = _run_cmd(cmd_touch)
+    assert p_touch.returncode == 0
+    assert existing.read_text(encoding="utf-8") == "preserve me"
+    assert existing.stat().st_mtime > old_ts
+
+    big_file = tmp_path / "big.txt"
+    payload = "0123456789ABCDEF" * 9000  # 144 KB > 64 KiB chunk size
+    big_file.write_text(payload, encoding="utf-8")
+    cmd_cat_big = _apply_windows_polyfills(["cat", str(big_file)])
+    assert cmd_cat_big is not None
+    p_cat_big = _run_cmd(cmd_cat_big)
+    assert p_cat_big.returncode == 0
+    assert p_cat_big.stdout == payload
+
+    cmd_cat_dir = _apply_windows_polyfills(["cat", str(tmp_path)])
+    assert cmd_cat_dir is not None
+    p_cat_dir = _run_cmd(cmd_cat_dir)
+    assert p_cat_dir.returncode == 1
+    assert "No such file or directory" in p_cat_dir.stderr
+
+
+def test_true_false_and_no_literal_newlines_in_polyfill_cmds():
+    """true/false возвращают коды 0/1, а команды полифиллов не содержат буквальных переводов строк."""
+    from uniconn.transports._local import _POLYFILL_CMDS
+
+    for name in _POLYFILL_CMDS:
+        if name == "python3":
+            continue
+        cmd = _apply_windows_polyfills([name, "arg"])
+        assert cmd is not None
+        assert cmd[1] == "-S"
+        assert all("\n" not in part and "\r" not in part for part in cmd)
+
+    cmd_true = _apply_windows_polyfills(["true"])
+    cmd_false = _apply_windows_polyfills(["false"])
+    assert cmd_true is not None and cmd_false is not None
+    p_true = _run_cmd(cmd_true)
+    p_false = _run_cmd(cmd_false)
+    assert p_true.returncode == 0 and p_true.stdout == ""
+    assert p_false.returncode == 1 and p_false.stdout == ""

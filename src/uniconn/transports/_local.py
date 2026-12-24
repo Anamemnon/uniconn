@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import builtins
 import contextlib
 import os
@@ -121,17 +120,17 @@ def _safe_which(binary: str) -> str | None:
 
 
 def _py_cmd(script: str, args: Sequence[str] = ()) -> list[str]:
-    """Сформировать команду Python без переводов строк для безопасного исполнения через cmd.exe."""
-    encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
-    runner = f"import base64; exec(base64.b64decode('{encoded}'))"
-    return [sys.executable, "-c", runner, *args]
+    """Сформировать команду python -S -c без переводов строк для быстрого запуска на Windows."""
+    if "\n" in script:
+        script = f"exec({script!r})"
+    return [sys.executable, "-S", "-c", script, *args]
 
 
-_PWD_POLYFILL_SCRIPT = r"""import os, sys
-sys.stdout.buffer.write((os.getcwd() + "\n").encode("utf-8"))
-"""
+_PWD_POLYFILL_SCRIPT = r"""import os,sys;sys.stdout.buffer.write((os.getcwd()+"\n").encode("utf-8"))"""
 
-_ECHO_POLYFILL_SCRIPT = r"""import os, sys, re
+_ECHO_FAST_SCRIPT = r"""import sys;sys.stdout.buffer.write((" ".join(sys.argv[1:])+"\n").encode("utf-8"))"""
+
+_ECHO_POLYFILL_SCRIPT = r"""import sys
 args = sys.argv[1:]
 newline = True
 escapes = False
@@ -148,21 +147,26 @@ while args and args[0].startswith("-") and len(args[0]) > 1:
     else:
         break
 text = " ".join(args)
-text = re.sub(
-    r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
-    lambda m: os.environ.get(m.group(1) or m.group(2), m.group(0)),
-    text,
-)
-if escapes:
-    text = re.sub(
-        r'\\([abfnrtv\'"]|[0-7]{1,3}|x[0-9a-fA-F]{1,2})',
-        lambda m: bytes(m.group(0), 'ascii').decode('unicode_escape', errors='replace'),
-        text,
-    )
+has_var = "$" in text
+if has_var or escapes:
+    import re
+    if has_var:
+        import os
+        text = re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+            lambda m: os.environ.get(m.group(1) or m.group(2), m.group(0)),
+            text,
+        )
+    if escapes:
+        text = re.sub(
+            r'\\([abfnrtv\'"]|[0-7]{1,3}|x[0-9a-fA-F]{1,2})',
+            lambda m: bytes(m.group(0), 'ascii').decode('unicode_escape', errors='replace'),
+            text,
+        )
 sys.stdout.buffer.write(text.encode("utf-8") + (b"\n" if newline else b""))
 """
 
-_TOUCH_POLYFILL_SCRIPT = r"""import sys, pathlib
+_TOUCH_POLYFILL_SCRIPT = r"""import os, sys
 args = sys.argv[1:]
 no_create = False
 files = []
@@ -175,36 +179,39 @@ if not files:
     sys.stderr.write("touch: missing file operand\n")
     sys.exit(1)
 for f in files:
-    p = pathlib.Path(f)
-    if p.exists():
-        p.touch()
+    if os.path.exists(f):
+        os.utime(f, None)
     elif not no_create:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.touch()
+        parent = os.path.dirname(f)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        with open(f, "ab"):
+            pass
 """
 
-_CAT_POLYFILL_SCRIPT = r"""import sys, shutil, pathlib
+_CAT_POLYFILL_SCRIPT = r"""import os, sys
 files = sys.argv[1:] or ["-"]
 exit_code = 0
+w = sys.stdout.buffer.write
 for f in files:
     if f == "-":
-        shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)
+        while (chunk := sys.stdin.buffer.read(65536)):
+            w(chunk)
+    elif not os.path.isfile(f):
+        sys.stderr.write(f"cat: {f}: No such file or directory\n")
+        exit_code = 1
     else:
-        p = pathlib.Path(f)
-        if not p.is_file():
-            sys.stderr.write(f"cat: {f}: No such file or directory\n")
+        try:
+            with open(f, "rb") as fp:
+                while (chunk := fp.read(65536)):
+                    w(chunk)
+        except OSError as e:
+            sys.stderr.write(f"cat: {f}: {e}\n")
             exit_code = 1
-        else:
-            try:
-                with open(p, "rb") as fp:
-                    shutil.copyfileobj(fp, sys.stdout.buffer)
-            except OSError as e:
-                sys.stderr.write(f"cat: {f}: {e}\n")
-                exit_code = 1
 sys.exit(exit_code)
 """
 
-_TAIL_POLYFILL_SCRIPT = r"""import sys, collections, pathlib
+_TAIL_POLYFILL_SCRIPT = r"""import collections, sys
 args = sys.argv[1:]
 n = 10
 files = []
@@ -306,6 +313,11 @@ sys.stdout.buffer.write("".join(out).encode("utf-8"))
 _POLYFILL_CMDS = ("cat", "printf", "tail", "pwd", "touch", "echo", "python3", "true", "false")
 
 
+def _is_echo_flag(token: str) -> bool:
+    """Проверить, является ли первый аргумент echo набором флагов (-n/-e/-E)."""
+    return len(token) > 1 and token[0] == "-" and all(c in "neE" for c in token[1:])
+
+
 def _apply_windows_polyfills(parts: list[str]) -> list[str] | None:
     """Эмулировать стандартные POSIX-команды на Windows через Python или встроенные утилиты.
 
@@ -325,7 +337,10 @@ def _apply_windows_polyfills(parts: list[str]) -> list[str] | None:
         return _py_cmd(_PWD_POLYFILL_SCRIPT)
 
     if first == "echo":
-        return _py_cmd(_ECHO_POLYFILL_SCRIPT, parts[1:])
+        echo_args = parts[1:]
+        if (not echo_args or not _is_echo_flag(echo_args[0])) and not any("$" in a for a in echo_args):
+            return _py_cmd(_ECHO_FAST_SCRIPT, echo_args)
+        return _py_cmd(_ECHO_POLYFILL_SCRIPT, echo_args)
 
     if first == "touch":
         return _py_cmd(_TOUCH_POLYFILL_SCRIPT, parts[1:])
@@ -340,10 +355,10 @@ def _apply_windows_polyfills(parts: list[str]) -> list[str] | None:
         return _py_cmd(_PRINTF_POLYFILL_SCRIPT, parts[1:])
 
     if first == "true":
-        return [sys.executable, "-c", ""]
+        return _py_cmd("")
 
     if first == "false":
-        return [sys.executable, "-c", "import sys; sys.exit(1)"]
+        return _py_cmd("raise SystemExit(1)")
 
     return None
 

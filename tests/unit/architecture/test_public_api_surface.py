@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -273,22 +274,22 @@ def test_examples_use_only_public_uniconn_imports() -> None:
                     )
 
 
-async def test_all_examples_execute_main_cleanly() -> None:
+@pytest.mark.parametrize(
+    "py_path",
+    _iter_example_py_files(Path(__file__).resolve().parents[3]),
+    ids=lambda p: p.name,
+)
+async def test_all_examples_execute_main_cleanly(py_path: Path) -> None:
     """Проверить, что каждый пример в examples/*.py успешно импортируется и выполняет main()."""
     import asyncio
     import importlib.util
-    from pathlib import Path
 
-    root_dir = Path(__file__).resolve().parents[3]
-    py_files = _iter_example_py_files(root_dir)
-
-    for py_path in py_files:
-        spec = importlib.util.spec_from_file_location(f"examples.{py_path.stem}", py_path)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        assert hasattr(module, "main"), f"{py_path.name} must define an async main() entrypoint"
-        await asyncio.wait_for(module.main(), timeout=30.0)
+    spec = importlib.util.spec_from_file_location(f"examples.{py_path.stem}", py_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert hasattr(module, "main"), f"{py_path.name} must define an async main() entrypoint"
+    await asyncio.wait_for(module.main(), timeout=30.0)
 
 
 async def test_shell_and_background_examples_win32_branches(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -681,13 +682,23 @@ def test_lazy_module_isolation_hooks_sync_and_pool() -> None:
             "assert 'uniconn.background' not in sys.modules"
         ),
     ]
-    for code in snippets:
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            capture_output=True,
-            text=True,
-            timeout=30,
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run_snippet(code: str) -> tuple[str, subprocess.CompletedProcess[str]]:
+        return (
+            code,
+            subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ),
         )
+
+    with ThreadPoolExecutor(max_workers=len(snippets)) as executor:
+        results = list(executor.map(_run_snippet, snippets))
+
+    for code, proc in results:
         assert proc.returncode == 0, f"Isolation snippet failed:\n{code}\nstderr:\n{proc.stderr}"
 
 

@@ -64,3 +64,18 @@ def mock_transport(mocker):
     transport.connect = mocker.AsyncMock()
     transport.disconnect = mocker.AsyncMock()
     return transport
+
+
+@pytest.fixture
+def no_retry_wait(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """Отключить backoff-задержку RetryMiddleware в unit-тестах и вернуть журнал вызовов."""
+    from tenacity import wait_none
+
+    calls: list[dict[str, object]] = []
+
+    def _no_wait(**kw: object):
+        calls.append(kw)
+        return wait_none()
+
+    monkeypatch.setattr("uniconn.core._middlewares.wait_exponential_jitter", _no_wait)
+    return calls

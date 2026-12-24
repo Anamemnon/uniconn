@@ -339,7 +339,9 @@ class TestAuthErrorResilience:
     """AuthenticationError не ретраится и не размыкает CircuitBreaker."""
 
     @pytest.mark.asyncio
-    async def test_auth_error_skips_retries_and_circuit_breaker_in_run_and_stream(self) -> None:
+    async def test_auth_error_skips_retries_and_circuit_breaker_in_run_and_stream(
+        self, no_retry_wait: list[dict[str, object]]
+    ) -> None:
         from uniconn.exceptions import AuthenticationError
 
         cb = CircuitBreaker(failure_threshold=1, recovery_timeout=60.0)

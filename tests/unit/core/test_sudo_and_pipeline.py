@@ -544,12 +544,9 @@ async def test_sudo_middleware_does_not_cache_nopasswd_on_generic_sudo_error() -
 
 @pytest.mark.asyncio
 async def test_retry_middleware_logs_disconnect_error_and_continues_retry(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture, no_retry_wait: list[dict[str, object]]
 ) -> None:
     """Сбой disconnect() внутри RetryMiddleware логируется, но не срывает повторную попытку."""
-    from tenacity import wait_none
-
-    monkeypatch.setattr("uniconn.core._middlewares.wait_exponential_jitter", lambda **_kw: wait_none())
     conn = Connection.from_uri("local://", retry_attempts=2)
     conn.logger.setLevel(logging.DEBUG)
     mock_transport = MagicMock()
@@ -575,6 +572,7 @@ async def test_retry_middleware_logs_disconnect_error_and_continues_retry(
     assert res.exit_code == 0
     assert res.text == "up"
     assert attempts == 2
+    assert no_retry_wait, "Patching uniconn.core._middlewares.wait_exponential_jitter must be honored"
     conn.transport.disconnect.assert_awaited_once()
     assert any(
         "command.retry_disconnect_failed" in r.getMessage() or "broken socket" in r.getMessage()
@@ -761,7 +759,9 @@ def test_coerce_hitl_policy_preserves_duck_typed_fields() -> None:
 
 
 @pytest.mark.asyncio
-async def test_zero_timeout_and_cancelled_error_and_retry_order() -> None:
+async def test_zero_timeout_and_cancelled_error_and_retry_order(
+    no_retry_wait: list[dict[str, object]],
+) -> None:
     """Явный timeout=0.0 сохраняется, CancelledError не вызывает on_error, а Retry коннектится после backoff."""
     seen_timeouts: list[float | None] = []
     hook_errors: list[str] = []
@@ -799,6 +799,7 @@ async def test_zero_timeout_and_cancelled_error_and_retry_order() -> None:
     res = await conn.run("zero_to", timeout=0.0)
     assert res.ok
     assert seen_timeouts[0] == 0.0
+    assert no_retry_wait
     assert lifecycle_events == ["fail_run", "disconnect", "connect", "ok_run"]
 
     with pytest.raises(asyncio.CancelledError):

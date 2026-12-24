@@ -279,20 +279,29 @@ async def test_signal_stop_guard_and_aborted_cancel_still_archives(tmp_path: Pat
         return_value=PingResult(host="srv-1", alive=True, latency_ms=1.0, transport="local")
     )
 
+    stream_started = asyncio.Event()
+
     async def slow_stream(cmd: str, **kwargs: Any) -> AsyncIterator[str]:
         del cmd, kwargs
         yield "boot line\n"
+        stream_started.set()
         await asyncio.sleep(30.0)
 
     conn.stream = slow_stream  # type: ignore[method-assign]
 
     stopped_reasons: list[str] = []
-    guard = SignalStopGuard(lambda reason: stopped_reasons.append(reason))
+    stopped_evt = asyncio.Event()
+
+    def _on_stop(reason: str) -> None:
+        stopped_reasons.append(reason)
+        stopped_evt.set()
+
+    guard = SignalStopGuard(_on_stop)
     loop = asyncio.get_running_loop()
     guard.install(loop)
     try:
         guard._handle_loop_signal(signal.SIGINT)
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(stopped_evt.wait(), timeout=1.0)
         assert stopped_reasons == ["signal:SIGINT"]
     finally:
         guard.uninstall()
@@ -305,7 +314,7 @@ async def test_signal_stop_guard_and_aborted_cancel_still_archives(tmp_path: Pat
             archive_path=arch_path,
             fsync_realtime=False,
         ) as diag:
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(stream_started.wait(), timeout=1.0)
             diag.request_stop("signal:SIGINT")
             assert await diag.wait_until_stopped(timeout=1.0) is True
             raise asyncio.CancelledError

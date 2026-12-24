@@ -74,7 +74,9 @@ class TestOtelTracingHook:
         assert any("ExecutionError" in exc for exc in span.exceptions)
 
     @pytest.mark.asyncio
-    async def test_retry_middleware_adds_retry_events_to_active_span(self) -> None:
+    async def test_retry_middleware_adds_retry_events_to_active_span(
+        self, no_retry_wait: list[dict[str, object]]
+    ) -> None:
         """При сбоях сети RetryMiddleware добавляет события command.retry в активный span."""
         tracer = InMemoryTracer()
         conn = Connection.from_uri("local://", retry_attempts=2)

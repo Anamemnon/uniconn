@@ -18,7 +18,7 @@ from uniconn.result import Result
 from uniconn.sync.connection import SyncConnection
 
 
-def _make_transport(stream_lines: list[str] | None = None, stream_delay: float = 0.0):
+def _make_transport(stream_lines: list[str] | None = None):
     """Мок транспорта для Connection."""
     transport = AsyncMock()
     transport.name = "mock"
@@ -34,8 +34,6 @@ def _make_transport(stream_lines: list[str] | None = None, stream_delay: float =
     def _stream(command, timeout=None, **kwargs):
         async def _gen():
             for line in lines:
-                if stream_delay:
-                    await asyncio.sleep(stream_delay)
                 yield line
 
         return _gen()
@@ -87,21 +85,40 @@ class TestSyncStream:
 
     def test_stream_is_incremental(self):
         """Первая строка отдаётся до завершения команды (нет буферизации)."""
-        # Задержка перед КАЖДОЙ строкой: при старом поведении (сбор всего
-        # вывода до первого yield) первая строка пришла бы через 2 * delay
-        delay = 0.3
-        transport = _make_transport(stream_lines=["first", "second"],
-                                    stream_delay=delay)
+        gate_holder: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        second_yielded = threading.Event()
+
+        def _stream(command, timeout=None, **kwargs):
+            async def _gen():
+                gate = asyncio.Event()
+                gate_holder.append((asyncio.get_running_loop(), gate))
+                yield "first"
+                await asyncio.wait_for(gate.wait(), timeout=2.0)
+                second_yielded.set()
+                yield "second"
+
+            return _gen()
+
+        transport = _make_transport()
+        transport.stream = _stream
         sync = _make_sync(transport)
         try:
-            start = time.monotonic()
             iterator = sync.stream("cmd")
-            first = next(iterator)
-            elapsed = time.monotonic() - start
-            assert first == "first"
-            assert elapsed < 2 * delay
+            assert next(iterator) == "first"
+            # Пока gate закрыт, "second" гарантированно не произведена (нет буферизации).
+            assert not second_yielded.is_set()
+            loop, gate = gate_holder[0]
+            loop.call_soon_threadsafe(gate.set)
             assert list(iterator) == ["second"]
+            assert second_yielded.is_set()
         finally:
+            if gate_holder:
+                loop, gate = gate_holder[0]
+                try:
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(gate.set)
+                except RuntimeError:
+                    pass
             sync.close()
 
     def test_stream_error_propagates(self):
@@ -252,21 +269,19 @@ class TestEventLoopPortalStabilityAndResilience:
         from uniconn.exceptions import TimeoutError as UniconnTimeoutError
 
         portal = EventLoopPortal(owner_name="TimeoutTestPortal")
-        cancelled = False
+        cancelled = threading.Event()
 
         async def _hanging_task():
-            nonlocal cancelled
             try:
                 await asyncio.sleep(10.0)
             except asyncio.CancelledError:
-                cancelled = True
+                cancelled.set()
                 raise
 
         with pytest.raises(UniconnTimeoutError, match=r"timed out after 0\.05s"):
             portal.call(_hanging_task(), timeout=0.05)
 
-        time.sleep(0.05)
-        assert cancelled, "Зависшая корутина не была отменена при таймауте portal.call"
+        assert cancelled.wait(timeout=1.0), "Зависшая корутина не была отменена при таймауте portal.call"
 
     def test_iter_async_timeout_raises_domain_timeout(self):
         """portal.iter_async() с timeout выбрасывает TimeoutError при задержке следующего элемента."""
@@ -287,7 +302,7 @@ class TestEventLoopPortalStabilityAndResilience:
     def test_iter_async_early_break_triggers_aclose(self):
         """При досрочном выходе из синхронного цикла вызывается aclose() асинхронного генератора."""
         portal = EventLoopPortal(owner_name="AclosePortal")
-        aclose_called = False
+        aclose_called = threading.Event()
 
         class TrackedGen:
             def __aiter__(self):
@@ -302,15 +317,13 @@ class TestEventLoopPortalStabilityAndResilience:
                 return self.i
 
             async def aclose(self):
-                nonlocal aclose_called
-                aclose_called = True
+                aclose_called.set()
 
         for item in portal.iter_async(TrackedGen(), buffer_size=5):
             if item == 3:
                 break
 
-        time.sleep(0.05)
-        assert aclose_called, "aclose() не был вызван при досрочном прерывании iter_async"
+        assert aclose_called.wait(timeout=1.0), "aclose() не был вызван при досрочном прерывании iter_async"
 
     def test_iter_async_yields_exception_instances_and_re_raises_real_errors(self):
         """iter_async возвращает yield-исключения как данные, а реальные ошибки пробрасывает."""

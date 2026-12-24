@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 _ACTIVE_DIAGNOSTIC_PROBE: ContextVar[bool] = ContextVar(
     "_active_diagnostic_probe", default=False
 )
+_DEFAULT_WAIT_EXPONENTIAL_JITTER = wait_exponential_jitter
 
 HookEvent = Literal["before_run", "after_run", "on_error"]
 BeforeRunHook = Callable[..., Awaitable[None] | None]
@@ -968,6 +969,19 @@ def _is_ssh_channel_limit_error(exc: BaseException) -> bool:
     )
 
 
+def _resolve_retry_wait_fn() -> Any:
+    """Выбрать стратегию ожидания с учётом monkeypatch на _middlewares, connection или pipeline."""
+    candidates = (
+        wait_exponential_jitter,
+        getattr(sys.modules.get("uniconn.core.connection"), "wait_exponential_jitter", None),
+        getattr(sys.modules.get("uniconn.core.pipeline"), "wait_exponential_jitter", None),
+    )
+    for candidate in candidates:
+        if candidate is not None and candidate is not _DEFAULT_WAIT_EXPONENTIAL_JITTER and callable(candidate):
+            return candidate
+    return _DEFAULT_WAIT_EXPONENTIAL_JITTER
+
+
 class RetryMiddleware:
     """Выполняет повторные попытки (Exponential Backoff + Jitter) с переподключением транспорта."""
 
@@ -1016,15 +1030,7 @@ class RetryMiddleware:
         is_adaptive_pool_conn = bool(
             self._conn.config.options.get("_adaptive_session_pool", False)
         )
-        conn_mod = sys.modules.get("uniconn.core.connection")
-        pipe_mod = sys.modules.get("uniconn.core.pipeline")
-        conn_wait = getattr(conn_mod, "wait_exponential_jitter", wait_exponential_jitter)
-        pipe_wait = getattr(pipe_mod, "wait_exponential_jitter", wait_exponential_jitter)
-        wait_fn = (
-            conn_wait
-            if conn_wait is not wait_exponential_jitter
-            else (pipe_wait if pipe_wait is not wait_exponential_jitter else wait_exponential_jitter)
-        )
+        wait_fn = _resolve_retry_wait_fn()
 
         log_cmd = "***SENSITIVE***" if request.sensitive else repr(request.command)
         result: Result | None = None
