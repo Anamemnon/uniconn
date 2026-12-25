@@ -105,6 +105,21 @@ def _detect_builtin_syntax_errors(command: str) -> list[str]:
     in_backtick = False
     escape = False
     paren_depth = 0
+    brace_depth = 0
+    case_depth = 0
+    word_buf: list[str] = []
+
+    def _flush_word() -> None:
+        nonlocal case_depth
+        if not word_buf:
+            return
+        word = "".join(word_buf)
+        word_buf.clear()
+        if word == "case":
+            case_depth += 1
+        elif word == "esac" and case_depth > 0:
+            case_depth -= 1
+
     for ch in command:
         if escape:
             escape = False
@@ -122,10 +137,29 @@ def _detect_builtin_syntax_errors(command: str) -> list[str]:
             in_backtick = not in_backtick
             continue
         if not in_single and not in_double:
+            if ch.isalnum() or ch == "_":
+                word_buf.append(ch)
+            else:
+                _flush_word()
             if ch == "(":
                 paren_depth += 1
             elif ch == ")":
+                if paren_depth == 0 and case_depth > 0:
+                    continue
                 paren_depth -= 1
+                if paren_depth < 0:
+                    errors.append("Unmatched closing parenthesis ')' in POSIX shell command")
+                    paren_depth = 0
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+                if brace_depth < 0:
+                    errors.append("Unmatched closing brace '}' in POSIX shell command")
+                    brace_depth = 0
+    _flush_word()
+    if escape:
+        errors.append("Trailing dangling backslash '\\' in POSIX shell command")
     if in_single:
         errors.append("Unclosed single quote in POSIX shell command")
     if in_double:
@@ -134,6 +168,8 @@ def _detect_builtin_syntax_errors(command: str) -> list[str]:
         errors.append("Unclosed backtick command substitution in POSIX shell command")
     if paren_depth > 0:
         errors.append("Unclosed parenthesis '(' in POSIX shell command")
+    if brace_depth > 0:
+        errors.append("Unclosed brace '{' in POSIX shell command")
     return errors
 
 
@@ -221,6 +257,7 @@ def extract_subshell_commands(
         i = 0
         n = len(text)
         in_single = False
+        in_double = False
         escape = False
         while i < n:
             ch = text[i]
@@ -232,8 +269,12 @@ def extract_subshell_commands(
                 escape = True
                 i += 1
                 continue
-            if ch == "'":
+            if ch == "'" and not in_double:
                 in_single = not in_single
+                i += 1
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
                 i += 1
                 continue
             if not in_single:
@@ -241,7 +282,7 @@ def extract_subshell_commands(
                     ch in ("$", "<", ">")
                     and i + 1 < n
                     and text[i + 1] == "("
-                    and (ch == "$" or i == 0 or text[i - 1] not in ("<", ">"))
+                    and (ch == "$" or (not in_double and (i == 0 or text[i - 1] not in ("<", ">"))))
                 ):
                     if ch == "$" and i + 2 < n and text[i + 2] == "(":
                         arith_inner, i = _scan_arith_inner(text, i + 3)

@@ -227,7 +227,7 @@ class CommandPipeline:
         try:
             await handler(request)
         except CircuitOpenError as exc:
-            await self._invoke_on_error(exc, request.command)
+            await self._invoke_on_error(exc, "***REDACTED***" if request.sensitive else request.command)
             raise
         return reached_terminal and not request.dry_run
 
@@ -264,7 +264,7 @@ class CommandPipeline:
         except Exception as exc:
             if cb is not None and is_transient_connection_error(exc):
                 cb.record_failure()
-            await self._invoke_on_error(exc, cmd_label)
+            await self._invoke_on_error(exc, "***REDACTED***" if sensitive else cmd_label)
             raise
         finally:
             if completed_normally and cb is not None:

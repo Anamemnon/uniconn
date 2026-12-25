@@ -5,9 +5,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from pydantic import SecretStr
-
-from ..._logging import SecretMaskingFilter
+from ..._logging import SecretMaskingFilter, sanitize_nested_value
+from ...config.models import collect_config_secrets
 from ...exceptions import CassetteMissError, UniconnError
 from .models import (
     _ERROR_MAP,
@@ -55,19 +54,32 @@ class _CassetteMatchingMixin:
         return True
 
     def _known_secrets(self) -> list[str]:
-        secrets: list[str] = []
-        for val in (
-            self.config.password,
-            self.config.passphrase,
-            self.config.options.get("sudo_password"),
-        ):
-            if isinstance(val, SecretStr):
-                raw = val.get_secret_value()
-                if raw:
-                    secrets.append(raw)
-            elif isinstance(val, str) and val:
-                secrets.append(val)
-        return secrets
+        return collect_config_secrets(self.config)
+
+    def _sanitize_nested(self, value: Any) -> Any:
+        if not self._mask_secrets:
+            return value
+        sanitized = sanitize_nested_value(value)
+        secrets = self._known_secrets()
+        if not secrets:
+            return sanitized
+
+        def _scrub(node: Any) -> Any:
+            if isinstance(node, str):
+                out = node
+                for secret in secrets:
+                    if secret in out:
+                        out = out.replace(secret, "***REDACTED***")
+                return out
+            if isinstance(node, list):
+                return [_scrub(x) for x in node]
+            if isinstance(node, tuple):
+                return tuple(_scrub(x) for x in node)
+            if isinstance(node, dict):
+                return {k: _scrub(v) for k, v in node.items()}
+            return node
+
+        return _scrub(sanitized)
 
     def _sanitize_text(self, text: str, *, normalize: bool = False) -> str:
         if not text:

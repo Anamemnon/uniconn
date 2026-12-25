@@ -161,7 +161,13 @@ class MCPHostRegistry:
         seen_names: set[str] = set()
 
         if inventory is not None:
-            raw_entries = InventoryLoader.load_file(inventory, host=host, group=group)
+            inv_path = Path(inventory).resolve()
+            raw_entries = InventoryLoader.load_file(
+                inv_path,
+                host=host,
+                group=group,
+                base_dir=inv_path.parent,
+            )
             for idx, item in enumerate(raw_entries, start=1):
                 entry = cls._build_entry_from_dict(item, fallback_index=idx)
                 entries.append(entry)

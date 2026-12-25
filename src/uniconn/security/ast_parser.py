@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import shlex
 from typing import Literal
@@ -531,8 +532,11 @@ class CommandASTParser:
             break
         return idx, None
 
-    @staticmethod
+    _ENV_OPTS_WITH_ARG: frozenset[str] = frozenset({"-u", "--unset", "-C", "--chdir", "-a", "--argv0"})
+
+    @classmethod
     def _consume_env_wrapper(
+        cls,
         tokens: list[str],
         idx: int,
         wrappers: list[str],
@@ -546,6 +550,17 @@ class CommandASTParser:
             cur = tokens[idx]
             if cur in ("-S", "--split-string") and idx + 1 < n:
                 return idx, (tokens[idx + 1], (*wrappers, "env -S"), False), True
+            if cur in cls._ENV_OPTS_WITH_ARG and idx + 1 < n:
+                if cur in ("-C", "--chdir"):
+                    env_assignments["__UNICONN_ENV_CHDIR__"] = tokens[idx + 1]
+                idx += 2
+                continue
+            if cur.startswith(("--chdir=", "-C")) and len(cur) > 2:
+                chdir_val = cur.split("=", 1)[1] if cur.startswith("--chdir=") else cur[2:]
+                if chdir_val:
+                    env_assignments["__UNICONN_ENV_CHDIR__"] = chdir_val
+                idx += 1
+                continue
             if cur.startswith("-"):
                 idx += 1
                 continue
@@ -789,7 +804,7 @@ class CommandASTParser:
 
         if exec_name == "find":
             for i, arg in enumerate(rest):
-                if arg in ("-exec", "-execdir", "-ok") and i + 1 < len(rest):
+                if arg in ("-exec", "-execdir", "-ok", "-okdir") and i + 1 < len(rest):
                     exec_tokens = [t for t in rest[i + 1 :] if t != "{}"]
                     trimmed: list[str] = []
                     for sub_tok in exec_tokens:
@@ -885,6 +900,7 @@ class CommandASTParser:
             var_table=var_table,
             obfuscation_reasons=obfuscation_reasons,
         )
+        env_chdir = env_assignments.pop("__UNICONN_ENV_CHDIR__", None)
         segment_obf = segment_obf or wrapper_obf
         if early_nested is not None:
             return [], [early_nested], False
@@ -988,6 +1004,15 @@ class CommandASTParser:
                         msg = f"Here-string script execution into interpreter {exec_name!r}"
                         if msg not in obfuscation_reasons:
                             obfuscation_reasons.append(msg)
+
+        if env_chdir and not _is_interpreter_binary(exec_name):
+            resolved_args: list[str] = []
+            for pa in pos_args:
+                if pa and not pa.startswith(("/", "~", "-")):
+                    resolved_args.append(posixpath.join(env_chdir, pa))
+                else:
+                    resolved_args.append(pa)
+            pos_args = resolved_args
 
         atom = AtomicCommand(
             executable=exec_name,

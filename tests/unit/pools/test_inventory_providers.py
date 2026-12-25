@@ -303,18 +303,18 @@ class TestMCPHostRegistryDynamicProvider:
             "    transport: local\n"
             "    host: node-1\n"
             "    options:\n"
-            "      note: env://OUTER_LITERAL_TAG\n",
+            "      api_token: env://OUTER_LITERAL_TAG\n",
             encoding="utf-8",
         )
 
         pool = await ConnectionPool.from_inventory(inv_file)
         assert len(pool.targets) == 1
         conn = pool.targets[0]
-        assert conn.config.options["note"] == "file:///nonexistent/should_not_be_read"  # type: ignore[union-attr]
+        assert conn.config.options["api_token"] == "file:///nonexistent/should_not_be_read"  # type: ignore[union-attr]
 
         registry = await MCPHostRegistry.from_provider(inv_file)
         entry = registry.get_entry("node-1")
-        assert entry.raw_config["options"]["note"] == "file:///nonexistent/should_not_be_read"
+        assert entry.raw_config["options"]["api_token"] == "file:///nonexistent/should_not_be_read"
 
     @pytest.mark.asyncio
     async def test_inventory_factory_plugin_and_missing_plugin_error(self) -> None:
@@ -567,4 +567,36 @@ def test_inventory_loader_parse_data_defaults() -> None:
     assert parsed[0]["host"] == "10.0.0.1"
     assert parsed[0]["username"] == "admin"
     assert parsed[0]["port"] == 2222
+
+
+def test_inventory_loader_resolves_secrets_only_in_secret_fields(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """InventoryLoader does not resolve file:// or env:// in non-secret fields like description/tags."""
+    from uniconn import InventoryLoader
+
+    monkeypatch.setenv("UNICONN_INV_PASS", "resolved-pw")
+    secret_file = tmp_path / "note.txt"
+    secret_file.write_text("SHOULD_NOT_LEAK", encoding="utf-8")
+
+    inv_data = {
+        "hosts": {
+            "app1": {
+                "transport": "ssh",
+                "host": "10.0.0.5",
+                "password": "env://UNICONN_INV_PASS",
+                "description": f"file://{secret_file}",
+                "options": {
+                    "api_token": "env://UNICONN_INV_PASS",
+                    "banner": f"file://{secret_file}",
+                },
+            }
+        }
+    }
+    parsed = InventoryLoader.parse_data(inv_data, base_dir=tmp_path)
+    assert parsed[0]["password"] == "resolved-pw"
+    assert parsed[0]["options"]["api_token"] == "resolved-pw"
+    assert parsed[0]["description"] == f"file://{secret_file}"
+    assert parsed[0]["options"]["banner"] == f"file://{secret_file}"
+
 

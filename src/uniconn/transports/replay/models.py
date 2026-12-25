@@ -16,7 +16,9 @@ from typing import Annotated, Any, Literal, Self
 import yaml
 from pydantic import BaseModel, Field
 
+from ..._logging import sanitize_nested_value
 from ..._utils import compute_unified_diff
+from ...core._regex_safety import validate_safe_regex
 from ...exceptions import (
     AuthenticationError,
     BMCCapabilityError,
@@ -278,7 +280,7 @@ class Cassette(BaseModel):
             rules.append((_IPV4_RE, "<IP_REDACTED>"))
         if custom_patterns:
             for pat, repl in custom_patterns.items():
-                compiled = re.compile(pat) if isinstance(pat, str) else pat
+                compiled = validate_safe_regex(pat) if isinstance(pat, str) else pat
                 rules.append((compiled, repl))
 
         if not rules:
@@ -299,6 +301,22 @@ class Cassette(BaseModel):
         if self.host and redact_ips:
             self.host = _sub(self.host)
 
+        def _apply_rules_nested(val: Any) -> Any:
+            if isinstance(val, str):
+                return _sub(val) or ""
+            if isinstance(val, list):
+                return [_apply_rules_nested(x) for x in val]
+            if isinstance(val, tuple):
+                return tuple(_apply_rules_nested(x) for x in val)
+            if isinstance(val, dict):
+                return {k: _apply_rules_nested(v) for k, v in val.items()}
+            return val
+
+        def _sub_nested(val: Any) -> Any:
+            if redact_tokens:
+                val = sanitize_nested_value(val)
+            return _apply_rules_nested(val)
+
         for it in self.interactions:
             if isinstance(it, RecordedExecInteraction):
                 it.command = _sub(it.command) or ""
@@ -308,11 +326,15 @@ class Cassette(BaseModel):
                     it.cwd = _sub(it.cwd)
                 if it.env:
                     it.env = {k: (_sub(v) or "") for k, v in it.env.items()}
+                if it.error_message:
+                    it.error_message = _sub(it.error_message)
             elif isinstance(it, RecordedStreamInteraction):
                 it.command = _sub(it.command) or ""
                 if it.cwd:
                     it.cwd = _sub(it.cwd)
                 it.lines = [(_sub(line) or "") for line in it.lines]
+                if it.error_message:
+                    it.error_message = _sub(it.error_message)
             elif isinstance(it, RecordedFsInteraction):
                 it.path = _sub(it.path) or ""
                 if it.target_path:
@@ -321,6 +343,10 @@ class Cassette(BaseModel):
                     it.content_utf8 = _sub(it.content_utf8)
                 if it.result_list:
                     it.result_list = [(_sub(item) or "") for item in it.result_list]
+                if it.result_stat:
+                    it.result_stat = _sub_nested(it.result_stat)
+                if it.error_message:
+                    it.error_message = _sub(it.error_message)
             elif isinstance(it, RecordedShellInteraction):
                 for step in it.steps:
                     step.expect_input = _sub(step.expect_input) or ""
@@ -330,8 +356,14 @@ class Cassette(BaseModel):
                 it.stdout = _sub(it.stdout) or ""
                 if it.cwd:
                     it.cwd = _sub(it.cwd)
-                if isinstance(it.result, str):
-                    it.result = _sub(it.result)
+                if it.args:
+                    it.args = _sub_nested(it.args)
+                if it.kwargs:
+                    it.kwargs = _sub_nested(it.kwargs)
+                if it.result is not None:
+                    it.result = _sub_nested(it.result)
+                if it.error_message:
+                    it.error_message = _sub(it.error_message)
 
         return replacements
 

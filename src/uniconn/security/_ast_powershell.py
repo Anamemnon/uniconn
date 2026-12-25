@@ -839,9 +839,16 @@ class PowerShellASTParser:
         pos_args: list[str] = []
         p_idx = 0
         while p_idx < len(clean_rest):
-            tok = clean_rest[p_idx]
-            tok_lower = tok.lower()
-            if tok.startswith("-") and len(tok) > 1 and not tok[1:].isdigit():
+            raw_tok = clean_rest[p_idx]
+            deobf_tok, flag_had_backtick = _strip_ps_backticks(raw_tok)
+            if deobf_tok.startswith("-") and len(deobf_tok) > 1 and not deobf_tok[1:].isdigit():
+                if flag_had_backtick:
+                    seg_obf = True
+                    msg = f"PowerShell backtick obfuscation inside flag ({raw_tok!r})"
+                    if msg not in obfuscation_reasons:
+                        obfuscation_reasons.append(msg)
+                tok = deobf_tok
+                tok_lower = tok.lower()
                 if ":" in tok:
                     fk, fv = tok.split(":", 1)
                     flags[fk.lower()] = fv
@@ -862,7 +869,7 @@ class PowerShellASTParser:
                 flags[tok_lower] = True
                 p_idx += 1
                 continue
-            pos_args.append(tok)
+            pos_args.append(raw_tok)
             p_idx += 1
 
         # Распаковка powershell/pwsh -EncodedCommand / -Command

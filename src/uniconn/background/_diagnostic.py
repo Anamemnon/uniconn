@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .._logging import mask_uri_secrets
 from .._utils import await_task_gracefully
 from ..exceptions import ConfigurationError, HardwareFaultDetectedError
 from ..services.facts_models import (
@@ -1098,7 +1099,7 @@ class DiagnosticSession:
                     collected = HostFacts(hostname=self._conn.config.host or "localhost")
                 _merge_host_facts(collected, oob_facts)
             except Exception as exc:
-                self.errors.append(f"oob[{uri}]: {exc}")
+                self.errors.append(f"oob[{mask_uri_secrets(uri)}]: {exc}")
 
         return collected
 

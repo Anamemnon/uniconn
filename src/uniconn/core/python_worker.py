@@ -17,6 +17,7 @@ import inspect
 import json
 import logging
 import re
+import secrets
 import shlex
 import sys
 import time
@@ -83,6 +84,35 @@ class RemotePythonWorker:
         self._shell_eof = False
         self._unavailable = False
         self._active = False
+        self._session_nonce: str | None = None
+        self._ready_marker: str = WORKER_READY_MARKER
+        self._rpc_prefix: str = WORKER_RPC_PREFIX
+
+    @staticmethod
+    def _markers_for_nonce(nonce: str) -> tuple[str, str]:
+        return f"__UNICONN_PYWORKER_READY_{nonce}__", f"__UNICONN_PYRPC_{nonce}__:"
+
+    def _rotate_session_nonce(self) -> tuple[str, str]:
+        """Сгенерировать криптостойкий nonce на сессию воркера для защиты от спуфинга stdout."""
+        nonce = secrets.token_hex(8)
+        self._session_nonce = nonce
+        self._ready_marker, self._rpc_prefix = self._markers_for_nonce(nonce)
+        return self._ready_marker, self._rpc_prefix
+
+    def _render_bootstrap_script(
+        self,
+        *,
+        ready_marker: str | None = None,
+        rpc_prefix: str | None = None,
+    ) -> str:
+        eff_ready = ready_marker or self._ready_marker
+        eff_prefix = rpc_prefix or self._rpc_prefix
+        script = WORKER_BOOTSTRAP_SCRIPT
+        if eff_ready != WORKER_READY_MARKER:
+            script = script.replace(f'_READY = "{WORKER_READY_MARKER}"', f'_READY = "{eff_ready}"', 1)
+        if eff_prefix != WORKER_RPC_PREFIX:
+            script = script.replace(f'_PREFIX = "{WORKER_RPC_PREFIX}"', f'_PREFIX = "{eff_prefix}"', 1)
+        return script
 
     @property
     def _lock(self) -> asyncio.Lock:
@@ -225,9 +255,15 @@ class RemotePythonWorker:
             self._conn.transport_name != "local" and is_windows_connection(self._conn)
         )
 
-    def _build_bootstrap_command(self) -> str:
+    def _build_bootstrap_command(
+        self,
+        *,
+        ready_marker: str | None = None,
+        rpc_prefix: str | None = None,
+    ) -> str:
         """Сформировать однострочную команду запуска постоянного воркера со сжатым base64-скриптом."""
-        b64_script = base64.b64encode(WORKER_BOOTSTRAP_SCRIPT.encode("utf-8")).decode("ascii")
+        script = self._render_bootstrap_script(ready_marker=ready_marker, rpc_prefix=rpc_prefix)
+        b64_script = base64.b64encode(script.encode("utf-8")).decode("ascii")
         raw_interp = self._python_interpreter()
 
         if self._is_windows_remote():
@@ -263,11 +299,13 @@ class RemotePythonWorker:
 
         proc: asyncio.subprocess.Process | None = None
         try:
+            ready_marker, _ = self._rotate_session_nonce()
+            script = self._render_bootstrap_script()
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-u",
                 "-c",
-                WORKER_BOOTSTRAP_SCRIPT,
+                script,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -277,7 +315,7 @@ class RemotePythonWorker:
                 raise RuntimeError("Local Python worker subprocess was created without stdout pipe")
             raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
             line = raw_line.decode("utf-8", errors="replace").strip()
-            if WORKER_READY_MARKER not in line:
+            if ready_marker not in line:
                 await terminate_subprocess_on_abort(proc)
                 self._unavailable = True
                 return False
@@ -381,6 +419,7 @@ class RemotePythonWorker:
 
         proc: ShellProcessProtocol | None = None
         try:
+            ready_marker, _ = self._rotate_session_nonce()
             opened_proc = await tr.open_shell(term_type="dumb", term_size=(200, 24))
             proc = opened_proc
             self._shell_rx_buf.clear()
@@ -401,7 +440,7 @@ class RemotePythonWorker:
                 )
                 if line is None:
                     break
-                if WORKER_READY_MARKER in line:
+                if ready_marker in line:
                     self._shell_proc = opened_proc
                     self._worker_loop_ref = weakref.ref(asyncio.get_running_loop())
                     self._active = True
@@ -464,12 +503,14 @@ class RemotePythonWorker:
         cmd: str | None = None,
         stdout: str = "",
         stderr: str = "",
+        rpc_prefix: str | None = None,
     ) -> dict[str, Any] | None:
-        """Извлечь и распарсить JSON-RPC кадр из строки с маркером ``WORKER_RPC_PREFIX``."""
+        """Извлечь и распарсить JSON-RPC кадр из строки с маркером сессии воркера."""
+        prefix = rpc_prefix or self._rpc_prefix
         stripped = line.strip()
-        if WORKER_RPC_PREFIX not in stripped:
+        if prefix not in stripped:
             return None
-        json_part = stripped.split(WORKER_RPC_PREFIX, 1)[1]
+        json_part = stripped.split(prefix, 1)[1]
         try:
             return json.loads(json_part)
         except json.JSONDecodeError as exc:
@@ -543,7 +584,9 @@ class RemotePythonWorker:
                         source_label="Python worker",
                         reset_on_error=True,
                     )
-                    if parsed is not None:
+                    if parsed is not None and (
+                        "id" not in payload or parsed.get("id") == payload.get("id")
+                    ):
                         return parsed
             except BaseException:
                 self._abort_worker_sync()
@@ -571,7 +614,9 @@ class RemotePythonWorker:
                         source_label="remote Python worker",
                         reset_on_error=True,
                     )
-                    if parsed is not None:
+                    if parsed is not None and (
+                        "id" not in payload or parsed.get("id") == payload.get("id")
+                    ):
                         return parsed
             except BaseException:
                 self._abort_worker_sync()
@@ -588,7 +633,11 @@ class RemotePythonWorker:
         bypass_pipeline: bool = False,
     ) -> dict[str, Any]:
         """Выполнить RPC-запрос одноразовым вызовом ``python3 -u -c ...``."""
-        cmd = self._build_bootstrap_command()
+        oneshot_ready, oneshot_prefix = self._markers_for_nonce(secrets.token_hex(8))
+        cmd = self._build_bootstrap_command(
+            ready_marker=oneshot_ready,
+            rpc_prefix=oneshot_prefix,
+        )
         req_input = json.dumps(payload, ensure_ascii=False) + '\n{"id": 0, "op": "exit"}\n'
         conn_run = getattr(self._conn, "run", None)
         conn_type_run = getattr(type(self._conn), "run", None)
@@ -633,8 +682,11 @@ class RemotePythonWorker:
                 cmd=cmd,
                 stdout=res.stdout,
                 stderr=res.stderr,
+                rpc_prefix=oneshot_prefix,
             )
-            if parsed is not None:
+            if parsed is not None and (
+                "id" not in payload or parsed.get("id") == payload.get("id")
+            ):
                 return parsed
 
         if not sudo:

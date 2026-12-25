@@ -446,3 +446,52 @@ async def test_gather_facts_over_replay_cassette_with_otel_spans(
     for child in tracer.spans:
         if child.name in ("uniconn.run", "uniconn.read_file"):
             assert child.parent_name == "inspect_edge_node"
+
+
+def test_cassette_sanitize_redacts_nested_py_rpc_and_errors() -> None:
+    """Cassette.sanitize redacts secrets inside py_rpc args/kwargs/result, result_stat, and error_message."""
+    from uniconn.transports.replay.models import (
+        Cassette,
+        RecordedExecInteraction,
+        RecordedFsInteraction,
+        RecordedPyRpcInteraction,
+    )
+
+    cassette = Cassette(
+        transport="ssh",
+        interactions=[
+            RecordedExecInteraction(
+                command="curl -H 'Authorization: Bearer secretTok12345'",
+                stdout="ok",
+                error_message="failed with token=ghp_abc123456789",
+            ),
+            RecordedFsInteraction(
+                operation="stat",
+                path="/etc/app",
+                result_stat={"api_token": "plain_secret_val", "size": 12},
+                error_message="denied password=my_secret_pw",
+            ),
+            RecordedPyRpcInteraction(
+                op="call",
+                func_name="login",
+                args=["token=ghp_nested_arg_999"],
+                kwargs={"password": "kw_secret_value"},
+                result={"client_secret": "res_secret_value"},
+                error_message="rpc error secret=err_secret_value",
+            ),
+        ],
+    )
+    cassette.sanitize(redact_tokens=True)
+    dumped = cassette.model_dump_json()
+    for leaked in (
+        "secretTok12345",
+        "ghp_abc123456789",
+        "plain_secret_val",
+        "my_secret_pw",
+        "ghp_nested_arg_999",
+        "kw_secret_value",
+        "res_secret_value",
+        "err_secret_value",
+    ):
+        assert leaked not in dumped
+

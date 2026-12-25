@@ -42,6 +42,30 @@ def _is_secret_option_key(key: str) -> bool:
     return norm.endswith(("_password", "_passphrase", "_secret", "_token", "_api_key"))
 
 
+def collect_config_secrets(
+    config: ConnectionConfig,
+    *,
+    extra: tuple[Any, ...] = (),
+) -> list[str]:
+    """Собрать уникальные строковые значения всех известных секретных полей конфигурации."""
+    secrets: list[str] = []
+    candidates: list[Any] = [
+        *extra,
+        *(getattr(config, field_name, None) for field_name in _SECRET_TOP_LEVEL_FIELDS),
+        *(val for key, val in config.options.items() if _is_secret_option_key(str(key))),
+    ]
+    for val in candidates:
+        if isinstance(val, SecretStr):
+            raw = val.get_secret_value()
+        elif isinstance(val, str):
+            raw = val
+        else:
+            continue
+        if raw and raw not in secrets:
+            secrets.append(raw)
+    return secrets
+
+
 class ConnectionConfig(BaseModel):
     """Конфигурация подключения с автоматическим разрешением секретов (``env://``, ``file://``)."""
 

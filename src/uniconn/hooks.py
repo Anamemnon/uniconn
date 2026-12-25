@@ -57,7 +57,7 @@ def audit_log_hook(
     path: str | Path,
     *,
     include_output: bool = False,
-    mask_secrets: bool = False,
+    mask_secrets: bool = True,
 ) -> Callable[[Result], None]:
     """Создать хук ``after_run`` для записи JSONL-лога аудита выполненных команд.
 

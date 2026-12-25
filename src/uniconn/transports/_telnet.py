@@ -29,6 +29,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from .._utils import IncrementalUTF8Decoder, parse_bool
+from ..core._regex_safety import validate_safe_regex
 from ..exceptions import (
     AuthenticationError,
     ConfigurationError,
@@ -120,11 +121,11 @@ class TelnetTransport(BaseTransport):
         self._resolved_shell_mode: str | None = None if shell_mode == "auto" else shell_mode
         self._profile_name: str = profile_name
         self._cli_defaults = _TelnetCliOptions(
-            prompt_regex=re.compile(str(opts.get("prompt_regex") or profile.prompt_regex)),
+            prompt_regex=validate_safe_regex(str(opts.get("prompt_regex") or profile.prompt_regex)),
             pagination=parse_bool(opts.get("pagination"), default=True),
-            pager_regex=re.compile(
+            pager_regex=validate_safe_regex(
                 str(opts.get("pager_regex") or profile.pager_regex),
-                re.IGNORECASE,
+                flags=re.IGNORECASE,
             ),
             pager_response=str(opts.get("pager_response", profile.pager_response)),
             error_patterns=_compile_error_patterns(

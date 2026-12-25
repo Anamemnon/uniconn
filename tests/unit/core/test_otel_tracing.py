@@ -182,3 +182,23 @@ class TestOtelTracingHook:
         assert len(run_spans) == 3
         for sp in run_spans:
             assert sp.parent_span_id == batch_span.span_id
+
+    @pytest.mark.asyncio
+    async def test_tracing_sanitizes_exception_secrets_and_sensitive_commands(self) -> None:
+        """TracingMiddleware masks secrets in span exceptions and redacts sensitive commands."""
+        tracer = InMemoryTracer()
+        conn = Connection.from_uri("local://")
+        otel_tracing_hook(tracer=tracer).attach(conn)
+        async with conn:
+            with pytest.raises(ExecutionError):
+                await conn.run(
+                    "python -c \"raise RuntimeError('token=ghp_super_secret_12345')\"",
+                    raise_on_error=True,
+                )
+        err_spans = [s for s in tracer.spans if s.name == "uniconn.run"]
+        assert err_spans
+        for sp in err_spans:
+            assert "ghp_super_secret_12345" not in str(sp.status_description)
+            for exc_item in sp.events:
+                assert "ghp_super_secret_12345" not in str(exc_item)
+

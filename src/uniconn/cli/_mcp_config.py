@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from .._logging import mask_uri_secrets
 from ..mcp import (
     DEFAULT_STATE_DB_PATH,
     HITLPolicy,
@@ -198,8 +200,21 @@ def build_mcp_client_config(
     args: list[str] = ["--from", "uniconn[cli]", "uniconn", "mcp"]
     if inventory:
         args.extend(["--inventory", str(Path(inventory).resolve())])
-    for u in uris:
-        args.extend(["--uri", u])
+    if uris:
+        masked_uris: list[str] = []
+        redacted_any = False
+        for u in uris:
+            mu = mask_uri_secrets(u)
+            if mu != u:
+                redacted_any = True
+            masked_uris.append(mu)
+        if redacted_any:
+            print(
+                "Warning: secrets in --uri were redacted from generated MCP config; "
+                "use env:// or file:// secret references instead.",
+                file=sys.stderr,
+            )
+        args.extend(["--uri", ",".join(masked_uris)])
     if group:
         args.extend(["--group", group])
     if host:
@@ -235,7 +250,14 @@ def build_mcp_client_config(
     if hitl_wait:
         args.append("--hitl-wait")
     if hitl_webhook_url:
-        args.extend(["--hitl-webhook-url", hitl_webhook_url])
+        masked_webhook = mask_uri_secrets(hitl_webhook_url)
+        if masked_webhook != hitl_webhook_url:
+            print(
+                "Warning: secrets in --hitl-webhook-url were redacted from generated MCP config; "
+                "configure webhook credentials via environment variables.",
+                file=sys.stderr,
+            )
+        args.extend(["--hitl-webhook-url", masked_webhook])
     if flows:
         args.extend(["--flows", ",".join(flows)])
     if policy_engine != "embedded":

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, PrivateAttr, field_validator
 
 from .._utils import is_current_task_cancelling as _unused_check  # noqa: F401
+from ..core._regex_safety import validate_safe_regex
 from ..exceptions import ConfigurationError, HardwareFaultDetectedError
 from ..parsing.base import strip_ansi
 from ._models import LogMatchEvent, StallEvent
@@ -95,8 +96,8 @@ class LogWatchRule(BaseModel):
 
     def model_post_init(self, __context: Any) -> None:
         try:
-            self._compiled = re.compile(self.pattern, re.IGNORECASE)
-        except re.error as exc:
+            self._compiled = validate_safe_regex(self.pattern, flags=re.IGNORECASE)
+        except (re.error, ConfigurationError) as exc:
             raise ConfigurationError(
                 f"Invalid regex pattern in LogWatchRule {self.name!r}: {exc}"
             ) from exc

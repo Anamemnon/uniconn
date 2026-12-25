@@ -248,8 +248,7 @@ class TracingMiddleware:
                 if isinstance(exc, ExecutionError) and exc.exit_code is not None:
                     span.set_attribute("process.exit_code", exc.exit_code)
                 span.set_attribute("uniconn.ok", False)
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._hook._record_exception(span, exc, sensitive=request.sensitive)
                 raise
 
             span.set_attribute("process.exit_code", result.exit_code)
@@ -305,6 +304,26 @@ class OtelTracingHook:
         if not text or not self.mask_secrets:
             return text
         return SecretMaskingFilter._mask_string(text)
+
+    def _record_exception(
+        self,
+        span: Any,
+        exc: BaseException,
+        *,
+        sensitive: bool = False,
+    ) -> None:
+        if sensitive:
+            desc = f"{type(exc).__name__}: ***REDACTED***"
+            span.record_exception(RuntimeError(desc))
+            _set_span_status(span, ok=False, description=desc)
+            return
+        raw_msg = str(exc)
+        safe_msg = self._sanitize(raw_msg)
+        if safe_msg != raw_msg:
+            span.record_exception(RuntimeError(f"{type(exc).__name__}: {safe_msg}"))
+        else:
+            span.record_exception(exc)
+        _set_span_status(span, ok=False, description=safe_msg)
 
     @contextlib.contextmanager
     def _start_span(
@@ -362,8 +381,7 @@ class OtelTracingHook:
                 await raw_fn(local_path, remote_path, recurse=recurse, **kwargs)
                 _set_span_status(span, ok=True)
             except BaseException as exc:
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._record_exception(span, exc)
                 raise
 
     async def observe_download(
@@ -390,8 +408,7 @@ class OtelTracingHook:
                 await raw_fn(remote_path, local_path, recurse=recurse, **kwargs)
                 _set_span_status(span, ok=True)
             except BaseException as exc:
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._record_exception(span, exc)
                 raise
 
     async def observe_read_file(
@@ -416,8 +433,7 @@ class OtelTracingHook:
                 _set_span_status(span, ok=True)
                 return res
             except BaseException as exc:
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._record_exception(span, exc)
                 raise
 
     async def observe_write_file(
@@ -449,8 +465,7 @@ class OtelTracingHook:
                 )
                 _set_span_status(span, ok=True)
             except BaseException as exc:
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._record_exception(span, exc)
                 raise
 
     async def observe_sync_dir(
@@ -496,8 +511,7 @@ class OtelTracingHook:
                 _set_span_status(span, ok=True)
                 return res
             except BaseException as exc:
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._record_exception(span, exc)
                 raise
 
     async def observe_open_shell(
@@ -534,8 +548,7 @@ class OtelTracingHook:
                 _set_span_status(span, ok=True)
                 return session
             except BaseException as exc:
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._record_exception(span, exc)
                 raise
 
     async def observe_stream(
@@ -560,8 +573,7 @@ class OtelTracingHook:
                 _set_span_status(span, ok=True)
             except BaseException as exc:
                 span.set_attribute("stream.lines_count", lines_count)
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._record_exception(span, exc)
                 raise
 
     async def observe_shell_execute(
@@ -587,8 +599,7 @@ class OtelTracingHook:
                 _set_span_status(span, ok=res.ok)
                 return res
             except BaseException as exc:
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._record_exception(span, exc)
                 raise
 
     async def observe_shell_expect(
@@ -638,8 +649,7 @@ class OtelTracingHook:
                 _set_span_status(span, ok=res.ok)
                 return res
             except BaseException as exc:
-                span.record_exception(exc)
-                _set_span_status(span, ok=False, description=str(exc))
+                self._record_exception(span, exc, sensitive=sensitive)
                 raise
 
     def _attach_connection(self, conn: Connection) -> None:

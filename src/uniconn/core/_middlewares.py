@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 import dataclasses
 import inspect
 import logging
@@ -24,8 +25,9 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
-from .._logging import log_context, log_event
+from .._logging import SecretMaskingFilter, log_context, log_event
 from .._utils import parse_bool
+from ..config.models import collect_config_secrets
 from ..exceptions import AuthenticationError, ConnectionError, ExecutionError, TimeoutError, UniconnError
 from ..result import DiagnosticSummary, Result
 from .auto_diagnostics import (
@@ -273,6 +275,7 @@ async def enforce_pipeline_hitl(
     risk_reasons: tuple[str, ...],
     policy: Any = None,
     agent_id: str | None = None,
+    tool_name: str = "conn.run",
     reason_suffix: str | None = None,
 ) -> Result:
     """Единый обработчик HITL-подтверждения для конвейерных middleware (защита от повторного потребления)."""
@@ -282,13 +285,18 @@ async def enforce_pipeline_hitl(
     from ..exceptions import ApprovalExpiredError, ApprovalRejectedError, ApprovalRequiredError
 
     appr_id = request.approval_id or request.transport_kwargs.pop("approval_id", None)
-    hmac_params = {"command": request.command, "sudo": request.sudo, "cwd": cwd or ""}
+    hmac_params = {
+        "command": request.command,
+        "sudo": request.sudo,
+        "sudo_user": request.sudo_user or "",
+        "cwd": cwd or "",
+    }
 
     if appr_id is not None and manager is not None:
         await manager.verify_and_consume(
             str(appr_id),
             target_host=host,
-            tool_name="conn.run",
+            tool_name=tool_name,
             command=request.command,
             sudo=request.sudo,
             cwd=cwd,
@@ -302,7 +310,7 @@ async def enforce_pipeline_hitl(
     if requires_approval and manager is not None:
         create_kwargs: dict[str, Any] = {
             "target_host": host,
-            "tool_name": "conn.run",
+            "tool_name": tool_name,
             "risk_tier": risk_tier,
             "risk_reasons": risk_reasons,
             "command": request.command,
@@ -430,7 +438,7 @@ class SudoMiddleware:
         """Определить по ``stderr``, нужен ли фоллбэк на ``sudo -S``, и обновить кэш."""
         err_lower = (stderr or "").lower()
         cache = _get_sudo_nopasswd_cache(self._conn)
-        if any(hint in err_lower for hint in _SUDO_PWD_REQUIRED_HINTS):
+        if "sudo:" in err_lower and any(hint in err_lower for hint in _SUDO_PWD_REQUIRED_HINTS):
             cache[sudo_user] = False
             return True
         if "sudo:" not in err_lower:
@@ -657,21 +665,29 @@ class ObservabilityMiddleware:
                     if isinstance(exc, ExecutionError) or exc.stderr is not None:
                         exc.stderr = "***REDACTED***"
                     exc.diagnostic = None
+                safe_cmd = "***REDACTED***" if request.sensitive else request.command
+                safe_err = "***REDACTED***" if request.sensitive else SecretMaskingFilter._mask_string(str(exc))
+                if request.sensitive:
+                    with contextlib.suppress(TypeError, AttributeError):
+                        if getattr(exc, "args", None):
+                            exc.args = ("***REDACTED***",)
+                        if hasattr(exc, "command") and getattr(exc, "command", None):
+                            exc.command = "***REDACTED***"  # type: ignore[attr-defined]
                 log_event(
                     self._conn.logger,
                     logging.DEBUG,
                     "command.error",
                     f"Command error: {log_cmd} on {self._conn.config.uri_safe} "
                     f"({type(exc).__name__})",
-                    command="***REDACTED***" if request.sensitive else request.command,
+                    command=safe_cmd,
                     error_type=type(exc).__name__,
-                    error="***REDACTED***" if request.sensitive else str(exc),
+                    error=safe_err,
                     sensitive=request.sensitive,
                 )
                 await self._hooks.invoke(
                     "on_error",
                     exc,
-                    request.command,
+                    safe_cmd,
                     self._conn.config.host,
                 )
                 raise
@@ -726,21 +742,7 @@ class AutoDiagnosticMiddleware:
 
     def _known_secrets(self, request: CommandRequest) -> list[str]:
         """Собрать известные секретные строки соединения и запроса для гарантированного редактирования."""
-        secrets: list[str] = []
-        cfg = self._conn.config
-        for val in (
-            request.sudo_password,
-            cfg.password,
-            cfg.passphrase,
-            cfg.options.get("sudo_password"),
-        ):
-            if isinstance(val, SecretStr):
-                raw = val.get_secret_value()
-                if raw:
-                    secrets.append(raw)
-            elif isinstance(val, str) and val:
-                secrets.append(val)
-        return secrets
+        return collect_config_secrets(self._conn.config, extra=(request.sudo_password,))
 
     def _scrub_summary_secrets(
         self,

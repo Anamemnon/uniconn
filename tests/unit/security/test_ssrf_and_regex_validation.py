@@ -192,3 +192,33 @@ class TestRegexSafetyAndReDoS:
     def test_validate_safe_regex_accepts_disjoint_alternations(self, safe_pattern: str) -> None:
         assert validate_safe_regex(safe_pattern) is not None
 
+    @pytest.mark.parametrize(
+        "nat64_url",
+        [
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b:1::169.254.169.254]/latest/meta-data/",
+        ],
+    )
+    def test_validate_outbound_url_blocks_nat64_metadata(self, nat64_url: str) -> None:
+        with pytest.raises(ConfigurationError, match="blocked"):
+            validate_outbound_url(nat64_url, allow_private_network=True, allow_metadata=False)
+
+    def test_redos_patterns_rejected_across_runtime_callers(self) -> None:
+        from uniconn.background._config import LogRule
+        from uniconn.background._log_rules import LogWatchRule
+        from uniconn.shell.expect_engine import ExpectStateMachine
+        from uniconn.transports.replay.models import Cassette
+
+        redos = r"(a+)+$"
+        with pytest.raises(ConfigurationError):
+            ExpectStateMachine(patterns={redos: "resp"})
+        with pytest.raises(ConfigurationError):
+            ExpectStateMachine(final_prompt=redos)
+        with pytest.raises(ConfigurationError):
+            LogWatchRule(name="bad", pattern=redos)
+        with pytest.raises(ConfigurationError):
+            LogRule(pattern=redos).matches("aaa")
+        with pytest.raises(ConfigurationError):
+            Cassette(transport="local").sanitize(custom_patterns={redos: "x"})
+
+

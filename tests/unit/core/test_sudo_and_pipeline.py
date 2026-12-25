@@ -873,3 +873,74 @@ async def test_command_request_bytes_output_format() -> None:
         assert res_bytes.raw_bytes == b"\x01\x02ok"
     finally:
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_sudo_password_fallback_requires_sudo_prefix() -> None:
+    """Generic app stderr containing 'password is required' does not trigger sudo -S fallback."""
+    from uniconn.core._middlewares import SudoMiddleware, _get_sudo_nopasswd_cache
+
+    conn = Connection.from_uri("local://")
+    try:
+        mw = SudoMiddleware(conn)
+        assert mw._needs_password_fallback(None, "app error: password is required") is False
+        assert _get_sudo_nopasswd_cache(conn)[None] is True
+        assert mw._needs_password_fallback(None, "sudo: a password is required") is True
+        assert _get_sudo_nopasswd_cache(conn)[None] is False
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_hitl_hmac_binds_sudo_user_and_tool_name(tmp_path: Path) -> None:
+    """HITL approval bound to sudo_user='nobody' is rejected for sudo_user='root'."""
+    from uniconn.core._middlewares import enforce_pipeline_hitl
+    from uniconn.core.pipeline import CommandRequest
+    from uniconn.exceptions import ApprovalTamperingError
+    from uniconn.security.approval import ApprovalManager
+    from uniconn.security.models import HITLPolicy
+
+    store_path = tmp_path / "approvals.json"
+    mgr = ApprovalManager(
+        policy=HITLPolicy(enabled=True, store_path=str(store_path)),
+        store_path=store_path,
+    )
+    try:
+        req = await mgr.create_request(
+            target_host="host1",
+            tool_name="conn.run",
+            risk_tier="MUTATING",
+            command="id",
+            sudo=True,
+            cwd=None,
+            parameters={"command": "id", "sudo": True, "sudo_user": "nobody", "cwd": ""},
+        )
+        await mgr.approve(req.approval_id, decided_by="ops")
+
+        cmd_req = CommandRequest(
+            raw_command="id",
+            command="id",
+            exec_command="id",
+            sudo=True,
+            sudo_user="root",
+            approval_id=req.approval_id,
+        )
+
+        async def _next(_r: CommandRequest) -> Result:
+            return Result(exit_code=0, stdout="", stderr="", duration=0.0, command="id")
+
+        with pytest.raises(ApprovalTamperingError):
+            await enforce_pipeline_hitl(
+                cmd_req,
+                _next,
+                manager=mgr,
+                host="host1",
+                cwd=None,
+                requires_approval=True,
+                risk_tier="MUTATING",
+                risk_reasons=(),
+                tool_name="conn.run",
+            )
+    finally:
+        await mgr.close()
+

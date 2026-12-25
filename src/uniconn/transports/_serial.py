@@ -33,6 +33,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from .._utils import bound_stream_line
+from ..core._regex_safety import validate_safe_regex
 from ..exceptions import (
     ConfigurationError,
     ConnectionError,
@@ -605,7 +606,7 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
         line_ending: str = kwargs.get("line_ending", "\n")
         read_until_str: str | None = kwargs.get("read_until")
         prompt_pat = kwargs.get("prompt_pattern")
-        prompt_regex = re.compile(prompt_pat) if isinstance(prompt_pat, str) else prompt_pat
+        prompt_regex = validate_safe_regex(prompt_pat) if isinstance(prompt_pat, str) else prompt_pat
         read_lines: int | None = kwargs.get("read_lines")
         inter_byte = float(
             kwargs.get(

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -133,12 +134,27 @@ class InventoryLoader:
         if not resolve_secrets:
             return entries
 
+        from .models import _SECRET_TOP_LEVEL_FIELDS, _is_secret_option_key
         from .secrets import SecretResolver
 
-        return [
-            SecretResolver.resolve_mapping(entry, base_dir=base_dir)
-            for entry in entries
-        ]
+        resolved_entries: list[dict[str, Any]] = []
+        for entry in entries:
+            item: dict[str, Any] = dict(entry)
+            for key, val in list(item.items()):
+                k_str = str(key)
+                if k_str in _SECRET_TOP_LEVEL_FIELDS or _is_secret_option_key(k_str):
+                    item[k_str] = SecretResolver.resolve_value(val, base_dir=base_dir)
+                elif k_str == "options" and isinstance(val, Mapping):
+                    new_opts: dict[str, Any] = {}
+                    for opt_key, opt_val in val.items():
+                        ok_str = str(opt_key)
+                        if _is_secret_option_key(ok_str):
+                            new_opts[ok_str] = SecretResolver.resolve_value(opt_val, base_dir=base_dir)
+                        else:
+                            new_opts[ok_str] = opt_val
+                    item["options"] = new_opts
+            resolved_entries.append(item)
+        return resolved_entries
 
     @classmethod
     def load_file(

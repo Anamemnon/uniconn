@@ -62,6 +62,22 @@ class PolicyEngineProtocol(Protocol):
 PolicyEngine = PolicyEngineProtocol
 
 
+_DANGEROUS_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "PATH",
+        "BASH_ENV",
+        "IFS",
+        "ENV",
+        "PROMPT_COMMAND",
+        "PERL5OPT",
+        "PYTHONINSPECT",
+        "PYTHONPATH",
+    }
+)
+
+
 _PYTHON_ALLOW_CONDITION_KEYS: frozenset[str] = frozenset(
     {
         "action_type",
@@ -422,6 +438,43 @@ class PolicyGuardrailMiddleware:
         raw_tags = opts.get("tags")
         tags = dict(raw_tags) if isinstance(raw_tags, Mapping) else {}
 
+        req_env: dict[str, Any] = {}
+        conn_env = getattr(self._conn, "current_env", None) if self._conn is not None else None
+        if isinstance(conn_env, Mapping):
+            req_env.update(conn_env)
+        raw_req_env = request.transport_kwargs.get("env")
+        if isinstance(raw_req_env, Mapping):
+            req_env.update(raw_req_env)
+        dangerous_env = sorted(
+            str(k) for k, v in req_env.items() if v is not None and str(k).upper() in _DANGEROUS_ENV_VARS
+        )
+        if dangerous_env:
+            shown_cmd = "***REDACTED***" if request.sensitive else request.command
+            joined_env = ", ".join(dangerous_env)
+            raise PolicyViolationError(
+                f"Command {shown_cmd!r} on host {host!r} denied by security policy: "
+                f"dangerous environment variable(s) not permitted: {joined_env}",
+                decision=PolicyDecision.DENY.value,
+                violations=[
+                    PolicyViolation(
+                        rule_id="dangerous_env_guard",
+                        rule_name="Dangerous Environment Variable Guard",
+                        message=f"Setting dangerous environment variable(s) ({joined_env}) is forbidden",
+                        remediation_hint=(
+                            "Remove execution-altering environment variables "
+                            "(LD_PRELOAD, LD_LIBRARY_PATH, PATH, BASH_ENV, IFS, etc.) from the request."
+                        ),
+                    )
+                ],
+                rule_names=["Dangerous Environment Variable Guard"],
+                remediation_hint=(
+                    "Remove execution-altering environment variables "
+                    "(LD_PRELOAD, LD_LIBRARY_PATH, PATH, BASH_ENV, IFS, etc.) from the request."
+                ),
+                command=shown_cmd,
+                host=host,
+            )
+
         auth_ctx = build_auth_context(
             command=request.command,
             ast=ast,
@@ -467,10 +520,8 @@ class PolicyGuardrailMiddleware:
 
         from ..core._middlewares import enforce_pipeline_hitl
 
-        cwd = (
-            self._conn.current_cwd
-            if self._conn is not None
-            else request.transport_kwargs.get("cwd")
+        cwd = request.transport_kwargs.get("cwd") or (
+            self._conn.current_cwd if self._conn is not None else None
         )
         combined_reasons = tuple(dict.fromkeys([*risk_reasons, *eval_res.reasons]))
         return await enforce_pipeline_hitl(
@@ -483,6 +534,7 @@ class PolicyGuardrailMiddleware:
             risk_tier=risk_tier_enum,
             risk_reasons=combined_reasons,
             agent_id=req_agent,
+            tool_name=eff_tool_name,
             reason_suffix=f"reasons={'; '.join(eval_res.reasons)}",
         )
 

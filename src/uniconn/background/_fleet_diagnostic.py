@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .._logging import mask_uri_secrets
 from ..services.facts_models import FactSpec, HostFacts
 from ._diagnostic import (
     DiagnosticConfig,
@@ -261,7 +262,11 @@ class FleetDiagnosticSession:
                     self._owned_forward_conns.append(fc)
                     fwd_conns.append(fc)
                 except Exception as exc:
-                    logger.warning("Не удалось подключиться к forward URI %s: %s", uri, exc)
+                    logger.warning(
+                        "Не удалось подключиться к forward URI %s: %s",
+                        mask_uri_secrets(uri),
+                        exc,
+                    )
 
         if fwd_conns:
             await upload_file_to_forwards(

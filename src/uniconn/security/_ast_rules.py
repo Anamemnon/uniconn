@@ -254,13 +254,17 @@ _ANSI_C_QUOTE_RE = re.compile(r"\$'([^']*)'")
 _VAR_CONCAT_EXEC_RE = re.compile(r"^(?:\$\{?[A-Za-z_]\w*\}?){2,}$|^\$\{?[A-Za-z_]\w*\}?$")
 _GLOB_OBFUSCATED_BIN_RE = re.compile(r"(?:[?*]|\[[^\]\s]+\])")
 _INLINE_DESTRUCTIVE_RE = re.compile(
+    r"(?:"
     r"\b(?:"
-    r"(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|system|popen|exec\w*|spawn\w*)"
+    r"(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|chmod|chown|kill|rename|replace|symlink|system|popen|exec\w*|spawn\w*)"
     r"|subprocess\.(?:run|Popen|call|check_call|check_output)"
-    r"|pty\.spawn|pathlib\.Path\([^)]*\)\.unlink|FileUtils\.rm_rf"
+    r"|pty\.spawn|pathlib\.Path\([^)]*\)\.(?:unlink|write_text|write_bytes|read_text|chmod)"
+    r"|FileUtils\.rm_rf|ctypes\.\w+|socket\.\w+"
     r"|fs\.(?:rmSync|unlinkSync|rmdirSync)|child_process\.exec"
     r"|base64\.b64decode)\b"
-    r"|(?:system|exec|eval)\s*\("
+    r"|(?:system|exec|eval|open)\s*\("
+    r")"
+    r"|(?:/etc/shadow|~/\.ssh|\.ssh/)"
     r")"
 )
 _SQL_DESTRUCTIVE_RE = re.compile(

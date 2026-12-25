@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .._utils import parse_bool
+from ..core._regex_safety import validate_safe_regex
 from ..exceptions import ConfigurationError
 
 _SUPPORTED_SHELL_MODES = ("auto", "posix", "cli")
@@ -162,7 +163,7 @@ def _compile_error_patterns(
         source = [str(p) for p in raw_patterns if str(p).strip()]
     else:
         source = fallback
-    return tuple(re.compile(pat, re.IGNORECASE) for pat in source)
+    return tuple(validate_safe_regex(pat, flags=re.IGNORECASE) for pat in source)
 
 
 def _resolve_cli_options(
@@ -174,14 +175,14 @@ def _resolve_cli_options(
         return defaults
     raw_prompt = overrides.get("prompt_regex")
     prompt_regex = (
-        re.compile(raw_prompt)
+        validate_safe_regex(raw_prompt)
         if isinstance(raw_prompt, str)
         else (raw_prompt or defaults.prompt_regex)
     )
     pagination = parse_bool(overrides.get("pagination"), default=defaults.pagination)
     raw_pager = overrides.get("pager_regex")
     pager_regex = (
-        re.compile(raw_pager, re.IGNORECASE)
+        validate_safe_regex(raw_pager, flags=re.IGNORECASE)
         if isinstance(raw_pager, str)
         else (raw_pager or defaults.pager_regex)
     )

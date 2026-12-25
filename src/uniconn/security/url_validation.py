@@ -33,6 +33,8 @@ _METADATA_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = 
 )
 
 _LOCAL_HOSTNAMES: frozenset[str] = frozenset({"localhost", "localhost.localdomain"})
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE_NET = ipaddress.ip_network("64:ff9b:1::/48")
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]*|[1-9][0-9]*)$", re.IGNORECASE)
 
 
@@ -96,6 +98,8 @@ def _validate_ip_address(
             embedded_v4.append(ip_obj.sixtofour)
         if ip_obj.teredo is not None:
             embedded_v4.extend(ip_obj.teredo)
+        if ip_obj in _NAT64_WELL_KNOWN_NET or ip_obj in _NAT64_LOCAL_USE_NET:
+            embedded_v4.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
         for v4 in embedded_v4:
             _validate_ip_address(
                 v4,

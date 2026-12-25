@@ -257,6 +257,8 @@ class _CassetteAdvancedMixin(_CassetteMatchingMixin):
         start_t = time_mod.monotonic()
 
         prev_tr = worker._conn.swap_transport(self._wrapped)
+        safe_args = self._sanitize_nested(args)
+        safe_kwargs = self._sanitize_nested(kwargs)
         try:
             res = await worker._raw_request(
                 op,
@@ -271,8 +273,8 @@ class _CassetteAdvancedMixin(_CassetteMatchingMixin):
                     op=op,
                     func_name=func_name,
                     source=sanitized_source,
-                    args=args,
-                    kwargs=kwargs,
+                    args=safe_args,
+                    kwargs=safe_kwargs,
                     cwd=sanitized_cwd,
                     duration=round(time_mod.monotonic() - start_t, 6),
                     error_class=type(exc).__name__,
@@ -289,10 +291,10 @@ class _CassetteAdvancedMixin(_CassetteMatchingMixin):
                 op=op,
                 func_name=func_name,
                 source=sanitized_source,
-                args=args,
-                kwargs=kwargs,
+                args=safe_args,
+                kwargs=safe_kwargs,
                 cwd=sanitized_cwd,
-                result=_encode_worker_value(res),
+                result=self._sanitize_nested(_encode_worker_value(res)),
                 duration=round(time_mod.monotonic() - start_t, 6),
             )
         )

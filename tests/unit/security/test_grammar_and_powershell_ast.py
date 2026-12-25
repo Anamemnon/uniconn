@@ -375,3 +375,51 @@ class TestInlineEvalAndHeredocParsing:
         ast_obj = CommandASTParser.parse(big_heredoc, max_pipeline_length=2)
         assert ast_obj.complexity_exceeded is True
 
+    def test_env_wrapper_find_okdir_and_ps_backtick_flag_deobfuscation(self) -> None:
+        """env -C/-u, find -okdir, inline python sensitive paths, and PS backticked flags are detected."""
+        ast_env_c = CommandASTParser.parse("env -C /etc rm passwd")
+        assert "rm" in ast_env_c.executables
+        assert any(p.endswith("/etc/passwd") for p in ast_env_c.target_paths)
+
+        ast_env_u = CommandASTParser.parse("env -u HOME rm -rf /tmp/x")
+        assert "rm" in ast_env_u.executables
+
+        ast_okdir = CommandASTParser.parse(r"find . -okdir rm {} \;")
+        assert "rm" in ast_okdir.executables
+
+        ast_py_shadow = CommandASTParser.parse("python3 -c \"print(open('/etc/shadow').read())\"")
+        assert ast_py_shadow.is_obfuscated is True
+
+        ast_ps = CommandASTParser.parse("powershell -e`nc ZQBjAGgAbwAgAGgAaQA=")
+        assert ast_ps.is_obfuscated is True
+        assert any("backtick" in r.lower() for r in ast_ps.obfuscation_reasons)
+        assert "write-output" in ast_ps.executables
+
+    def test_builtin_posix_subshell_quotes_and_syntax_errors(self) -> None:
+        """Builtin POSIX parser handles apostrophe inside double quotes and flags unmatched syntax."""
+        ast_sub = CommandASTParser.parse(
+            'echo "it\'s $(rm -rf /tmp/foo)"',
+            backend="builtin",
+        )
+        assert "rm" in ast_sub.executables
+
+        for bad_cmd in ("ls )", "{ echo hi", "echo a\\"):
+            ast_bad = CommandASTParser.parse(bad_cmd, backend="builtin")
+            assert ast_bad.has_syntax_errors is True, f"Expected syntax error for {bad_cmd!r}"
+
+        ast_case = CommandASTParser.parse("case $x in a) echo ok ;; esac", backend="builtin")
+        assert ast_case.has_syntax_errors is False
+
+        ast_quoted_psub = CommandASTParser.parse('echo "<(rm -rf /tmp/x)"', backend="builtin")
+        assert "rm" not in ast_quoted_psub.executables
+
+        ast_ps_lead = CommandASTParser.parse("powershell `-enc ZQBjAGgAbwAgAGgAaQA=")
+        assert ast_ps_lead.is_obfuscated is True
+        assert "write-output" in ast_ps_lead.executables
+
+        ast_env_sh = CommandASTParser.parse('env -C /etc bash -c "echo hi"')
+        assert "bash" in ast_env_sh.executables
+        assert not any(a.startswith("/etc/echo") for cmd in ast_env_sh.atomic_commands for a in cmd.arguments)
+
+
+

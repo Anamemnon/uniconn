@@ -465,7 +465,7 @@ class TestPolicyFailClosedAndPathGuards:
                 tool_name="conn.run",
                 risk_tier=ActionRiskTier.TIER_2_DESTRUCTIVE,
                 command="rm -rf /tmp/cache",
-                parameters={"command": "rm -rf /tmp/cache", "sudo": False, "cwd": ""},
+                parameters={"command": "rm -rf /tmp/cache", "sudo": False, "sudo_user": "", "cwd": ""},
             )
             await mgr.approve(req.approval_id, decided_by="ops")
 
@@ -512,7 +512,7 @@ class TestPolicyFailClosedAndPathGuards:
                 tool_name="conn.run",
                 risk_tier=ActionRiskTier.TIER_2_DESTRUCTIVE,
                 command="rm -rf /tmp/cache",
-                parameters={"command": "rm -rf /tmp/cache", "sudo": False, "cwd": ""},
+                parameters={"command": "rm -rf /tmp/cache", "sudo": False, "sudo_user": "", "cwd": ""},
             )
             await hitl_mgr.approve(req.approval_id, decided_by="ops")
 
@@ -753,5 +753,58 @@ class TestPolicyFailClosedAndPathGuards:
                 await sens_conn.run_script(secret_script, sensitive=True)
         assert "TOP_SECRET_SCRIPT_TOKEN" not in str(exc_info.value)
         assert "TOP_SECRET_SCRIPT_TOKEN" not in (exc_info.value.command or "")
+
+    @pytest.mark.asyncio
+    async def test_policy_blocks_dangerous_env_vars_and_python_execution_in_prod_guard(self) -> None:
+        """Dangerous env vars are denied by PolicyGuardrailMiddleware and prod-guard blocks run_python."""
+        from uniconn.security.engine import classify_python_execution
+
+        conn = Connection.local()
+        PolicyGuardrailMiddleware(
+            conn,
+            config=PolicyGuardrailConfig(enabled=True, preset="strict", default_role="admin"),
+        ).attach()
+        async with conn:
+            with conn.env({"LD_PRELOAD": "/tmp/evil.so"}):
+                with pytest.raises(PolicyViolationError, match="LD_PRELOAD"):
+                    await conn.run("echo hi")
+            with pytest.raises(PolicyViolationError, match="PATH"):
+                await conn.run("echo hi", env={"PATH": "/tmp/bin"})
+
+            async def _noop(req: CommandRequest) -> Result:
+                return Result(exit_code=0, stdout="ok", stderr="", duration=0.0, command=req.command)
+
+            ok_unset = await conn.pipeline.execute(
+                CommandRequest(
+                    raw_command="echo hi",
+                    command="echo hi",
+                    exec_command="echo hi",
+                    transport_kwargs={"env": {"LD_PRELOAD": None}},
+                ),
+                _noop,
+            )
+            assert ok_unset.ok
+
+        prod_engine = EmbeddedPolicyEngine(preset="prod-guard")
+        py_ctx = build_auth_context(
+            role="operator",
+            host="prod-1",
+            environment="production",
+            action_type="python_execution",
+            tool_name="conn.run_python",
+            python_source="def f(): return pathlib.Path('/etc/shadow').read_text()",
+            callable_name="f",
+        )
+        res = await prod_engine.evaluate(py_ctx)
+        assert res.decision == PolicyDecision.DENY
+        assert "python_execution_guard" in res.rule_names
+
+        tier, reasons = classify_python_execution("def f(): return os.environ.get('SECRET')", "f")
+        assert tier == "DESTRUCTIVE"
+        assert reasons
+
+        tier_attr, _ = classify_python_execution("def f(): return getattr(sys, 'modules')", "f")
+        assert tier_attr == "DESTRUCTIVE"
+
 
 

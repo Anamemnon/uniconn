@@ -2,10 +2,12 @@
 import json
 import re
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
+from ..core._regex_safety import validate_safe_regex
+from ..exceptions import ConfigurationError
 from ._backends import BackgroundBackendType
 
 
@@ -21,10 +23,21 @@ class LogRule(BaseModel):
     forward_to: str | None = None
     delete_remote: bool = False
     collect: bool = True
+    _compiled: re.Pattern[str] = PrivateAttr()
+
+    def __init__(self, **data: Any) -> None:
+        """Инициализировать правило с конвертацией ошибок валидации regex в ``ConfigurationError``."""
+        try:
+            super().__init__(**data)
+        except ValidationError as exc:
+            raise ConfigurationError(str(exc)) from exc
+
+    def model_post_init(self, __context: Any) -> None:
+        self._compiled = validate_safe_regex(self.pattern)
 
     def matches(self, command: str) -> bool:
         """Проверить, подходит ли команда под regex правила."""
-        return re.search(self.pattern, command) is not None
+        return self._compiled.search(command) is not None
 
 
 class LogConfig(BaseModel):

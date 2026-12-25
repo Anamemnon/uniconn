@@ -79,7 +79,13 @@ class FileSecretBackend:
         env: Mapping[str, str] | None = None,
         base_dir: str | Path | None = None,
     ) -> str:
-        """Прочитать секрет из файла с проверкой выхода за пределы ``base_dir``."""
+        """Прочитать секрет из файла с проверкой выхода за пределы ``base_dir``.
+
+        Note:
+            При ``base_dir=None`` ограничение корневого каталога отключено — используйте
+            явный ``base_dir`` при разборе недоверенных инвентарей и конфигов.
+
+        """
         _ = env
         if not uri.lower().startswith("file://"):
             raise ConfigurationError(f"FileSecretBackend expects a 'file://' URI, got: {uri!r}")

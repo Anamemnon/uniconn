@@ -393,3 +393,52 @@ class TestCLIStatelessAndStateDBFlags:
         assert not env_cp.exists()
 
 
+def test_build_claude_config_masks_uri_and_joins_multiple_uris(capsys: pytest.CaptureFixture[str]) -> None:
+    """Generated MCP config masks secrets in --uri/--hitl-webhook-url and emits a single --uri flag."""
+    from uniconn.cli._mcp_config import build_mcp_client_config
+
+    cfg = build_mcp_client_config(
+        transport="stdio",
+        uris=("ssh://admin:s3cr3tPass@10.0.0.1", "ssh://ops:tok_val@10.0.0.2"),
+        inventory=None,
+        group=None,
+        host=None,
+        local=False,
+        allow_write=False,
+        allow_sudo=False,
+        allow_dynamic_uri=False,
+        dry_run=False,
+        allowlist=None,
+        blocklist=None,
+        audit_log=None,
+        max_read_bytes=65536,
+        hitl=False,
+        hitl_store=None,
+        hitl_timeout=300.0,
+        hitl_wait=False,
+        hitl_webhook_url="https://user:whpass@hooks.example/cb?token=wh_tok_123",
+        flows=(),
+        policy_engine="embedded",
+        policy_preset="default",
+        policy_file=None,
+        opa_url=None,
+        agent_role="operator",
+        bind="127.0.0.1",
+        port=8000,
+        mcp_path="/mcp",
+        tls_cert=None,
+        auth_mode="none",
+        resource_url=None,
+    )
+    args = cfg["mcpServers"]["uniconn"]["args"]
+    assert args.count("--uri") == 1
+    joined_args = " ".join(args)
+    assert "s3cr3tPass" not in joined_args
+    assert "tok_val" not in joined_args
+    assert "whpass" not in joined_args
+    assert "wh_tok_123" not in joined_args
+    captured = capsys.readouterr()
+    assert "redacted" in captured.err.lower()
+
+
+

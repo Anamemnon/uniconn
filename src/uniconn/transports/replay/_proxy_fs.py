@@ -191,7 +191,7 @@ class _CassetteFsMixin(_CassetteMatchingMixin):
             RecordedFsInteraction(
                 operation="stat",
                 path=self._sanitize_text(remote_path, normalize=True),
-                result_stat=dict(res),
+                result_stat=self._sanitize_nested(dict(res)),
             )
         )
         self._dirty = True
@@ -219,7 +219,7 @@ class _CassetteFsMixin(_CassetteMatchingMixin):
             RecordedFsInteraction(
                 operation="listdir",
                 path=self._sanitize_text(remote_path, normalize=True),
-                result_list=list(res),
+                result_list=[self._sanitize_text(item) for item in res],
             )
         )
         self._dirty = True

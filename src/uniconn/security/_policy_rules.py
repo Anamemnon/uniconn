@@ -38,7 +38,21 @@ _SYSTEM_PROTECTED_PREFIXES: tuple[str, ...] = (
 _PRIVILEGED_ROLES: frozenset[str] = frozenset({"lead_sre", "senior_sre", "admin", "root", "platform_admin", "sre"})
 _READONLY_ROLES: frozenset[str] = frozenset({"triage_bot", "readonly", "observer", "auditor"})
 _PYTHON_DANGEROUS_MODULES: frozenset[str] = frozenset(
-    {"os", "subprocess", "shutil", "socket", "ctypes", "importlib", "builtins", "pty"}
+    {
+        "os",
+        "sys",
+        "subprocess",
+        "shutil",
+        "socket",
+        "ctypes",
+        "importlib",
+        "builtins",
+        "pty",
+        "pathlib",
+        "Path",
+        "glob",
+        "asyncio",
+    }
 )
 _PYTHON_DANGEROUS_CALLS: frozenset[str] = frozenset(
     {
@@ -56,6 +70,20 @@ _PYTHON_DANGEROUS_CALLS: frozenset[str] = frozenset(
         "create_subprocess_shell",
         "execve",
         "fork",
+        "chmod",
+        "chown",
+        "kill",
+        "rename",
+        "replace",
+        "symlink",
+        "environ",
+        "read_text",
+        "write_text",
+        "write_bytes",
+        "getattr",
+        "globals",
+        "locals",
+        "vars",
     }
 )
 
@@ -99,7 +127,9 @@ def classify_python_execution(
             root_mod = node.module.split(".", 1)[0]
             if root_mod in _PYTHON_DANGEROUS_MODULES:
                 _add_hit(f"from {root_mod} import ...")
-        elif isinstance(node, ast.Name) and node.id in _PYTHON_DANGEROUS_CALLS:
+        elif isinstance(node, ast.Name) and (
+            node.id in _PYTHON_DANGEROUS_CALLS or node.id in _PYTHON_DANGEROUS_MODULES
+        ):
             _add_hit(node.id)
         elif isinstance(node, ast.Attribute) and node.attr in _PYTHON_DANGEROUS_CALLS:
             _add_hit(f".{node.attr}")
@@ -327,6 +357,7 @@ BUILTIN_POLICY_PRESETS: dict[str, tuple[PolicyRuleCallable, ...]] = {
         rule_no_forbidden_risk_tier,
         rule_opaque_complexity_guard,
         rule_readonly_role_guard,
+        rule_python_execution_guard,
         rule_prod_maintenance_window_guard,
     ),
     "least-privilege": (

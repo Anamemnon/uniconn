@@ -352,6 +352,16 @@ async def test_python_worker_windows_shell_launch_avoids_stty_and_exec() -> None
     win_conn._transport.open_shell = AsyncMock(return_value=fake_proc)  # type: ignore[method-assign]
 
     worker = RemotePythonWorker(win_conn)
+    read_calls = 0
+
+    async def _dynamic_stdout_read(_n: int) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls == 1:
+            return b"C:\\Users\\admin> powershell ...\r\n"
+        return f"{worker._ready_marker}\r\n".encode()
+
+    fake_proc.stdout.read = AsyncMock(side_effect=_dynamic_stdout_read)
     started = await worker._start_remote_shell_worker(timeout=2.0)
     assert started is True
     assert len(written_lines) == 1
@@ -494,7 +504,7 @@ async def test_worker_cancellation_resets_shell_and_local_procs_without_stale_le
 @pytest.mark.asyncio
 async def test_python_worker_windows_quoting_and_malformed_json_frame() -> None:
     """RemotePythonWorker использует безопасное экранирование под WinRM и корректно оборачивает битый JSON."""
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import MagicMock
 
     from uniconn import ConnectionConfig, Result
 
@@ -511,16 +521,25 @@ async def test_python_worker_windows_quoting_and_malformed_json_frame() -> None:
     assert "& 'C:\\Program Files\\Python312\\python.exe'" in boot
     assert '& "C:' not in boot
 
-    local_conn = Connection.from_uri("local://")
-    local_conn.run = AsyncMock(  # type: ignore[method-assign]
-        return_value=Result(
+    async def _malformed_run(cmd: str, **_kwargs: Any) -> Result:
+        import base64
+        import re
+
+        b64_m = re.search(r"b64decode\('([A-Za-z0-9+/=]+)'\)", cmd)
+        assert b64_m is not None
+        decoded = base64.b64decode(b64_m.group(1)).decode("utf-8")
+        prefix_m = re.search(r'_PREFIX = "([^"]+)"', decoded)
+        assert prefix_m is not None
+        return Result(
             exit_code=0,
-            stdout="__UNICONN_PYRPC__:{not-valid-json",
+            stdout=f"{prefix_m.group(1)}{{not-valid-json",
             stderr="",
             duration=0.01,
             command="mock",
         )
-    )
+
+    local_conn = Connection.from_uri("local://")
+    local_conn.run = _malformed_run  # type: ignore[method-assign]
     with pytest.raises(ExecutionError, match="Malformed JSON-RPC frame"):
         await local_conn.python_worker._execute_oneshot_via_run({"id": 1, "op": "ping"})
 
@@ -613,6 +632,42 @@ def test_worker_sync_scan_rejects_traversal_outside_base(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="Absolute path not allowed"):
         ns["_op_sync_scan"]({"path": str(sync_root), "delete_paths": [str(outside_file)]})
     assert outside_file.exists()
+
+
+async def test_python_worker_session_nonce_and_id_matching() -> None:
+    """_rotate_session_nonce generates unique markers and _send_over_pipe ignores wrong-id frames."""
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    from uniconn.core.python_worker import RemotePythonWorker
+
+    conn = Connection.from_uri("ssh://user@host")
+    worker = RemotePythonWorker(conn)
+    ready1, prefix1 = worker._rotate_session_nonce()
+    ready2, prefix2 = worker._rotate_session_nonce()
+    assert ready1 != ready2
+    assert prefix1 != prefix2
+    assert ready2 in worker._render_bootstrap_script()
+    assert prefix2 in worker._render_bootstrap_script()
+
+    spoofed = f"{prefix2}{json.dumps({'id': 999, 'ok': True, 'result': 'spoof'})}\n".encode()
+    expected = f"{prefix2}{json.dumps({'id': 7, 'ok': True, 'result': 'legit'})}\n".encode()
+
+    fake_proc = MagicMock()
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdin.write = MagicMock()
+    fake_proc.stdin.drain = AsyncMock()
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.read = AsyncMock(side_effect=[spoofed, expected])
+    fake_proc.close = MagicMock()
+    fake_proc.wait_closed = AsyncMock()
+
+    worker._shell_proc = fake_proc
+    worker._active = True
+    res = await worker._send_over_pipe({"id": 7, "op": "call"}, timeout=2.0)
+    assert res["result"] == "legit"
+    await worker._reset_worker()
+
 
 
 

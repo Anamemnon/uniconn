@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 
 from pydantic import SecretStr
 
+from ..core._regex_safety import validate_safe_regex
 from ..exceptions import ConnectionError
 
 
@@ -27,10 +28,10 @@ class ExpectStateMachine:
         for pat_str, raw_resp in (patterns or {}).items():
             secret_fn = getattr(raw_resp, "get_secret_value", None)
             resp_text = str(secret_fn()) if callable(secret_fn) else str(raw_resp)
-            self.compiled_patterns.append((re.compile(pat_str, re.MULTILINE), resp_text))
+            self.compiled_patterns.append((validate_safe_regex(pat_str, flags=re.MULTILINE), resp_text))
 
         self.final_re = (
-            re.compile(final_prompt, re.MULTILINE) if final_prompt else None
+            validate_safe_regex(final_prompt, flags=re.MULTILINE) if final_prompt else None
         )
         self.allow_eof = allow_eof
 
