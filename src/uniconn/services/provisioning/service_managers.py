@@ -121,7 +121,11 @@ class OpenRCStrategy(ServiceManagerStrategy):
 
     def is_enabled_cmd(self, service: str) -> str:
         """Команда проверки сервиса в ``rc-update show default``."""
-        return f"rc-update show default 2>/dev/null | grep -qw {shlex.quote(service)}"
+        q_svc = shlex.quote(service)
+        return (
+            f"rc-update show default 2>/dev/null | "
+            f"UNICONN_SVC={q_svc} awk '$1 == ENVIRON[\"UNICONN_SVC\"] {{f=1}} END {{exit !f}}'"
+        )
 
     def set_enabled_cmd(self, service: str, enabled: bool) -> str:
         """Команда ``rc-update add/del <svc> default``."""
@@ -151,7 +155,7 @@ class SysVStrategy(ServiceManagerStrategy):
         q_svc = shlex.quote(service)
         return (
             f"if command -v chkconfig >/dev/null 2>&1; then chkconfig {q_svc}; "
-            f"else ls /etc/rc[2-5].d/S*{q_svc} >/dev/null 2>&1; fi"
+            f"else ls /etc/rc[2-5].d/S[0-9][0-9]{q_svc} >/dev/null 2>&1; fi"
         )
 
     def set_enabled_cmd(self, service: str, enabled: bool) -> str:
@@ -204,9 +208,10 @@ class UniversalServiceStrategy(ServiceManagerStrategy):
         return (
             f"if command -v systemctl >/dev/null 2>&1; then systemctl is-enabled --quiet {q_svc}; "
             f"elif command -v rc-update >/dev/null 2>&1; then "
-            f"rc-update show default 2>/dev/null | grep -qw {q_svc}; "
+            f"rc-update show default 2>/dev/null | "
+            f"UNICONN_SVC={q_svc} awk '$1 == ENVIRON[\"UNICONN_SVC\"] {{f=1}} END {{exit !f}}'; "
             f"elif command -v chkconfig >/dev/null 2>&1; then chkconfig {q_svc}; "
-            f"else ls /etc/rc[2-5].d/S*{q_svc} >/dev/null 2>&1; fi"
+            f"else ls /etc/rc[2-5].d/S[0-9][0-9]{q_svc} >/dev/null 2>&1; fi"
         )
 
     def set_enabled_cmd(self, service: str, enabled: bool) -> str:
@@ -247,6 +252,9 @@ async def ensure_service(
     manager: Literal["auto", "systemd", "openrc", "sysv", "windows"] = "auto",
 ) -> EnsureResult:
     """Идемпотентно управлять состоянием системного сервиса."""
+    from ..._utils import validate_cli_operand
+
+    service = validate_cli_operand(service, label="service name")
     from .windows import (
         WindowsServiceState,
         WindowsStartupType,

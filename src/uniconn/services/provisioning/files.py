@@ -21,7 +21,7 @@ from ..._logging import get_logger
 from ...core._regex_safety import validate_safe_regex
 from ...exceptions import FileTransferError, UniconnError
 from ...result import EnsureResult
-from ._plan import ChangePlan, _parse_mode
+from ._plan import ChangePlan, _parse_mode, probe_and_read_file
 
 _logger = get_logger("uniconn.services.provisioning.files")
 
@@ -106,6 +106,7 @@ async def ensure_line(
     backup: bool = False,
     mode: int | None = None,
     encoding: str = "utf-8",
+    sudo: bool = False,
     dry_run: bool | None = None,
 ) -> EnsureResult:
     """Идемпотентно обеспечить наличие, замену или отсутствие строки в файле."""
@@ -129,7 +130,9 @@ async def ensure_line(
             diff=synthetic_diff,
         )
 
-    file_exists = await svc._conn.files.exists(path_str)
+    file_exists, raw_content, read_err = await probe_and_read_file(
+        svc._conn, path_str, sudo=sudo, encoding=encoding
+    )
     if not file_exists and state == "absent":
         return EnsureResult(
             target=path_str,
@@ -154,8 +157,18 @@ async def ensure_line(
     original_text = ""
     existing_lines: list[str] = []
     if file_exists:
-        raw_content = await svc._conn.files.read_file(path_str, encoding=encoding)
-        original_text = raw_content if isinstance(raw_content, str) else raw_content.decode(encoding)
+        if read_err is not None:
+            if sudo:
+                return EnsureResult(
+                    target=path_str,
+                    state=state,
+                    changed=False,
+                    ok=False,
+                    details=f"Unable to read {path_str} via sudo: {read_err}",
+                    dry_run=is_dry_run,
+                )
+            raise read_err
+        original_text = raw_content if isinstance(raw_content, str) else (raw_content or b"").decode(encoding)
         existing_lines = original_text.splitlines()
 
     pattern = validate_safe_regex(regex) if regex is not None else None
@@ -207,9 +220,16 @@ async def ensure_line(
             path_str,
             old_bytes=original_text.encode(encoding),
             fallback_mode=mode,
-            sudo=False,
+            sudo=sudo,
         )
-    await svc._conn.files.write_file(path_str, new_content, mode=mode, encoding=encoding)
+    await svc._conn.files.write_file(
+        path_str,
+        new_content,
+        mode=mode,
+        encoding=encoding,
+        sudo=sudo and svc._conn.transport_name != "local",
+        dry_run=is_dry_run,
+    )
     return EnsureResult(
         target=path_str,
         state=state,
@@ -713,14 +733,34 @@ async def _ensure_file_present(
     is_dry_run: bool,
 ) -> EnsureResult:
     """Обработать ``ensure_file(..., state='present')``."""
-    file_exists = await svc._conn.files.exists(path_str)
+    file_exists, raw_existing, read_err = await probe_and_read_file(
+        svc._conn, path_str, sudo=sudo, encoding=None
+    )
     old_bytes: bytes | None = None
     if file_exists:
-        try:
-            raw_existing = await svc._conn.files.read_file(path_str, encoding=None)
+        if read_err is not None:
+            if content is not None:
+                if backup:
+                    raise FileTransferError(
+                        f"Cannot create backup of {path_str}: original file content could not be read ({read_err})",
+                        host=svc._conn.config.host,
+                    ) from read_err
+                err_prefix = (
+                    f"Unable to read existing {path_str} via sudo"
+                    if sudo
+                    else f"Unable to read existing {path_str}"
+                )
+                return EnsureResult(
+                    target=path_str,
+                    state="present",
+                    changed=False,
+                    ok=False,
+                    details=f"{err_prefix}: {read_err}",
+                    dry_run=is_dry_run,
+                )
+            _logger.debug("Unable to read existing content for diff on %s: %s", path_str, read_err)
+        elif raw_existing is not None:
             old_bytes = raw_existing if isinstance(raw_existing, bytes) else raw_existing.encode(encoding)
-        except (OSError, UniconnError, UnicodeDecodeError) as exc:
-            _logger.debug("Unable to read existing content for diff on %s: %s", path_str, exc)
 
     plan = ChangePlan(target=path_str, state="present", is_dry_run=is_dry_run)
     content_changed = _plan_content_change(

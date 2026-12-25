@@ -39,6 +39,9 @@ class BackgroundSession:
     ):
         self._connection = connection
         self._session_id = session_id
+        from .._utils import validate_safe_identifier
+
+        validate_safe_identifier(self._session_id, label="session_id")
         self._remote_log_path = remote_log_path
         self._runtime_dir = runtime_dir
         if isinstance(backend, BackgroundBackendStrategy):

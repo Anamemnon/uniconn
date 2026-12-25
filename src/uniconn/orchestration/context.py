@@ -25,10 +25,10 @@ def normalize_host_id(host_or_conn: Any) -> tuple[str, str]:
     или передавая сам экземпляр ``Connection`` / ``SyncConnection``.
     """
     if isinstance(host_or_conn, str):
+        from .._utils import short_host_name
+
         raw = host_or_conn
-        after_scheme = raw.split("://", 1)[-1]
-        after_at = after_scheme.rsplit("@", 1)[-1]
-        short = after_at.split(":", 1)[0].split("/", 1)[0] or raw
+        short = short_host_name(raw) or raw
         return raw, short
 
     cfg = getattr(host_or_conn, "config", None)

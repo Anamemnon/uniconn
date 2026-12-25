@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -73,13 +74,17 @@ class TestTemplatesAndRendering:
                 assert (cfg_file.stat().st_mode & 0o777) == 0o640
 
         sync_target = tmp_path / "sync_service.conf"
-        with Connection.from_uri("local://").to_sync() as sconn:
-            sconn.files.write_template(
-                sync_target,
-                "port=$port\n",
-                context={"port": 7070},
-            )
-            assert sync_target.read_text(encoding="utf-8") == "port=7070\n"
+
+        def _check_sync_write_template() -> None:
+            with Connection.from_uri("local://").to_sync() as sconn:
+                sconn.files.write_template(
+                    sync_target,
+                    "port=$port\n",
+                    context={"port": 7070},
+                )
+                assert sync_target.read_text(encoding="utf-8") == "port=7070\n"
+
+        await asyncio.to_thread(_check_sync_write_template)
 
         pool_target = tmp_path / "pool_out.conf"
         pool = ConnectionPool(["local://?node=1", "local://?node=2"])

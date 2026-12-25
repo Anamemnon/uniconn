@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import pytest
+
 from uniconn import (
     Connection,
     CustomCommandSpec,
@@ -715,5 +717,24 @@ def test_diagnostic_write_json_atomic_replaces_cleanly(tmp_path: Path) -> None:
     assert '"status": "ok"' in target.read_text(encoding="utf-8")
     leftover_tmps = list(tmp_path.glob("*.tmp"))
     assert leftover_tmps == []
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_bg_stream_session_sanitizes_dots_and_long_names(tmp_path: Path) -> None:
+    """_create_bg_stream_session collapses '..' and truncates long stream names for BackgroundSession."""
+    from unittest.mock import patch
+
+    from uniconn.background._diagnostic import DiagnosticSession, StreamSourceSpec
+    from uniconn.background._session import BackgroundSession
+
+    conn = Connection.from_uri("local://")
+    conn.run = AsyncMock(return_value=_ok_res("", "noop"))  # type: ignore[method-assign]
+    diag = DiagnosticSession(conn, local_dir=tmp_path / "diag_long")
+    spec = StreamSourceSpec(name="evil..name." + ("a" * 140), command="echo hi", mode="background")
+
+    with patch.object(BackgroundSession, "create", new=AsyncMock()):
+        bg_sess, _remote_log, _is_win = await diag._create_bg_stream_session(conn, spec)
+    assert ".." not in bg_sess.session_id
+    assert len(bg_sess.session_id) <= 128
 
 

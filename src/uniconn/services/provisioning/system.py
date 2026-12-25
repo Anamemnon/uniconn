@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from ..._logging import get_logger
-from ...exceptions import UniconnError
 from ...result import EnsureResult
+from ._plan import probe_and_read_file
 from .service_managers import ServiceState
 
 _logger = get_logger("uniconn.services.provisioning.system")
@@ -495,14 +495,26 @@ async def ensure_authorized_key(
     ssh_dir = f"{home_dir.rstrip('/')}/.ssh"
     auth_file = f"{ssh_dir}/authorized_keys"
 
-    file_exists = await svc._conn.files.exists(auth_file)
+    file_exists, raw_auth, read_err = await probe_and_read_file(
+        svc._conn, auth_file, sudo=sudo, encoding="utf-8"
+    )
     old_text = ""
     if file_exists:
-        try:
-            raw = await svc._conn.files.read_file(auth_file, encoding="utf-8")
-            old_text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
-        except (OSError, UniconnError, UnicodeDecodeError) as exc:
-            _logger.debug("Unable to read %s before update: %s", auth_file, exc)
+        if read_err is not None:
+            err_prefix = (
+                f"Unable to read existing {auth_file} via sudo"
+                if sudo
+                else f"Unable to read existing {auth_file}"
+            )
+            return EnsureResult(
+                target=auth_file,
+                state=state,
+                changed=False,
+                ok=False,
+                details=f"{err_prefix}: {read_err}",
+                dry_run=is_dry_run,
+            )
+        old_text = raw_auth if isinstance(raw_auth, str) else (raw_auth or b"").decode("utf-8", errors="replace")
 
     existing_lines = [ln.rstrip("\r") for ln in old_text.splitlines()]
     desired_keys = [ln.strip() for ln in clean_key.splitlines() if ln.strip()]
@@ -788,6 +800,7 @@ async def ensure_sysctl(
             regex=regex_pat,
             state="absent",
             create=False,
+            sudo=sudo,
             dry_run=is_dry_run,
         )
         return EnsureResult(
@@ -806,6 +819,7 @@ async def ensure_sysctl(
         regex=regex_pat,
         state="present",
         create=True,
+        sudo=sudo,
         dry_run=is_dry_run,
     )
     if not line_res.ok:

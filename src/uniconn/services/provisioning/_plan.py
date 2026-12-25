@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ...exceptions import ExecutionError, UniconnError
 from ...result import EnsureResult
 
 if TYPE_CHECKING:
@@ -153,6 +154,92 @@ def can_inspect_in_dry_run(conn: Connection) -> bool:
     if not conn.dry_run:
         return True
     return conn.transport.is_connected or conn.transport_name in ("local", "replay")
+
+
+def _can_use_sudo_shell(conn: Connection, *, sudo: bool) -> bool:
+    """Проверить, можно ли выполнять POSIX sudo-команды чтения (``test -f``/``cat --``)."""
+    return (
+        sudo
+        and not (conn.transport_name == "local" and sys.platform == "win32")
+        and not bool(getattr(conn, "_force_dry_run", False))
+    )
+
+
+async def probe_file_exists(conn: Connection, path_str: str, *, sudo: bool = False) -> bool:
+    """Проверить существование файла с fallback на ``sudo test -f`` (без учёта ``_dry_run``)."""
+    file_exists = await conn.files.exists(path_str)
+    if not file_exists and _can_use_sudo_shell(conn, sudo=sudo):
+        chk = await conn.run(
+            f"test -f {shlex.quote(path_str)}",
+            sudo=True,
+            raise_on_error=False,
+            dry_run=False,
+        )
+        if not getattr(chk, "_dry_run", False):
+            file_exists = chk.ok
+    return file_exists
+
+
+async def probe_and_read_file(
+    conn: Connection,
+    path_str: str,
+    *,
+    sudo: bool = False,
+    encoding: str | None = "utf-8",
+) -> tuple[bool, bytes | str | None, Exception | None]:
+    """Проверить существование файла и прочитать его содержимое с безопасным ``sudo``-fallback.
+
+    Возвращает ``(file_exists, content, read_error)``. Никогда не трактует синтетический
+    ``Result(_dry_run=True)`` как реально существующий пустой файл. При ``encoding=None``
+    ``sudo``-fallback использует ``conn.run_bytes()`` без порчи бинарных данных.
+    """
+    file_exists = await probe_file_exists(conn, path_str, sudo=sudo)
+    if not file_exists:
+        return False, None, None
+
+    try:
+        raw = await conn.files.read_file(path_str, encoding=encoding)
+        if encoding is None:
+            data: bytes | str = raw if isinstance(raw, bytes) else raw.encode("utf-8")
+        else:
+            data = raw if isinstance(raw, str) else raw.decode(encoding)
+        return True, data, None
+    except (OSError, UniconnError, UnicodeDecodeError) as read_exc:
+        if not _can_use_sudo_shell(conn, sudo=sudo):
+            return True, None, read_exc
+        q_path = shlex.quote(path_str)
+        if encoding is None:
+            try:
+                raw_bytes = await conn.run_bytes(
+                    f"cat -- {q_path}",
+                    sudo=True,
+                    raise_on_error=True,
+                    dry_run=False,
+                )
+                return True, raw_bytes, None
+            except (OSError, UniconnError) as sudo_exc:
+                return True, None, sudo_exc
+        cat_res = await conn.run(
+            f"cat -- {q_path}",
+            sudo=True,
+            raise_on_error=False,
+            dry_run=False,
+        )
+        if getattr(cat_res, "_dry_run", False):
+            return True, None, read_exc
+        if not cat_res.ok:
+            err_msg = cat_res.stderr.strip() or str(read_exc)
+            return (
+                True,
+                None,
+                ExecutionError(
+                    err_msg,
+                    command=cat_res.command,
+                    exit_code=cat_res.exit_code,
+                    stderr=cat_res.stderr,
+                ),
+            )
+        return True, cat_res.stdout, None
 
 
 async def get_owner_group(

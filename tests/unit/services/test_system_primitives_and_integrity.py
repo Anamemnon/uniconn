@@ -434,6 +434,24 @@ async def test_ensure_sysctl_present_and_absent(tmp_path: Path, mocker: pytest.M
 
         async def fake_sysctl_run(cmd: str, **kw: object) -> Result:
             run_calls.append(cmd)
+            if cmd.startswith("test -f "):
+                return Result(
+                    exit_code=0 if sysctl_conf.exists() else 1,
+                    stdout="",
+                    stderr="",
+                    duration=0.01,
+                    command=cmd,
+                )
+            if cmd.startswith("cat -- "):
+                if not sysctl_conf.exists():
+                    return Result(exit_code=1, stdout="", stderr="not found", duration=0.01, command=cmd)
+                return Result(
+                    exit_code=0,
+                    stdout=sysctl_conf.read_text(encoding="utf-8"),
+                    stderr="",
+                    duration=0.01,
+                    command=cmd,
+                )
             if cmd.startswith("sysctl -n net.ipv4.ip_forward"):
                 val = "1\n" if sysctl_conf.exists() and "net.ipv4.ip_forward = 1" in sysctl_conf.read_text() else "0\n"
                 return Result(exit_code=0, stdout=val, stderr="", duration=0.01, command=cmd)
@@ -1031,3 +1049,165 @@ def test_useradd_uid_validation_rejects_non_int_and_bool() -> None:
             create_home=True,
             system=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_ensure_authorized_key_sudo_never_wipes_keys_on_read_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ensure_authorized_key(sudo=True) falls back to sudo cat and fails safely instead of wiping keys."""
+    from uniconn.services.facts_models import FACT_COLLECTION_SCRIPT
+    from uniconn.services.provisioning.packages import DnfYumStrategy, ZypperStrategy
+    from uniconn.services.provisioning.service_managers import OpenRCStrategy, SysVStrategy
+
+    assert FACT_COLLECTION_SCRIPT.startswith("export LC_ALL=C LANG=C")
+    assert "makecache" in DnfYumStrategy("dnf").install_cmd("nginx", update_cache=True)
+    assert "refresh" in ZypperStrategy().install_cmd("nginx", update_cache=True)
+    with pytest.raises(ValueError):
+        DnfYumStrategy("dnf").install_cmd("-evil-flag")
+    assert "S[0-9][0-9]" in SysVStrategy().is_enabled_cmd("cron")
+    assert 'ENVIRON["UNICONN_SVC"]' in OpenRCStrategy().is_enabled_cmd("cron")
+
+    conn = Connection.local()
+    monkeypatch.setattr(type(conn), "transport_name", property(lambda self: "ssh"))
+    write_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr(conn.files, "exists", AsyncMock(return_value=True))
+    monkeypatch.setattr(conn.files, "read_file", AsyncMock(side_effect=PermissionError("denied")))
+    monkeypatch.setattr(conn.files, "write_file", write_mock)
+
+    # 1. If sudo cat also fails -> ok=False, write never called
+    async def _fail_sudo(cmd: str, **kw: object) -> Result:
+        if cmd.startswith("getent "):
+            return Result(exit_code=0, stdout="bob:x:1000:1000::/home/bob:/bin/bash\n", stderr="", duration=0.0, command=cmd)
+        return Result(exit_code=1, stdout="", stderr="sudo denied", duration=0.0, command=cmd)
+
+    monkeypatch.setattr(conn, "run", _fail_sudo)
+    res_fail = await conn.state.ensure_authorized_key("bob", "ssh-ed25519 AAAnew bob", sudo=True)
+    assert res_fail.ok is False
+    write_mock.assert_not_awaited()
+
+    # 2. If sudo cat succeeds -> existing key is preserved in diff
+    async def _ok_sudo(cmd: str, **kw: object) -> Result:
+        if cmd.startswith("getent "):
+            return Result(exit_code=0, stdout="bob:x:1000:1000::/home/bob:/bin/bash\n", stderr="", duration=0.0, command=cmd)
+        if cmd.startswith("cat -- "):
+            return Result(exit_code=0, stdout="ssh-ed25519 AAAexisting bob\n", stderr="", duration=0.0, command=cmd)
+        return Result(exit_code=0, stdout="", stderr="", duration=0.0, command=cmd)
+
+    monkeypatch.setattr(conn, "run", _ok_sudo)
+    res_dry = await conn.state.ensure_authorized_key("bob", "ssh-ed25519 AAAnew bob", sudo=True, dry_run=True)
+    assert res_dry.ok is True
+    assert res_dry.diff is not None
+    assert "AAAexisting" in res_dry.diff
+    assert "+ssh-ed25519 AAAnew bob" in res_dry.diff
+    assert "-ssh-ed25519 AAAexisting" not in res_dry.diff
+
+
+@pytest.mark.asyncio
+async def test_notification_batch_executes_remaining_handlers_on_failure() -> None:
+    """NotificationBatch.flush() continues running subsequent handlers even if an earlier one fails."""
+    from uniconn.result import EnsureResult
+    from uniconn.services.provisioning._notify import NotificationBatch
+
+    ran: list[str] = []
+
+    async def _boom(_c: object, _r: object) -> str:
+        ran.append("boom")
+        raise RuntimeError("handler failed")
+
+    async def _ok(_c: object, _r: object) -> str:
+        ran.append("ok")
+        return "reloaded"
+
+    conn = Connection.local()
+    batch = NotificationBatch(conn.state)
+    dummy_res = EnsureResult(target="x", state="present", changed=True, ok=True, details="ok")
+    batch.enqueue("k1", "boom", _boom, conn, dummy_res)
+    batch.enqueue("k2", "ok", _ok, conn, dummy_res)
+
+    with pytest.raises(RuntimeError, match="handler failed"):
+        await batch.flush()
+    assert ran == ["boom", "ok"]
+
+
+@pytest.mark.asyncio
+async def test_ensure_line_sudo_passes_sudo_to_backup_and_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ensure_line(sudo=True) forwards sudo to both backup creation and file write on remote hosts."""
+    conn = Connection.from_uri("local://")
+    monkeypatch.setattr(type(conn), "transport_name", property(lambda self: "ssh"))
+    monkeypatch.setattr(conn.files, "exists", AsyncMock(return_value=True))
+    monkeypatch.setattr(conn.files, "read_file", AsyncMock(return_value="a = 1\n"))
+    write_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr(conn.files, "write_file", write_mock)
+    backup_mock = AsyncMock(return_value="/etc/sysctl.conf.bak")
+    monkeypatch.setattr("uniconn.services.provisioning.files._create_file_backup", backup_mock)
+
+    res = await conn.state.ensure_line(
+        "/etc/sysctl.conf",
+        "b = 2",
+        backup=True,
+        sudo=True,
+    )
+    assert res.ok is True
+    assert res.changed is True
+    assert backup_mock.await_args is not None
+    assert backup_mock.await_args.kwargs["sudo"] is True
+    assert write_mock.await_args is not None
+    assert write_mock.await_args.kwargs["sudo"] is True
+
+
+@pytest.mark.asyncio
+async def test_probe_and_read_file_ignores_dry_run_and_preserves_binary_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """probe_and_read_file ignores synthetic _dry_run results and reads binary sudo fallback losslessly."""
+    from uniconn.services.provisioning._plan import can_inspect_in_dry_run, probe_and_read_file
+
+    conn = Connection.from_uri("local://")
+    monkeypatch.setattr(type(conn), "transport_name", property(lambda self: "ssh"))
+    monkeypatch.setattr(conn.files, "exists", AsyncMock(return_value=False))
+
+    # 1. Synthetic _dry_run=True Result from test -f must not be treated as existing file
+    monkeypatch.setattr(
+        conn,
+        "run",
+        AsyncMock(
+            return_value=Result(
+                exit_code=0,
+                stdout="",
+                stderr="",
+                duration=0.0,
+                command="test -f /root/secret",
+                _dry_run=True,
+            )
+        ),
+    )
+    exists, data, err = await probe_and_read_file(conn, "/root/secret", sudo=True, encoding="utf-8")
+    assert exists is False
+    assert data is None
+    assert err is None
+
+    # 2. _force_dry_run=True blocks sudo shell fallback (never treats synthetic dry-run as real file)
+    #    while preserving read-only non-sudo inspection (e.g. MCP live_plan diffs).
+    from uniconn.services.provisioning._plan import _can_use_sudo_shell
+
+    conn._transport._connected = True
+    conn._force_dry_run = True  # type: ignore[attr-defined]
+    assert can_inspect_in_dry_run(conn) is True
+    assert _can_use_sudo_shell(conn, sudo=True) is False
+    conn._force_dry_run = False  # type: ignore[attr-defined]
+    conn._transport._connected = False
+
+    # 3. Binary sudo fallback uses run_bytes without U+FFFD corruption
+    raw_secret = b"\xff\xfe\x00\x80binary-data"
+    monkeypatch.setattr(conn.files, "exists", AsyncMock(return_value=True))
+    monkeypatch.setattr(conn.files, "read_file", AsyncMock(side_effect=PermissionError("denied")))
+    monkeypatch.setattr(conn, "run_bytes", AsyncMock(return_value=raw_secret))
+    exists_bin, data_bin, err_bin = await probe_and_read_file(
+        conn, "/etc/secret.bin", sudo=True, encoding=None
+    )
+    assert exists_bin is True
+    assert data_bin == raw_secret
+    assert err_bin is None

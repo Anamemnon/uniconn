@@ -90,16 +90,24 @@ class PackageManagerStrategy(ABC):
     @staticmethod
     def quote_packages(packages: Sequence[str] | str) -> str:
         """Безопасно экранировать имя или список имён пакетов для POSIX-оболочки."""
+        from ..._utils import validate_cli_operand
+
         if isinstance(packages, str):
-            return shlex.quote(packages)
-        return " ".join(shlex.quote(p) for p in packages)
+            return shlex.quote(validate_cli_operand(packages, label="package name"))
+        return " ".join(
+            shlex.quote(validate_cli_operand(p, label="package name")) for p in packages
+        )
 
     @staticmethod
     def ps_quote_packages(packages: Sequence[str] | str) -> str:
         """Безопасно экранировать имя или список имён пакетов для PowerShell."""
+        from ..._utils import validate_cli_operand
+
         if isinstance(packages, str):
-            return ps_quote(packages)
-        return " ".join(ps_quote(p) for p in packages)
+            return ps_quote(validate_cli_operand(packages, label="package name"))
+        return " ".join(
+            ps_quote(validate_cli_operand(p, label="package name")) for p in packages
+        )
 
 
 class AptStrategy(PackageManagerStrategy):
@@ -156,12 +164,12 @@ class DnfYumStrategy(PackageManagerStrategy):
 
     def install_cmd(self, packages: Sequence[str] | str, update_cache: bool = False) -> str:
         """Команда установки через ``dnf/yum install -y``."""
-        _ = update_cache
-        return f"{self.name} install -y {self.quote_packages(packages)}"
+        prefix = f"{self.name} makecache -q && " if update_cache else ""
+        return f"{prefix}{self.name} install -y -- {self.quote_packages(packages)}"
 
     def remove_cmd(self, packages: Sequence[str] | str) -> str:
         """Команда удаления через ``dnf/yum remove -y``."""
-        return f"{self.name} remove -y {self.quote_packages(packages)}"
+        return f"{self.name} remove -y -- {self.quote_packages(packages)}"
 
 
 class PacmanStrategy(PackageManagerStrategy):
@@ -194,12 +202,12 @@ class ZypperStrategy(PackageManagerStrategy):
 
     def install_cmd(self, packages: Sequence[str] | str, update_cache: bool = False) -> str:
         """Команда установки через ``zypper --non-interactive install``."""
-        _ = update_cache
-        return f"zypper --non-interactive install {self.quote_packages(packages)}"
+        prefix = "zypper --non-interactive refresh && " if update_cache else ""
+        return f"{prefix}zypper --non-interactive install -- {self.quote_packages(packages)}"
 
     def remove_cmd(self, packages: Sequence[str] | str) -> str:
         """Команда удаления через ``zypper --non-interactive remove``."""
-        return f"zypper --non-interactive remove {self.quote_packages(packages)}"
+        return f"zypper --non-interactive remove -- {self.quote_packages(packages)}"
 
 
 class WingetStrategy(PackageManagerStrategy):

@@ -490,8 +490,10 @@ class WindowsJobBackend:
 
     @staticmethod
     def _ps_quote(value: str) -> str:
-        """Экранировать строку для одинарных кавычек PowerShell."""
-        return "'" + value.replace("'", "''") + "'"
+        """Экранировать строку для одинарных кавычек PowerShell (включая Unicode smart-quotes)."""
+        from ..core._shell_quoting import ps_quote
+
+        return ps_quote(value)
 
     @staticmethod
     def _encode_ps_script(script: str) -> str:

@@ -643,6 +643,8 @@ def subprocess_isolation_kwargs() -> dict[str, Any]:
 
 def _get_win32_process_tree_api() -> tuple[Any, type[Any]]:
     """Инициализировать и закэшировать Win32 Toolhelp32 API с явными ``argtypes``/``restype`` (64-bit safe)."""
+    if sys.platform != "win32":
+        raise RuntimeError("_get_win32_process_tree_api is only supported on Windows")
     global _WIN32_PROCESS_TREE_API
     if _WIN32_PROCESS_TREE_API is not None:
         return _WIN32_PROCESS_TREE_API

@@ -589,8 +589,11 @@ class TestProvisioningPackageDecomposition:
         ran: list[tuple[str, bool]] = []
 
         async def fake_run(cmd: Any, **kwargs: Any) -> Result:
-            ran.append((str(cmd), bool(kwargs.get("sudo", False))))
-            return Result(exit_code=0, stdout="", stderr="", duration=0.01, command=str(cmd))
+            cmd_str = str(cmd)
+            ran.append((cmd_str, bool(kwargs.get("sudo", False))))
+            if cmd_str.startswith("test -f "):
+                return Result(exit_code=1, stdout="", stderr="", duration=0.01, command=cmd_str)
+            return Result(exit_code=0, stdout="", stderr="", duration=0.01, command=cmd_str)
 
         conn.run = AsyncMock(side_effect=fake_run)  # type: ignore[method-assign]
         res = await conn.state.ensure_file(

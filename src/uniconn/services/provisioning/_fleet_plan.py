@@ -17,9 +17,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..._utils import short_host_name as _short_host_name
-from ...exceptions import StateDriftError, UniconnError
+from ...exceptions import ApprovalRequiredError, PolicyViolationError, StateDriftError, UniconnError
 from ...result import EnsureResult
 from ._notify import IN_NOTIFY_HANDLER
+from ._plan import probe_and_read_file, probe_file_exists
 
 if TYPE_CHECKING:
     from ...core.connection import Connection
@@ -140,20 +141,36 @@ async def capture_before_snapshot(
                         "exists": True,
                         "link_target": os.readlink(eff),
                     }
-            exists = await conn.files.exists(target_path)
+            exists = await probe_file_exists(conn, target_path, sudo=sudo)
             if not exists:
                 return {"kind": "file", "exists": False}
             snap: dict[str, Any] = {"kind": "file", "exists": True}
-            with contextlib.suppress(OSError, UniconnError, UnicodeDecodeError):
-                raw = await conn.files.read_file(target_path, encoding=None)
-                raw_bytes = raw if isinstance(raw, bytes) else raw.encode("utf-8", errors="replace")
-                snap["content_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
-                snap["size"] = len(raw_bytes)
+            try:
+                digest = await conn.files.checksum(
+                    target_path, algorithm="sha256", sudo=sudo, dry_run=False
+                )
+                if digest:
+                    snap["content_sha256"] = digest
+            except (PolicyViolationError, ApprovalRequiredError):
+                raise
+            except (OSError, UniconnError, TypeError):
+                pass
+            if "content_sha256" not in snap:
+                _exists, raw, _read_err = await probe_and_read_file(
+                    conn, target_path, sudo=sudo, encoding=None
+                )
+                if raw is not None:
+                    raw_bytes = raw if isinstance(raw, bytes) else raw.encode("utf-8", errors="replace")
+                    snap["content_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+                    snap["size"] = len(raw_bytes)
             with contextlib.suppress(OSError, UniconnError, ValueError):
                 st = await conn.files.stat(target_path)
                 mode_val = svc._extract_stat_mode(st)
                 if mode_val >= 0:
                     snap["mode"] = mode_val
+                size_val = st.get("size") if isinstance(st, Mapping) else getattr(st, "size", None)
+                if isinstance(size_val, int):
+                    snap["size"] = size_val
             return snap
 
         # ensure_directory
@@ -167,6 +184,8 @@ async def capture_before_snapshot(
             if mode_val >= 0:
                 dir_snap["mode"] = mode_val
         return dir_snap
+    except (PolicyViolationError, ApprovalRequiredError):
+        raise
     except Exception:
         return None
 
@@ -776,6 +795,19 @@ class PlanApplier:
                 )
 
             already_mutated_by_plan = (plan_host, probe_res.target) in self._mutated_targets
+            if not already_mutated_by_plan and not expected.before_digest and self.strict:
+                raise StateDriftError(
+                    f"Missing baseline before_digest for strict {op_name}({probe_res.target!r}) "
+                    f"on host {plan_host!r}",
+                    host=plan_host,
+                    resource_kind=op_name,
+                    target=probe_res.target,
+                    expected_digest="",
+                    actual_digest=actual_digest,
+                    expected_diff=expected.unified_diff,
+                    actual_diff=probe_res.diff,
+                    reason="missing_baseline_digest",
+                )
             if not already_mutated_by_plan and expected.before_digest and actual_digest != expected.before_digest:
                 raise StateDriftError(
                     f"State drift detected before {op_name}({probe_res.target!r}) on host {plan_host!r}: "

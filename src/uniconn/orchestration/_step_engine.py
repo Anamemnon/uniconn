@@ -11,7 +11,14 @@ from collections.abc import Set as AbstractSet
 from graphlib import TopologicalSorter
 from typing import TYPE_CHECKING, Any
 
-from ..exceptions import BatchAbortedError, StateDriftError
+from ..exceptions import (
+    ApprovalRequiredError,
+    AuthenticationError,
+    BatchAbortedError,
+    ConfigurationError,
+    PolicyViolationError,
+    StateDriftError,
+)
 from ..exceptions import TimeoutError as UniconnTimeoutError
 from ..services.provisioning._fleet_plan import (
     CURRENT_PLAN_HOST,
@@ -518,7 +525,13 @@ class _TaskExecutionEngine:
                         self.ctx.record_task_result(host_key, res)
                         final_res = res
                         return res
-                except StateDriftError as exc:
+                except (
+                    StateDriftError,
+                    ConfigurationError,
+                    AuthenticationError,
+                    PolicyViolationError,
+                    ApprovalRequiredError,
+                ) as exc:
                     last_exc = exc
                     last_err = str(exc) or type(exc).__name__
                     break

@@ -249,6 +249,7 @@ class HostFacts(BaseModel):
 
 
 FACT_COLLECTION_SCRIPT = (
+    "export LC_ALL=C LANG=C 2>/dev/null || true; "
     'echo "===UNICONN_SECTION:UNAME==="; '
     'uname -srmn 2>/dev/null || uname -a 2>/dev/null || true; '
     'echo "===UNICONN_SECTION:HOSTNAME==="; '

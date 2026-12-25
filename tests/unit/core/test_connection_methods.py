@@ -390,6 +390,7 @@ async def test_ping_single_and_pool_async_and_sync() -> None:
 @pytest.mark.asyncio
 async def test_run_script_uploads_executes_and_cleans_up(tmp_path) -> None:
     """Проверить загрузку, исполнение с аргументами/окружением и очистку скрипта."""
+    import asyncio
     from pathlib import Path
 
     from uniconn import ConnectionPool
@@ -414,11 +415,14 @@ async def test_run_script_uploads_executes_and_cleans_up(tmp_path) -> None:
     py_script = tmp_path / "calc.py"
     py_script.write_text("import sys; print('SUM=' + str(int(sys.argv[1]) + int(sys.argv[2])))\n")
 
-    pool = ConnectionPool(["local://?host=h1", "local://?host=h2"])
-    with pool.to_sync() as sync_pool:
-        res_map = sync_pool.run_script(py_script, args=["15", "27"], interpreter="python3")
-        assert len(res_map) == 2
-        assert all(r.text == "SUM=42" for r in res_map.values())
+    def _check_sync_pool_run_script() -> None:
+        pool = ConnectionPool(["local://?host=h1", "local://?host=h2"])
+        with pool.to_sync() as sync_pool:
+            res_map = sync_pool.run_script(py_script, args=["15", "27"], interpreter="python3")
+            assert len(res_map) == 2
+            assert all(r.text == "SUM=42" for r in res_map.values())
+
+    await asyncio.to_thread(_check_sync_pool_run_script)
 
     with pytest.raises(FileNotFoundError):
         async with Connection.from_uri("local://") as conn:

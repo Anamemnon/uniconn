@@ -469,6 +469,7 @@ class StateManagementService:
         backup: bool = False,
         mode: int | None = None,
         encoding: str = "utf-8",
+        sudo: bool = False,
         dry_run: bool | None = None,
         *,
         notify: NotifySpec = None,
@@ -485,6 +486,7 @@ class StateManagementService:
             backup=backup,
             mode=mode,
             encoding=encoding,
+            sudo=sudo,
             dry_run=dry_run,
         )
 

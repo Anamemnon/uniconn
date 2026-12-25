@@ -347,3 +347,14 @@ async def test_session_expect_with_parse_parameter() -> None:
     assert len(res.parsed) == 2
     assert res.parsed[0]["filesystem"] == "/dev/sda1"
 
+
+def test_json_engine_extracts_embedded_json_without_quadratic_scan() -> None:
+    """NativeJsonEngine._extract_embedded_json extracts largest valid JSON block cleanly."""
+    from uniconn.parsing.engines.json_engine import NativeJsonEngine
+
+    noisy = "INFO starting\n" + ("{not json} " * 80) + '{"ok": true, "items": [1, 2, 3]}'
+    assert NativeJsonEngine._extract_embedded_json(noisy) == {"ok": True, "items": [1, 2, 3]}
+    # Also survives >64 quoted pseudo-JSON prefixes that fail raw_decode
+    quoted_noise = ('{"bad": ' * 80) + '{"ok": true}'
+    assert NativeJsonEngine._extract_embedded_json(quoted_noise) == {"ok": True}
+

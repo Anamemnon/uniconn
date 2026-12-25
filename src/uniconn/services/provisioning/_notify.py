@@ -329,11 +329,17 @@ class NotificationBatch:
             self.enqueue(dedup_key, label, fn, conn, res)
 
     async def flush(self) -> list[Any]:
-        """Выполнить все накопленные обработчики в порядке первого срабатывания и очистить очередь."""
+        """Выполнить все накопленные обработчики в порядке первого срабатывания и очистить очередь.
+
+        Если один обработчик завершается исключением, остальные всё равно выполняются,
+        после чего исходное исключение пробрасывается повторно. Если падают два или более
+        обработчиков, возбуждается ``ExceptionGroup`` со всеми ошибками.
+        """
         if not self._pending:
             return []
         batch_outcomes: list[Any] = []
         seen_keys: set[Hashable] = set()
+        errors: list[Exception] = []
         while self._pending:
             wave = list(self._pending.items())
             self._pending.clear()
@@ -343,10 +349,18 @@ class NotificationBatch:
                 seen_keys.add(dedup_key)
                 if trigger_res.dry_run:
                     continue
-                outcome = await invoke_notify_handler(fn, conn, trigger_res)
+                try:
+                    outcome = await invoke_notify_handler(fn, conn, trigger_res)
+                except Exception as exc:
+                    errors.append(exc)
+                    continue
                 self._executed_count += 1
                 self._results.append(outcome)
                 batch_outcomes.append(outcome)
+        if errors:
+            if len(errors) == 1:
+                raise errors[0]
+            raise ExceptionGroup("One or more notification handlers failed", errors)
         return batch_outcomes
 
     async def __aenter__(self) -> Self:

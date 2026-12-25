@@ -60,22 +60,41 @@ class NativeJsonEngine:
     def _extract_embedded_json(text: str) -> Any | None:
         """Попытаться найти JSON-объект или массив в выводе с префиксными или суффиксными логами."""
         decoder = json.JSONDecoder()
-        candidates: list[tuple[int, Any]] = []
-        for idx, ch in enumerate(text):
+        best_span = -1
+        best_obj: Any | None = None
+        failed_attempts = 0
+        idx = 0
+        limit = len(text)
+        while idx < limit and failed_attempts < 512:
+            ch = text[idx]
             if ch in ("{", "["):
+                # Fast pre-check so prose braces like "{not json}" don't hit raw_decode.
+                peek = idx + 1
+                while peek < limit and text[peek] in " \t\r\n":
+                    peek += 1
+                nxt = text[peek] if peek < limit else ""
+                valid_start = (
+                    (ch == "{" and nxt in ('"', "}"))
+                    or (ch == "[" and (nxt.isdigit() or nxt in ('"', "{", "[", "-", "t", "f", "n", "]")))
+                )
+                if not valid_start:
+                    idx += 1
+                    continue
                 try:
                     obj, end_idx = decoder.raw_decode(text, idx)
                     if not text[end_idx:].strip():
                         return obj
                     span_len = end_idx - idx
-                    candidates.append((span_len, obj))
-                except json.JSONDecodeError:
+                    if span_len > best_span:
+                        best_span = span_len
+                        best_obj = obj
+                    # Skip inside the already-decoded JSON span to avoid O(n^2) re-decoding
+                    idx = end_idx
                     continue
-        if candidates:
-            # Возвращаем кандидата с наибольшей длиной распарсенного фрагмента
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            return candidates[0][1]
-        return None
+                except json.JSONDecodeError:
+                    failed_attempts += 1
+            idx += 1
+        return best_obj
 
 
 __all__ = ["NativeJsonEngine"]

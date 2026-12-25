@@ -277,9 +277,10 @@ class FlowReport:
         """Вернуть список результатов задач для указанного хоста."""
         if host in self.results:
             return list(self.results[host])
+        from .._utils import short_host_name
+
         for key, items in self.results.items():
-            short = key.split("://", 1)[-1].rsplit("@", 1)[-1].split(":", 1)[0]
-            if short == host:
+            if short_host_name(key) == host:
                 return list(items)
         return []
 

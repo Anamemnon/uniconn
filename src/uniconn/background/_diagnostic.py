@@ -8,6 +8,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import threading
@@ -1484,7 +1485,8 @@ class DiagnosticSession:
     ) -> tuple[BackgroundSession, str, bool]:
         """Создать и зарегистрировать фоновую сессию (POSIX/Windows) для ``background`` или ``poll``."""
         session_token = uuid.uuid4().hex[:8]
-        bg_name = f"uniconn_diag_{_sanitize_name(spec.name)}_{session_token}"
+        raw_safe_name = re.sub(r"\.{2,}", "_", _sanitize_name(spec.name))[:100].strip("_.-") or "stream"
+        bg_name = f"uniconn_diag_{raw_safe_name}_{session_token}"
         is_win_target = is_windows_background_conn(target_conn)
         if is_win_target:
             from ._backends import WindowsJobBackend
