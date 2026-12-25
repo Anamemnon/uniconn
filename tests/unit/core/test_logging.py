@@ -662,3 +662,87 @@ async def test_retry_middleware_redacts_sensitive_error_in_logs(
     assert all(f.get("error") == "***REDACTED***" for f in retry_fields)
 
 
+@pytest.mark.parametrize(
+    ("raw", "secret"),
+    [
+        ('{"password": "my_secret_value"}', "my_secret_value"),
+        ('password="my secret value"', "my secret value"),
+        ("'api_key': 'two words secret'", "two words secret"),
+        ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("Authorization: Token tok_abc_123456", "tok_abc_123456"),
+        ('Authorization: Digest username="u", response="deadbeef1234"', "deadbeef1234"),
+        ("X-Auth-Token: redfish_session_xyz", "redfish_session_xyz"),
+        ("PVEAuthCookie=PVE:root@pam:6789ABCDEF", "6789ABCDEF"),
+        ("CSRFPreventionToken: csrf_secret_value_99", "csrf_secret_value_99"),
+        (
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhZ2VudCJ9.c2lnbmF0dXJlX3ZhbHVl",
+            "c2lnbmF0dXJlX3ZhbHVl",
+        ),
+        ("-----BEGIN OPENSSH PRIVATE KEY-----\ntruncated_secret_body", "truncated_secret_body"),
+    ],
+)
+def test_secret_masking_filter_handles_json_quoted_headers_and_truncated_pem(
+    raw: str, secret: str
+) -> None:
+    """SecretMaskingFilter маскирует JSON-строки, значения с пробелами, заголовки, JWT и усечённые PEM."""
+    masked = SecretMaskingFilter._mask_string(raw)
+    assert secret not in masked
+    assert "***" in masked
+
+
+def test_secret_masking_filter_preserves_bypass_and_handles_large_unclosed_pem() -> None:
+    """pass_short не искажает bypass=true, а большой незакрытый PEM маскируется линейно."""
+    import time
+
+    assert SecretMaskingFilter._mask_string("bypass=true mode=fast") == "bypass=true mode=fast"
+
+    huge = ("-----BEGIN PRIVATE KEY-----\n" + "A" * 1000 + "\n") * 80
+    t0 = time.monotonic()
+    masked = SecretMaskingFilter._mask_string(huge)
+    assert time.monotonic() - t0 < 1.0
+    assert "A" * 100 not in masked
+    assert "***REDACTED_PRIVATE_KEY***" in masked
+
+
+def test_mask_uri_secrets_and_sanitize_nested_value() -> None:
+    """mask_uri_secrets скрывает # в пароле, fragment, bare-токены и сохраняет auth=auto."""
+    from uniconn._logging import mask_uri_secrets, sanitize_nested_value
+
+    assert "secret" not in mask_uri_secrets("ssh://user:my#secret@host:22/path?pwd=abc#access_token=xyz")
+    assert "abc" not in mask_uri_secrets("ssh://user:my#secret@host:22/path?pwd=abc#access_token=xyz")
+    assert "xyz" not in mask_uri_secrets("ssh://user:my#secret@host:22/path?pwd=abc#access_token=xyz")
+
+    redfish_masked = mask_uri_secrets("redfish://admin:hunter2@bmc:443?auth=auto&verify_ssl=false")
+    assert "hunter2" not in redfish_masked
+    assert "auth=auto" in redfish_masked
+
+    gh_masked = mask_uri_secrets("https://ghp_1234567890abcdef@github.com/org/repo")
+    assert "ghp_1234567890abcdef" not in gh_masked
+    assert "***REDACTED***" in gh_masked
+
+    normal_user = mask_uri_secrets("ssh://deploy@app-01:22")
+    assert normal_user == "ssh://deploy@app-01:22"
+
+    nested = {
+        "vars": {"db_password": "top-secret-password", "api_token": "tok-123"},
+        "headers": {"X-Auth-Token": "hdr-secret", "Authorization": "Basic dXNlcjpwYXNz"},
+        "client-secret": "hyphen-secret",
+        "nested_list": ['{"password": "in json"}', "ok"],
+        "auth_enabled": True,
+    }
+    cleaned = sanitize_nested_value(nested)
+    assert cleaned["vars"]["db_password"] == "***REDACTED***"
+    assert cleaned["vars"]["api_token"] == "***REDACTED***"
+    assert cleaned["headers"]["X-Auth-Token"] == "***REDACTED***"
+    assert cleaned["headers"]["Authorization"] == "***REDACTED***"
+    assert cleaned["client-secret"] == "***REDACTED***"
+    assert "in json" not in cleaned["nested_list"][0]
+    assert cleaned["auth_enabled"] is True
+
+    # Дефисные ключи в URI query и alg:none JWT (case-sensitive)
+    assert "abc123" not in mask_uri_secrets("ssh://host:22?api-key=abc123&client-secret=def456")
+    assert "def456" not in mask_uri_secrets("ssh://host:22?api-key=abc123&client-secret=def456")
+    alg_none_jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhIn0."
+    assert "eyJub25l" not in SecretMaskingFilter._mask_string(alg_none_jwt)
+    assert SecretMaskingFilter._mask_string("eyjlowercase12.eyjlowercase12.sig") == "eyjlowercase12.eyjlowercase12.sig"
+

@@ -9,8 +9,12 @@ import contextlib
 import inspect
 import os
 import shlex
+import signal
+import subprocess
+import sys
 import uuid
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
@@ -622,19 +626,154 @@ class _AsyncUTF8StdoutAdapter:
         return chunk or ""
 
 
+_WIN32_PROCESS_TREE_API: tuple[Any, type[Any]] | None = None
+
+
+def subprocess_isolation_kwargs() -> dict[str, Any]:
+    """Вернуть kwargs изоляции подпроцесса для безопасного завершения дерева процессов."""
+    if sys.platform == "win32":
+        return {
+            "creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+        }
+    return {"start_new_session": True}
+
+
+def _get_win32_process_tree_api() -> tuple[Any, type[Any]]:
+    """Инициализировать и закэшировать Win32 Toolhelp32 API с явными ``argtypes``/``restype`` (64-bit safe)."""
+    global _WIN32_PROCESS_TREE_API
+    if _WIN32_PROCESS_TREE_API is not None:
+        return _WIN32_PROCESS_TREE_API
+
+    import ctypes
+    from ctypes import wintypes
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    _WIN32_PROCESS_TREE_API = (kernel32, _ProcessEntry32W)
+    return _WIN32_PROCESS_TREE_API
+
+
+def _kill_process_tree_win32(pid: int) -> bool:
+    """Завершить дерево процессов на Windows через Win32 Toolhelp32 snapshot (без запуска ``taskkill``)."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    th32cs_snapprocess = 0x00000002
+    process_terminate = 0x0001
+    invalid_handle = wintypes.HANDLE(-1).value
+    own_pid = os.getpid()
+
+    kernel32, entry_cls = _get_win32_process_tree_api()
+    snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    if not snap or snap == invalid_handle:
+        return False
+
+    children_map: dict[int, list[int]] = {}
+    try:
+        entry = entry_cls()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            children_map.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+
+    # Обход потомков в BFS-порядке, затем завершение снизу вверх (сначала листья, затем корень).
+    ordered: list[int] = []
+    visited: set[int] = {pid}
+    queue: deque[int] = deque([pid])
+    while queue:
+        cur = queue.popleft()
+        ordered.append(cur)
+        for child_pid in children_map.get(cur, ()):
+            if child_pid not in visited and child_pid != own_pid:
+                visited.add(child_pid)
+                queue.append(child_pid)
+
+    killed_root = False
+    for target_pid in reversed(ordered):
+        if target_pid == own_pid:
+            continue
+        handle = kernel32.OpenProcess(process_terminate, False, target_pid)
+        if not handle:
+            continue
+        try:
+            terminated = bool(kernel32.TerminateProcess(handle, 1))
+            if target_pid == pid and terminated:
+                killed_root = True
+        finally:
+            kernel32.CloseHandle(handle)
+    return killed_root
+
+
+def _kill_process_tree_posix(pid: int) -> bool:
+    """Завершить группу процессов на POSIX, если процесс является лидером своей группы."""
+    killpg = getattr(os, "killpg", None)
+    getpgid = getattr(os, "getpgid", None)
+    getpgrp = getattr(os, "getpgrp", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if killpg is None or getpgid is None or getpgrp is None or sigkill is None:
+        return False
+    try:
+        pgid = getpgid(pid)
+        if pgid == pid and pgid != getpgrp():
+            killpg(pgid, sigkill)
+            return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return False
+
+
 async def terminate_subprocess_on_abort(
     proc: Any,
     *,
     wait_timeout: float = 0.5,
     close_transport: bool = True,
 ) -> None:
-    """Принудительно завершить asyncio-подпроцесс при таймауте или отмене задачи."""
+    """Принудительно завершить asyncio-подпроцесс (включая дочернее дерево) при таймауте или отмене."""
     if proc is None:
         return
     try:
         if getattr(proc, "returncode", None) is None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.kill()
+            pid = getattr(proc, "pid", None)
+            tree_killed = False
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                if sys.platform == "win32":
+                    tree_killed = _kill_process_tree_win32(pid)
+                else:
+                    tree_killed = _kill_process_tree_posix(pid)
+            if not tree_killed:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
             wait_fn = getattr(proc, "wait", None)
             if callable(wait_fn):
                 with contextlib.suppress(

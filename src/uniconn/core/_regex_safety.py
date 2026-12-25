@@ -84,10 +84,66 @@ def _split_top_level_alternatives(group_body: str) -> list[str]:
     return alts
 
 
-def _has_overlapping_alternatives(group_body: str) -> bool:
+_INLINE_FLAG_PREFIX_RE = re.compile(r"^\?(?:(?P<pos>[aiLmsux]+)(?:-(?P<neg>[imsx]+))?):|^\?(?::|P<[^>]+>)")
+_INLINE_FLAG_MAP: dict[str, int] = {
+    "a": re.ASCII,
+    "i": re.IGNORECASE,
+    "L": re.LOCALE,
+    "m": re.MULTILINE,
+    "s": re.DOTALL,
+    "u": re.UNICODE,
+    "x": re.VERBOSE,
+}
+_SAMPLE_CHARS: tuple[str, ...] = (*(chr(c) for c in range(128)), "\u00e9", "\u0430", "\u0410", "\u4e2d")
+
+
+def _extract_group_flags(group_body: str, base_flags: int) -> tuple[str, int]:
+    """Снять префикс non-capturing/named/inline-flag группы и объединить флаги с ``base_flags``."""
+    match = _INLINE_FLAG_PREFIX_RE.match(group_body)
+    if match is None:
+        return group_body, base_flags
+    eff_flags = base_flags
+    pos = match.group("pos")
+    neg = match.group("neg")
+    if pos:
+        for ch in pos:
+            eff_flags |= _INLINE_FLAG_MAP[ch]
+    if neg:
+        for ch in neg:
+            eff_flags &= ~_INLINE_FLAG_MAP[ch]
+    return group_body[match.end() :], eff_flags
+
+
+def _has_overlapping_char_classes(alts: list[str], *, flags: int = 0) -> bool:
+    """Проверить пересечение множеств символов у односимвольных альтернатив (напр. ``[a-z]|[a-f]``)."""
+    compiled: list[re.Pattern[str]] = []
+    for alt in alts:
+        if len(alt) > 64:
+            continue
+        try:
+            comp = re.compile(alt, flags)
+        except re.error:
+            return False
+        compiled.append(comp)
+    if len(compiled) < 2:
+        return False
+
+    seen_chars: set[str] = set()
+    for comp in compiled:
+        matched_any: list[str] = []
+        for ch in _SAMPLE_CHARS:
+            if comp.fullmatch(ch) is not None:
+                if ch in seen_chars:
+                    return True
+                matched_any.append(ch)
+        seen_chars.update(matched_any)
+    return False
+
+
+def _has_overlapping_alternatives(group_body: str, *, flags: int = 0) -> bool:
     """Проверить наличие дублирующихся или явно пересекающихся альтернатив в повторяемой группе."""
-    # Убрать префикс non-capturing/named group вроде ?:, ?P<name>, ?i:
-    cleaned = re.sub(r"^\?(?::|P<[^>]+>|[aiLmsux-]+:)", "", group_body)
+    # Убрать префикс non-capturing/named/inline-flag группы вроде ?:, ?P<name>, ?i: с сохранением флагов
+    cleaned, eff_flags = _extract_group_flags(group_body, flags)
     alts = _split_top_level_alternatives(cleaned)
     if len(alts) < 2:
         return False
@@ -105,10 +161,10 @@ def _has_overlapping_alternatives(group_body: str) -> bool:
         for right in alts[idx + 1 :]:
             if (left.startswith(right) or right.startswith(left)) and min(len(left), len(right)) > 0:
                 return True
-    return False
+    return _has_overlapping_char_classes(alts, flags=eff_flags)
 
 
-def _detect_nested_quantifier_redos(pattern: str) -> str | None:
+def _detect_nested_quantifier_redos(pattern: str, *, flags: int = 0) -> str | None:
     """Обнаружить конструкции ReDoS: вложенные квантификаторы, перекрывающиеся альтернативы, backrefs, цепочки."""
     # Стек для открытых скобок: [start_index, has_inner_rep, has_backref]
     group_stack: list[list[int | bool]] = []
@@ -168,7 +224,7 @@ def _detect_nested_quantifier_redos(pattern: str) -> str | None:
                 if inner_has_backref:
                     return "Quantified group containing backreference detected (potential ReDoS)"
                 group_body = pattern[start_idx + 1 : i]
-                if _has_overlapping_alternatives(group_body):
+                if _has_overlapping_alternatives(group_body, flags=flags):
                     return "Overlapping alternation inside quantified group detected (potential ReDoS)"
             if group_stack:
                 if inner_has_rep or is_unbounded:
@@ -221,7 +277,7 @@ def validate_safe_regex(
             f"(got {len(pattern)})"
         )
 
-    redos_reason = _detect_nested_quantifier_redos(pattern)
+    redos_reason = _detect_nested_quantifier_redos(pattern, flags=flags)
     if redos_reason is not None:
         raise ConfigurationError(f"{redos_reason}: {pattern!r}")
 

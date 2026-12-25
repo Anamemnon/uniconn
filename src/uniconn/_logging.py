@@ -41,6 +41,176 @@ SENSITIVE_KEYS: frozenset[str] = frozenset(
         "private_key",
     }
 )
+_EXTRA_SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "x-auth-token",
+        "pveauthcookie",
+        "csrfpreventiontoken",
+        "api-key",
+    }
+)
+_SENSITIVE_KEY_SUFFIXES: tuple[str, ...] = (
+    "_password",
+    "-password",
+    "_passphrase",
+    "-passphrase",
+    "_secret",
+    "-secret",
+    "_token",
+    "-token",
+    "_api_key",
+    "-api-key",
+)
+_KV_SEP = r'(?:["\']?\s*=\s*|["\']?\s*:\s*)'
+_KV_VAL = r'(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\S+)'
+_HEADER_VAL = _KV_VAL
+_INLINE_SECRET_URI_MASK_RE = re.compile(
+    r"^([a-zA-Z][a-zA-Z0-9+.-]*://[^/?#:]*:)([a-zA-Z][a-zA-Z0-9+.-]*://[^@]+)(@[^/?#@]+(?:[/?#].*)?)$"
+)
+_URI_QUERY_SECRET_RE = re.compile(
+    r"((?:^|[&;])([a-zA-Z0-9_.-]*?)=)([^&#\s]+)",
+)
+_URI_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passphrase",
+        "sudo_password",
+        "enable_password",
+        "proxy_password",
+        "key_passphrase",
+        "token_secret",
+        "token",
+        "auth_token",
+        "api_token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+        "secret",
+        "api_key",
+        "api-key",
+        "key",
+        "pwd",
+        "pass",
+        "passwd",
+        "auth",
+        "jwt",
+        "credential",
+        "bearer",
+    }
+)
+_URI_AUTH_MODE_VALUES: frozenset[str] = frozenset(
+    {"auto", "basic", "session", "token", "kerberos", "ntlm", "credssp", "ssl", "none"}
+)
+_BARE_TOKEN_PREFIXES: tuple[str, ...] = (
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "sk-",
+    "AKIA",
+)
+
+
+def _is_sensitive_key(key_lower: str) -> bool:
+    return (
+        key_lower in SENSITIVE_KEYS
+        or key_lower in _EXTRA_SENSITIVE_KEY_NAMES
+        or key_lower.endswith(_SENSITIVE_KEY_SUFFIXES)
+    )
+
+
+def _redact_uri_kv(segment: str) -> str:
+    """Замаскировать секретные ``k=v`` пары в query или fragment части URI."""
+    if not segment or "=" not in segment:
+        return segment
+
+    def _sub(match: re.Match[str]) -> str:
+        prefix, key, val = match.group(1), match.group(2).lower(), match.group(3)
+        if key == "auth" and val.lower() in _URI_AUTH_MODE_VALUES:
+            return match.group(0)
+        if key in _URI_SECRET_KEYS or key.endswith(_SENSITIVE_KEY_SUFFIXES):
+            return f"{prefix}***REDACTED***"
+        return match.group(0)
+
+    return _URI_QUERY_SECRET_RE.sub(_sub, segment)
+
+
+def _mask_userinfo(userinfo: str) -> str:
+    """Замаскировать пароль или bare-токен в ``userinfo`` части URI."""
+    if ":" in userinfo:
+        user, _ = userinfo.split(":", 1)
+        return f"{user}:***REDACTED***"
+    if (
+        "=" in userinfo
+        or userinfo.startswith(_BARE_TOKEN_PREFIXES)
+        or (len(userinfo) >= 32 and " " not in userinfo)
+    ):
+        return "***REDACTED***"
+    return userinfo
+
+
+def mask_uri_secrets(uri: str) -> str:
+    """Замаскировать учётные данные, inline-секреты, query- и fragment-параметры в URI."""
+    if not uri:
+        return uri
+    try:
+        inline_match = _INLINE_SECRET_URI_MASK_RE.match(uri)
+        if inline_match is not None:
+            prefix, _, suffix = inline_match.groups()
+            masked_suffix = _mask_uri_tail(suffix)
+            return f"{prefix}***REDACTED***{masked_suffix}"
+
+        scheme_sep = uri.find("://")
+        if scheme_sep == -1:
+            return SecretMaskingFilter._mask_string(uri)
+
+        scheme_prefix = uri[: scheme_sep + 3]
+        rest = uri[scheme_sep + 3 :]
+        path_idx = len(rest)
+        for sep in ("/", "?"):
+            pos = rest.find(sep)
+            if pos != -1 and pos < path_idx:
+                path_idx = pos
+
+        raw_head = rest[:path_idx]
+        tail = rest[path_idx:]
+        if "@" in raw_head:
+            userinfo, hostinfo = raw_head.rsplit("@", 1)
+            masked_head = f"{_mask_userinfo(userinfo)}@{hostinfo}"
+        elif "#" in raw_head:
+            host_only, frag = raw_head.split("#", 1)
+            masked_head = host_only
+            tail = f"#{frag}{tail}"
+        else:
+            masked_head = raw_head
+
+        return f"{scheme_prefix}{masked_head}{_mask_uri_tail(tail)}"
+    except (ValueError, TypeError, AttributeError):
+        return SecretMaskingFilter._mask_string(uri)
+
+
+def _mask_uri_tail(tail: str) -> str:
+    """Замаскировать query и fragment сегменты хвоста URI."""
+    if not tail:
+        return tail
+    if "#" in tail:
+        before_frag, frag = tail.split("#", 1)
+        frag_suffix = f"#{_redact_uri_kv(frag)}"
+    else:
+        before_frag = tail
+        frag_suffix = ""
+
+    if "?" in before_frag:
+        path_part, query_part = before_frag.split("?", 1)
+        return f"{path_part}?{_redact_uri_kv(query_part)}{frag_suffix}"
+    return f"{before_frag}{frag_suffix}"
 
 
 class SecretMaskingFilter(logging.Filter):
@@ -49,22 +219,29 @@ class SecretMaskingFilter(logging.Filter):
     _MASK_RULES: tuple[tuple[str, str, str], ...] = (
         (
             "pem_key",
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
             "***REDACTED_PRIVATE_KEY***",
         ),
         ("auth_bearer", r"Authorization:\s*Bearer\s+\S+", "Authorization: Bearer ***"),
+        ("auth_basic", r"Authorization:\s*Basic\s+\S+", "Authorization: Basic ***"),
+        ("auth_token", r"Authorization:\s*Token\s+\S+", "Authorization: Token ***"),
+        ("auth_digest", r"Authorization:\s*Digest\s+[^\r\n;]+", "Authorization: Digest ***"),
         ("bearer", r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer ***"),
+        ("jwt", r"(?-i:\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]*)", "***REDACTED_JWT***"),
+        ("x_auth_token", rf"X-Auth-Token\s*:\s*{_HEADER_VAL}", "X-Auth-Token: ***"),
+        ("pve_auth_cookie", rf"PVEAuthCookie\s*[=:]\s*{_HEADER_VAL}", "PVEAuthCookie=***"),
+        ("csrf_token", rf"CSRFPreventionToken\s*:\s*{_HEADER_VAL}", "CSRFPreventionToken: ***"),
         ("pve_token", r"PVEAPIToken=\S+", "PVEAPIToken=***"),
-        ("aws_secret", r"aws_secret_access_key(?:\s*=\s*|:\s*)\S+", "aws_secret_access_key=***"),
-        ("private_key", r"private[_-]?key(?:\s*=\s*|:\s*)\S+", "private_key=***"),
-        ("api_key", r"api[_-]?key(?:\s*=\s*|:\s*)\S+", "api_key=***"),
-        ("sudo_password", r"sudo_password(?:\s*=\s*|:\s*)\S+", "sudo_password=***"),
-        ("passphrase", r"passphrase(?:\s*=\s*|:\s*)\S+", "passphrase=***"),
-        ("password", r"password(?:\s*=\s*|:\s*)\S+", "password=***"),
-        ("pass_short", r"pass[=:]\S+", "pass=***"),
-        ("secret", r"secret(?:\s*=\s*|:\s*)\S+", "secret=***"),
-        ("token", r"token(?:\s*=\s*|:\s*)\S+", "token=***"),
-        ("uri", r"://[^:\s]+:[^@\s]+@", "://***:***@"),
+        ("aws_secret", rf'["\']?aws_secret_access_key{_KV_SEP}{_KV_VAL}', "aws_secret_access_key=***"),
+        ("private_key", rf'["\']?private[_-]?key{_KV_SEP}{_KV_VAL}', "private_key=***"),
+        ("api_key", rf'["\']?api[_-]?key{_KV_SEP}{_KV_VAL}', "api_key=***"),
+        ("sudo_password", rf'["\']?sudo_password{_KV_SEP}{_KV_VAL}', "sudo_password=***"),
+        ("passphrase", rf'["\']?passphrase{_KV_SEP}{_KV_VAL}', "passphrase=***"),
+        ("password", rf'["\']?password{_KV_SEP}{_KV_VAL}', "password=***"),
+        ("pass_short", rf'\bpass{_KV_SEP}{_KV_VAL}', "pass=***"),
+        ("secret", rf'["\']?secret{_KV_SEP}{_KV_VAL}', "secret=***"),
+        ("token", rf'["\']?token{_KV_SEP}{_KV_VAL}', "token=***"),
+        ("uri", r"://[^:\s/@]+:[^\s/?#]+@", "://***:***@"),
     )
 
     PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -118,6 +295,7 @@ class SecretMaskingFilter(logging.Filter):
             and ":" not in value
             and "@" not in value
             and "-----" not in value
+            and "eyJ" not in value
             and "Bearer" not in value
             and "bearer" not in value
             and "BEARER" not in value
@@ -145,7 +323,7 @@ def _sanitize_value(
         return value
 
     key_lower = key.lower()
-    if key_lower in SENSITIVE_KEYS or isinstance(value, SecretStr):
+    if _is_sensitive_key(key_lower) or isinstance(value, SecretStr):
         return "***REDACTED***"
 
     if sensitive_mode and key_lower in {"command", "stdout", "stderr", "input"}:
@@ -184,6 +362,21 @@ def _sanitize_value(
         return tuple(mutated_list) if isinstance(value, tuple) else mutated_list
 
     return value
+
+
+def sanitize_nested_value(
+    value: Any,
+    *,
+    sensitive_mode: bool = False,
+    mask_patterns: bool = True,
+) -> Any:
+    """Рекурсивно замаскировать секреты по ключам словарей и строковым шаблонам."""
+    return _sanitize_value(
+        "",
+        value,
+        sensitive_mode=sensitive_mode,
+        mask_patterns=mask_patterns,
+    )
 
 
 def redact_sensitive_event_dict(

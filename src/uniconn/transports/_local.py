@@ -23,6 +23,7 @@ from .base import (
     _AsyncUTF8StdoutAdapter,
     _iter_local_file_chunks,
     _maybe_aclosing,
+    subprocess_isolation_kwargs,
     terminate_subprocess_on_abort,
 )
 
@@ -484,9 +485,8 @@ class LocalTransport(BaseTransport):
             ),
             "env": final_env,
             "cwd": kwargs.get("cwd"),
+            **subprocess_isolation_kwargs(),
         }
-        if sys.platform == "win32":
-            proc_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         if stdin_bytes is not None:
             proc_kwargs["stdin"] = asyncio.subprocess.PIPE
 
@@ -885,6 +885,7 @@ class LocalTransport(BaseTransport):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=env,
+            **subprocess_isolation_kwargs(),
         )
         wrapped = _LocalShellProcess(proc, term_size=term_size, shell=shell_bin)
         self._shell_procs.append(wrapped)

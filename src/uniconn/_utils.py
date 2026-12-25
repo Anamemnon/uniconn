@@ -14,7 +14,8 @@ if TYPE_CHECKING:
     import asyncio
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_CMD_UNSAFE_RE = re.compile(r'["&|<>^%!\r\n\x00;`$()]')
+_SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_CMD_UNSAFE_RE = re.compile(r'["\u201c\u201d\u201e&|<>^%!\r\n\x00;`$()]')
 _TRUE_STRINGS = frozenset({"1", "true", "yes", "on", "y"})
 _FALSE_STRINGS = frozenset({"0", "false", "no", "off", "n", ""})
 _PS_SINGLE_QUOTES: tuple[str, ...] = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
@@ -68,12 +69,50 @@ def validate_windows_interpreter(interpreter: str) -> str:
     if any(
         ch in cleaned
         for ch in (
-            '"', "'", "\u2018", "\u2019", "\u201a", "\u201b",
-            "`", "$", ";", "|", "&", "<", ">", "\r", "\n", "\x00",
+            '"', "\u201c", "\u201d", "\u201e",
+            "'", "\u2018", "\u2019", "\u201a", "\u201b",
+            "`", "$", ";", "|", "&", "<", ">", "%", "!", "^", "\r", "\n", "\x00",
         )
     ):
         raise ValueError(f"Unsafe characters in python_interpreter: {interpreter!r}")
     return cleaned
+
+
+def validate_safe_identifier(value: str, *, label: str = "identifier", max_length: int = 128) -> str:
+    r"""Проверить безопасный идентификатор (имя сессии, имя файла хоста) без ``..``, ``/`` и ``\\``."""
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {label}: expected str, got {type(value).__name__}")
+    if (
+        not value
+        or len(value) > max_length
+        or ".." in value
+        or not _SAFE_IDENTIFIER_RE.fullmatch(value)
+    ):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def validate_cli_operand(value: str, *, label: str = "argument") -> str:
+    """Проверить позиционный CLI-аргумент (имя пакета/сервиса/домена) на ведущий ``-`` и управляющие символы."""
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {label}: expected str, got {type(value).__name__}")
+    if not value.strip() or value.startswith("-") or any(ch in value for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return value
+
+
+def short_host_name(host_key: str) -> str:
+    """Извлечь короткое имя хоста из URI или ключа пула с поддержкой IPv6 (``[::1]:port`` и голого IPv6)."""
+    without_scheme = host_key.split("://", 1)[-1]
+    authority = without_scheme
+    for sep in ("/", "?", "#"):
+        authority = authority.split(sep, 1)[0]
+    authority = authority.rsplit("@", 1)[-1]
+    if authority.startswith("[") and "]" in authority:
+        return authority.split("]", 1)[0] + "]"
+    if authority.count(":") > 1:
+        return authority
+    return authority.split(":", 1)[0]
 
 
 def parse_bool(value: Any, *, default: bool = False) -> bool:
@@ -249,6 +288,9 @@ __all__ = [
     "parse_verify_ssl",
     "ps_encoded_command",
     "ps_quote",
+    "short_host_name",
+    "validate_cli_operand",
     "validate_env_key",
+    "validate_safe_identifier",
     "validate_windows_interpreter",
 ]

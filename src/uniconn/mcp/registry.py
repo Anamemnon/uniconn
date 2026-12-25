@@ -7,9 +7,9 @@ import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote
 
-from .._logging import SecretMaskingFilter
+from .._logging import mask_uri_secrets
 from ..config.inventory import InventoryLoader
 from ..config.inventory_providers import (
     CachedInventoryProvider,
@@ -30,10 +30,6 @@ from ..hooks import (
 )
 from .models import MCPHostEntry, MCPSecurityPolicy
 
-_QUERY_SECRET_RE = re.compile(
-    r"((?:password|passphrase|sudo_password|token_secret|token|secret|key)=)([^&\s]+)",
-    re.IGNORECASE,
-)
 _FORBIDDEN_DYNAMIC_URI_OPTIONS: frozenset[str] = frozenset(
     {
         "proxy_command",
@@ -116,25 +112,6 @@ def _make_local_entry() -> MCPHostEntry:
         groups=("local",),
         raw_config={"uri": "local://", "name": "local"},
     )
-
-
-def mask_uri_secrets(uri: str) -> str:
-    """Замаскировать учётные данные и секретные query-параметры в URI."""
-    if not uri:
-        return uri
-    try:
-        norm_uri = URIParser._normalize_inline_secret_in_userinfo(uri)
-        parts = urlsplit(norm_uri)
-        netloc = parts.netloc
-        if "@" in netloc:
-            userinfo, hostinfo = netloc.rsplit("@", 1)
-            if ":" in userinfo:
-                user, _ = userinfo.split(":", 1)
-                netloc = f"{user}:***REDACTED***@{hostinfo}"
-        query = _QUERY_SECRET_RE.sub(r"\1***REDACTED***", parts.query)
-        return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
-    except (ValueError, TypeError, AttributeError, ConfigurationError):
-        return SecretMaskingFilter._mask_string(uri)
 
 
 class MCPHostRegistry:

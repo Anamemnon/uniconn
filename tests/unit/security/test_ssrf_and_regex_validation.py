@@ -169,3 +169,26 @@ class TestRegexSafetyAndReDoS:
 
         with pytest.raises(ConfigurationError):
             blocklist_hook(["([0-9]+)+"])
+
+    @pytest.mark.parametrize(
+        ("bad_pattern", "flags"),
+        [
+            (r"([a-z]|[a-f])+$", 0),
+            (r"(\d|[0-9])+$", 0),
+            (r"([abc]|a)+$", 0),
+            (r"([a-z]|[^0-9])+$", 0),
+            (r"([a-z]|[A-Z])+$", 2),  # re.IGNORECASE
+            (r"(?i:[a-z]|[A-Z])+$", 0),  # inline flag preserved
+            (r"([а-я]|[а-д])+$", 0),  # Cyrillic lowercase
+        ],
+    )
+    def test_validate_safe_regex_rejects_overlapping_char_classes(
+        self, bad_pattern: str, flags: int
+    ) -> None:
+        with pytest.raises(ConfigurationError, match="Overlapping alternation"):
+            validate_safe_regex(bad_pattern, flags=flags)
+
+    @pytest.mark.parametrize("safe_pattern", [r"([0-9]|[a-z])+$", r"(\d|\s)+$", r"(foo|bar)+$"])
+    def test_validate_safe_regex_accepts_disjoint_alternations(self, safe_pattern: str) -> None:
+        assert validate_safe_regex(safe_pattern) is not None
+

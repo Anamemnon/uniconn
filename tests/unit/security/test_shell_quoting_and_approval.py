@@ -70,6 +70,42 @@ class TestShellAndPowerShellQuoting:
     def test_validate_windows_interpreter_blocks_unicode_quotes(self) -> None:
         with pytest.raises(ValueError):
             validate_windows_interpreter("powershell\u2019;calc")
+        for bad in ("py%PATH%.exe", "py!var!.exe", "py^n.exe", "py\x00.exe"):
+            with pytest.raises(ValueError):
+                validate_windows_interpreter(bad)
+
+    def test_shared_validators_cmd_quotes_identifiers_operands_and_ipv6_host(self) -> None:
+        from uniconn._utils import (
+            has_cmd_metacharacters,
+            short_host_name,
+            validate_cli_operand,
+            validate_safe_identifier,
+        )
+
+        for q in ("\u201c", "\u201d", "\u201e"):
+            assert has_cmd_metacharacters(f"C:\\tmp\\{q}evil.txt") is True
+
+        assert validate_safe_identifier("bg_job-1.log") == "bg_job-1.log"
+        for bad_id in ("", "../etc/passwd", "a/b", "a\\b", "-flag", "a..b"):
+            with pytest.raises(ValueError):
+                validate_safe_identifier(bad_id)
+        with pytest.raises(ValueError):
+            validate_safe_identifier(None)  # type: ignore[arg-type]
+
+        assert validate_cli_operand("nginx") == "nginx"
+        for bad_op in ("", "   ", "-oAPT::Update::Pre-Invoke=id", "--force", "pkg\nrm", "pkg\x00"):
+            with pytest.raises(ValueError):
+                validate_cli_operand(bad_op)
+        with pytest.raises(ValueError):
+            validate_cli_operand(None)  # type: ignore[arg-type]
+
+        assert short_host_name("ssh://admin@[::1]:2222/path") == "[::1]"
+        assert short_host_name("ssh://admin@web-01:22") == "web-01"
+        assert short_host_name("ssh://admin@host?foo=bar") == "host"
+        assert short_host_name("ssh://user@host?a=b@c") == "host"
+        assert short_host_name("2001:db8::1") == "2001:db8::1"
+        assert short_host_name("db.internal:5432") == "db.internal"
+
 
 
 class TestApprovalManager:

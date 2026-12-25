@@ -596,7 +596,105 @@ async def test_local_timeout_wrapped_in_domain_timeout_error() -> None:
         await local_t.disconnect()
 
 
+@pytest.mark.asyncio
+async def test_local_timeout_terminates_child_process_tree(tmp_path: Path) -> None:
+    """Таймаут в LocalTransport завершает не только родителя, но и дочерний процесс-внук."""
+    import os
+    import time
+
+    from uniconn.exceptions import TimeoutError as UniconnTimeoutError
+
+    pid_file = tmp_path / "grandchild.pid"
+    parent_script = (
+        "import subprocess, sys, time; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(p.pid)); "
+        "time.sleep(30)"
+    )
+
+    local_t = LocalTransport(ConnectionConfig(transport="local"))
+    await local_t.connect()
+    try:
+        with pytest.raises(UniconnTimeoutError):
+            await local_t.run([sys.executable, "-c", parent_script], timeout=0.6)
+    finally:
+        await local_t.disconnect()
+
+    assert pid_file.exists()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    alive = True
+    try:
+        while time.monotonic() < deadline:
+            if sys.platform == "win32":
+                import ctypes
+
+                handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, grandchild_pid)
+                if not handle:
+                    alive = False
+                    break
+                exit_code = ctypes.c_ulong()
+                ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                ctypes.windll.kernel32.CloseHandle(handle)
+                if exit_code.value != 259:  # STILL_ACTIVE
+                    alive = False
+                    break
+            else:
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+            await asyncio.sleep(0.05)
+        assert alive is False, f"Grandchild process {grandchild_pid} survived timeout termination"
+    finally:
+        if alive:
+            if sys.platform == "win32":
+                import ctypes
+
+                h_kill = ctypes.windll.kernel32.OpenProcess(0x0001, False, grandchild_pid)
+                if h_kill:
+                    ctypes.windll.kernel32.TerminateProcess(h_kill, 1)
+                    ctypes.windll.kernel32.CloseHandle(h_kill)
+            else:
+                import contextlib
+
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(grandchild_pid, 9)
 
 
+def test_kill_process_tree_posix_refuses_to_kill_own_pgrp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """POSIX process-tree kill никогда не вызывает os.killpg на текущей группе процесса."""
+    from unittest.mock import MagicMock
+
+    from uniconn.transports.base import _kill_process_tree_posix
+
+    mock_killpg = MagicMock()
+    monkeypatch.setattr("uniconn.transports.base.os.killpg", mock_killpg, raising=False)
+    monkeypatch.setattr("uniconn.transports.base.os.getpgid", lambda _pid: 1234, raising=False)
+    monkeypatch.setattr("uniconn.transports.base.os.getpgrp", lambda: 1234, raising=False)
+    monkeypatch.setattr("uniconn.transports.base.signal.SIGKILL", 9, raising=False)
+
+    assert _kill_process_tree_posix(1234) is False
+    mock_killpg.assert_not_called()
+
+
+def test_win32_process_tree_api_declares_64bit_safe_signatures() -> None:
+    """Win32 Toolhelp32 API кэшируется и задаёт явные argtypes/restype для 64-bit HANDLE."""
+    if sys.platform != "win32":
+        pytest.skip("Windows-only Win32 ctypes check")
+    import ctypes
+    from ctypes import wintypes
+
+    from uniconn.transports.base import _get_win32_process_tree_api
+
+    k1, cls1 = _get_win32_process_tree_api()
+    k2, cls2 = _get_win32_process_tree_api()
+    assert k1 is k2 and cls1 is cls2
+    assert k1.CreateToolhelp32Snapshot.restype is wintypes.HANDLE
+    assert k1.OpenProcess.restype is wintypes.HANDLE
+    assert k1.TerminateProcess.argtypes == [wintypes.HANDLE, wintypes.UINT]
+    assert k1.CloseHandle.argtypes == [wintypes.HANDLE]
+    assert ctypes.sizeof(cls1) > 0
 
 

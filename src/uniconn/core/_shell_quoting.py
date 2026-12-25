@@ -9,7 +9,9 @@ from .._utils import (
     parse_verify_ssl,
     ps_encoded_command,
     ps_quote,
+    validate_cli_operand,
     validate_env_key,
+    validate_safe_identifier,
     validate_windows_interpreter,
 )
 
@@ -19,6 +21,8 @@ __all__ = [
     "parse_verify_ssl",
     "ps_encoded_command",
     "ps_quote",
+    "validate_cli_operand",
     "validate_env_key",
+    "validate_safe_identifier",
     "validate_windows_interpreter",
 ]

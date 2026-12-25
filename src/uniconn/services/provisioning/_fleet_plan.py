@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..._utils import short_host_name as _short_host_name
 from ...exceptions import StateDriftError, UniconnError
 from ...result import EnsureResult
 from ._notify import IN_NOTIFY_HANDLER
@@ -40,14 +41,6 @@ def normalize_plan_host(conn: Connection, host_override: str | None = None) -> s
     if ctx_host and ctx_host.strip():
         return ctx_host.strip()
     return conn.config.host or conn.config.uri_safe or "localhost"
-
-
-def _short_host_name(host_key: str) -> str:
-    """Извлечь короткое имя хоста из URI или ключа пула."""
-    authority = host_key.split("://", 1)[-1].split("/", 1)[0].rsplit("@", 1)[-1]
-    if authority.startswith("[") and "]" in authority:
-        return authority.split("]", 1)[0] + "]"
-    return authority.split(":", 1)[0]
 
 
 def _extract_explicit_port(host_key: str) -> str | None:
