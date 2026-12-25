@@ -67,17 +67,27 @@ class PoolFileOperationsService:
         local_str = str(local_path)
         remote_name = Path(str(remote_path)).name
 
+        def _sanitize_host_dir(key: str) -> str:
+            import hashlib
+            import re
+
+            from .._utils import validate_safe_identifier
+
+            raw_tail = key.split("://", 1)[-1]
+            if ".." in raw_tail:
+                raise ValueError(f"Invalid host key (path traversal): {key!r}")
+            cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_tail).strip("._")
+            if not cleaned or len(cleaned) > 128:
+                digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+                prefix = cleaned[:64].rstrip("._")
+                cleaned = f"{prefix}_{digest}" if prefix else f"host_{digest}"
+            return validate_safe_identifier(cleaned, label="host key")
+
         async def _dl_worker(key: str, conn: Connection) -> str:
-            safe_host = (
-                key.split("://", 1)[-1]
-                .replace("/", "_")
-                .replace(":", "_")
-                .replace("@", "_")
-            )
             if "{host}" in local_str:
-                dest = local_str.format(host=safe_host)
+                dest = local_str.format(host=_sanitize_host_dir(key))
             elif len(self._pool._uris) > 1:
-                dest_dir = Path(local_str) / safe_host
+                dest_dir = Path(local_str) / _sanitize_host_dir(key)
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 dest = str(dest_dir / remote_name)
             else:

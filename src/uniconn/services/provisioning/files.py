@@ -663,13 +663,14 @@ async def _validate_candidate_file(
     full_diff: str | None,
 ) -> EnsureResult | None:
     """Записать временный файл-кандидат и проверить его через команду ``validate``."""
-    async with svc._conn.temp_dir(prefix="uniconn_val_") as tmp_dir:
+    async with svc._conn.temp_dir(prefix="uniconn_val_", dry_run=False) as tmp_dir:
         tmp_candidate = f"{tmp_dir.rstrip('/')}/candidate"
         await svc._conn.files.write_file(
             tmp_candidate,
             candidate_payload,
             mode=parsed_mode,
             encoding=encoding,
+            dry_run=False,
         )
         val_cmd = (
             validate.replace("%s", shlex.quote(tmp_candidate))

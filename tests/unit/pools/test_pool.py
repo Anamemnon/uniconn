@@ -266,10 +266,13 @@ async def test_pool_expect_and_sync_pool_expect() -> None:
     assert set(res_map.keys()) == {"node-1", "node-2"}
     assert res_map["node-1"].stdout == "expected:passwd"
 
-    with pool.to_sync() as sync_pool:
-        sync_map = sync_pool.expect("confirm", patterns={"Continue?": "y\n"})
-        assert set(sync_map.keys()) == {"node-1", "node-2"}
-        assert sync_map["node-2"].stdout == "expected:confirm"
+    def _check_sync_expect() -> None:
+        with pool.to_sync() as sync_pool:
+            sync_map = sync_pool.expect("confirm", patterns={"Continue?": "y\n"})
+            assert set(sync_map.keys()) == {"node-1", "node-2"}
+            assert sync_map["node-2"].stdout == "expected:confirm"
+
+    await asyncio.to_thread(_check_sync_expect)
 
 
 def test_pool_from_file_propagates_dry_run_and_auto_diagnostics(tmp_path) -> None:
@@ -363,14 +366,17 @@ async def test_pool_disambiguates_same_host_different_ports_and_supports_run() -
     assert out["ssh://localhost:2201"].stdout == "from-2201"
     assert out["ssh://localhost:2202"].stdout == "from-2202"
 
-    sync_pool = pool.to_sync()
-    try:
-        sync_out = sync_pool.run("id")
-        assert len(sync_out) == 2
-        assert sync_out["ssh://localhost:2201"].stdout == "from-2201"
-        assert sync_out["ssh://localhost:2202"].stdout == "from-2202"
-    finally:
-        sync_pool.close()
+    def _check_sync_run() -> None:
+        sync_pool = pool.to_sync()
+        try:
+            sync_out = sync_pool.run("id")
+            assert len(sync_out) == 2
+            assert sync_out["ssh://localhost:2201"].stdout == "from-2201"
+            assert sync_out["ssh://localhost:2202"].stdout == "from-2202"
+        finally:
+            sync_pool.close()
+
+    await asyncio.to_thread(_check_sync_run)
 
 
 @pytest.mark.asyncio
@@ -685,19 +691,22 @@ async def test_connection_pool_and_sync_pool_files_and_state_methods(tmp_path: P
         ):
             assert hasattr(pool.state, name)
 
-    sync_pool = ConnectionPool(["local://localhost"]).to_sync()
-    try:
-        sync_hashes = sync_pool.files.checksum(sample, "sha256")
-        assert sync_hashes["local://localhost"] == expected_sha
-        for name in (
-            "ensure_user",
-            "ensure_authorized_key",
-            "ensure_systemd_unit",
-            "ensure_sysctl",
-        ):
-            assert hasattr(sync_pool.state, name)
-    finally:
-        sync_pool.close()
+    def _check_sync_files() -> None:
+        sync_pool = ConnectionPool(["local://localhost"]).to_sync()
+        try:
+            sync_hashes = sync_pool.files.checksum(sample, "sha256")
+            assert sync_hashes["local://localhost"] == expected_sha
+            for name in (
+                "ensure_user",
+                "ensure_authorized_key",
+                "ensure_systemd_unit",
+                "ensure_sysctl",
+            ):
+                assert hasattr(sync_pool.state, name)
+        finally:
+            sync_pool.close()
+
+    await asyncio.to_thread(_check_sync_files)
 
 
 def test_session_pool_and_connection_pool_sanitize_uris_and_disambiguate_keys() -> None:
@@ -749,6 +758,52 @@ def test_connection_pool_select_preserves_duplicate_uri_keys() -> None:
     assert pool._target_keys == ["local://#1", "local://#2"]
     sub = pool.select(predicate=lambda key, _conn: key.endswith("#2"))
     assert sub._target_keys == ["local://#2"]
+
+
+def test_connection_pool_validation_and_select_no_throwaway_conn() -> None:
+    """ConnectionPool validates numeric bounds and select(hosts=...) does not construct connections."""
+    from uniconn.exceptions import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="max_concurrent"):
+        ConnectionPool(["local://"], max_concurrent=0)
+    with pytest.raises(ConfigurationError, match="max_concurrent"):
+        ConnectionPool(["local://"], max_concurrent=float("nan"))  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError, match="batch_size"):
+        ConnectionPool(["local://"], batch_size=True)
+    with pytest.raises(ConfigurationError, match="batch_size"):
+        ConnectionPool(["local://"], batch_size=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError, match="max_fail_ratio"):
+        ConnectionPool(["local://"], max_fail_ratio=1.5)
+    with pytest.raises(ConfigurationError, match="max_fail_ratio"):
+        ConnectionPool(["local://"], max_fail_ratio=float("nan"))
+
+    pool = ConnectionPool(["ssh://web-1:22", "ssh://web-2:22"])
+    pool._build_conn = MagicMock(side_effect=AssertionError("should not build throwaway conn"))  # type: ignore[method-assign]
+    sub = pool.select(hosts=["web-1"])
+    assert sub._target_keys == ["ssh://web-1:22"]
+    pool._build_conn.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_pool_stream_mux_cancels_cleanly_when_queue_full() -> None:
+    """PoolStreamMultiplexer.stream() does not deadlock when consumer breaks early on a full bounded queue."""
+    from uniconn.core.connection import Connection
+
+    c = Connection.local()
+    c._transport._connected = True
+
+    async def _endless_stream(*_args: object, **_kwargs: object):
+        for i in range(100):
+            yield f"line-{i}"
+
+    c.stream = _endless_stream  # type: ignore[method-assign]
+    pool = ConnectionPool([c])
+    got: list[tuple[str, str]] = []
+    async with pool:
+        async for item in pool.stream("tail -f /dev/null", maxsize=1):
+            got.append(item)
+            break
+    assert len(got) == 1
 
 
 

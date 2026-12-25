@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Self
 from pydantic import SecretStr
 
 from .._utils import IncrementalUTF8Decoder
-from ..exceptions import ConnectionError, TimeoutError
+from ..exceptions import ConnectionError, ExecutionError, TimeoutError
 from ..result import Result
 from .expect_engine import ExpectStateMachine
 from .marker_protocol import PosixMarkerProtocol
@@ -45,6 +45,9 @@ class ShellSession:
         observers: Sequence[OperationObserver] | None = None,
         conn: Any = None,
         shell_type: str = "posix",
+        *,
+        max_buffer_bytes: int = 10 * 1024 * 1024,
+        strip_ansi: bool = False,
     ) -> None:
         """Инициализировать интерактивную shell-сессию."""
         self._proc = proc
@@ -54,6 +57,10 @@ class ShellSession:
         self._uuid = self._protocol.uuid
         self._marker_pattern: re.Pattern[str] = self._protocol.pattern
         self._buffer: str = ""
+        if isinstance(max_buffer_bytes, bool) or not isinstance(max_buffer_bytes, int) or max_buffer_bytes < 1:
+            raise ValueError("max_buffer_bytes must be a positive int")
+        self._max_buffer_bytes = max_buffer_bytes
+        self._strip_ansi = strip_ansi
         self._utf8_decoder = IncrementalUTF8Decoder(errors="replace")
         self._lock = asyncio.Lock()
         self._closed = False
@@ -74,10 +81,43 @@ class ShellSession:
         exit_status = getattr(self._proc, "exit_status", None)
         return not isinstance(exit_status, int)
 
+    def _buffer_exceeds_limit(self) -> bool:
+        return (
+            len(self._buffer) * 4 > self._max_buffer_bytes
+            and len(self._buffer.encode("utf-8")) > self._max_buffer_bytes
+        )
+
+    async def _drain_sync_marker(self, timeout: float, *, prefix: str = "") -> bool:
+        """Отправить nonce-маркер и дождаться его эха в пределах ``timeout``."""
+        sync_cmd, sync_pat, overlap = self._protocol.wrap_command_with_nonce(":")
+        await self.send(prefix + sync_cmd)
+        deadline = time.monotonic() + timeout
+        search_pos = 0
+        with contextlib.suppress(builtins.TimeoutError):
+            while time.monotonic() < deadline:
+                match = sync_pat.search(self._buffer, search_pos)
+                if match is not None:
+                    self._buffer = self._buffer[match.end() :].lstrip("\r\n")
+                    return True
+                search_pos = max(0, len(self._buffer) - overlap)
+                rem = max(0.02, deadline - time.monotonic())
+                chunk = await asyncio.wait_for(self._read_chunk(), timeout=rem)
+                if chunk == "":
+                    return False
+                self._buffer += chunk
+                if self._buffer_exceeds_limit():
+                    self._buffer = ""
+                    return False
+        self._buffer = ""
+        return False
+
     async def initialize(self) -> None:
-        """Выполнить начальную настройку оболочки (отключить prompt и эхо ввода)."""
+        """Выполнить начальную настройку оболочки (отключить prompt и эхо ввода) и дренировать вывод."""
         if self._shell_type in self._POSIX_SHELL_TYPES:
             await self.send("export PS1=''; stty -echo\n")
+            matched = await self._drain_sync_marker(0.25)
+            if not matched:
+                self._needs_resync = True
         self._initialized = True
 
     async def send(self, text: str) -> None:
@@ -147,9 +187,21 @@ class ShellSession:
             )
         return chunk
 
-    def _clean_output(self, raw_output: str, command: str, wrapped_cmd: str) -> str:
+    def _clean_output(
+        self,
+        raw_output: str,
+        command: str,
+        wrapped_cmd: str,
+        *,
+        strip_ansi: bool | None = None,
+    ) -> str:
         """Очистить вывод от CRLF, возможного эха команды и лишнего перевода строки."""
-        return PosixMarkerProtocol.clean_output(raw_output, command, wrapped_cmd)
+        return PosixMarkerProtocol.clean_output(
+            raw_output,
+            command,
+            wrapped_cmd,
+            strip_ansi=self._strip_ansi if strip_ansi is None else strip_ansi,
+        )
 
     def _mark_aborted_state(self, *, force_resync: bool) -> None:
         """Сбросить буфер, декодер и при необходимости послать Ctrl-C и пометить сессию к resync."""
@@ -162,27 +214,18 @@ class ShellSession:
 
     async def _resync_after_timeout(self) -> None:
         """Синхронизировать поток shell-сессии после предыдущего таймаута и Ctrl-C."""
-        self._needs_resync = False
         self._buffer = ""
         self._utf8_decoder.reset()
         if self._shell_type not in self._POSIX_SHELL_TYPES or not self.is_alive:
+            self._needs_resync = False
             return
-        sync_cmd = self._protocol.wrap_command(":")
-        with contextlib.suppress(Exception):
-            await self.send("\n" + sync_cmd)
-            deadline = time.monotonic() + 0.3
-            search_pos = 0
-            while time.monotonic() < deadline:
-                match = self._marker_pattern.search(self._buffer, search_pos)
-                if match is not None:
-                    self._buffer = self._buffer[match.end() :].lstrip("\r\n")
-                    return
-                search_pos = max(0, len(self._buffer) - 64)
-                rem = max(0.02, deadline - time.monotonic())
-                chunk = await asyncio.wait_for(self._read_chunk(), timeout=rem)
-                if chunk == "":
-                    return
-                self._buffer += chunk
+        try:
+            await self._drain_sync_marker(0.3, prefix="\n")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        self._needs_resync = False
         self._buffer = ""
 
     async def _raw_execute(
@@ -206,22 +249,22 @@ class ShellSession:
                 timeout if timeout is not None else self._default_timeout
             )
             start_time = time.monotonic()
-            wrapped_cmd = self._protocol.wrap_command(cmd_str)
+            wrapped_cmd, cmd_marker_re, overlap = self._protocol.wrap_command_with_nonce(cmd_str)
 
             await self.send(wrapped_cmd)
 
             async def _read_until_marker() -> tuple[str, int]:
                 search_pos = 0
                 while True:
-                    match = self._marker_pattern.search(self._buffer, search_pos)
+                    match = cmd_marker_re.search(self._buffer, search_pos)
                     if match is not None:
                         raw_out = self._buffer[: match.start()]
                         self._buffer = self._buffer[match.end() :].lstrip("\r\n")
                         code = int(match.group(1))
                         return raw_out, code
 
-                    # Оставляем перекрытие на длину маркера, чтобы не пропустить маркер на границе чанков
-                    search_pos = max(0, len(self._buffer) - 64)
+                    # Оставляем динамическое перекрытие на длину маркера с nonce
+                    search_pos = max(0, len(self._buffer) - overlap)
 
                     if not self.is_alive:
                         self._closed = True
@@ -240,6 +283,13 @@ class ShellSession:
                             host=self._host,
                         )
                     self._buffer += chunk
+                    if self._buffer_exceeds_limit():
+                        self._buffer = ""
+                        raise ExecutionError(
+                            f"Shell output buffer exceeded limit of {self._max_buffer_bytes} bytes",
+                            command=cmd_str,
+                            host=self._host,
+                        )
 
             try:
                 raw_output, exit_code = await asyncio.wait_for(
@@ -342,6 +392,7 @@ class ShellSession:
                 patterns=patterns,
                 final_prompt=final_prompt,
                 allow_eof=allow_eof,
+                max_buffer_bytes=self._max_buffer_bytes,
             )
 
             if self._needs_resync:
@@ -357,6 +408,7 @@ class ShellSession:
 
             initial_buf = self._buffer
             self._buffer = ""
+            tail_sink: list[str] | None = None if sensitive else []
 
             try:
                 raw_output, remaining = await asyncio.wait_for(
@@ -369,14 +421,17 @@ class ShellSession:
                         effective_timeout=effective_timeout,
                         cmd_for_error=err_cmd,
                         host=self._host,
+                        tail_sink=tail_sink,
                     ),
                     timeout=effective_timeout,
                 )
                 self._buffer = remaining
             except builtins.TimeoutError:
+                tail = tail_sink[0] if (not sensitive and tail_sink) else ""
                 self._mark_aborted_state(force_resync=True)
+                tail_msg = f" (tail: {tail!r})" if tail else ""
                 raise TimeoutError(
-                    f"Expect dialog timed out after {effective_timeout}s",
+                    f"Expect dialog timed out after {effective_timeout}s{tail_msg}",
                     command=err_cmd,
                     host=self._host,
                 ) from None

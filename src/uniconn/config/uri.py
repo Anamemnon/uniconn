@@ -177,6 +177,15 @@ class URIParser:
             options=options,
         )
 
+    @staticmethod
+    def _extract_port(parsed: ParseResult) -> int | None:
+        from ..exceptions import ConfigurationError
+
+        try:
+            return parsed.port
+        except ValueError as exc:
+            raise ConfigurationError(f"Invalid port in URI: {exc}") from exc
+
     @classmethod
     def _parse_network(cls, parsed: ParseResult, transport: str) -> ConnectionConfig:
         """Парсинг сетевых транспортов (ssh, telnet, ipmi, redfish)."""
@@ -185,7 +194,7 @@ class URIParser:
         from .models import ConnectionConfig
 
         options = cls._parse_options(parsed.query)
-        port = parsed.port
+        port = cls._extract_port(parsed)
         if port is None and transport in cls.DEFAULT_PORTS:
             if (
                 transport in ("redfish", "restconf")
@@ -217,7 +226,7 @@ class URIParser:
         raw_query_password = options.pop("password", None)
         password_val = (
             SecretStr(unquote(parsed.password))
-            if parsed.password
+            if parsed.password is not None
             else (
                 SecretStr(str(raw_query_password))
                 if raw_query_password is not None
@@ -326,7 +335,7 @@ class URIParser:
         raw_query_password = options.pop("password", None)
         password_val = (
             SecretStr(unquote(parsed.password))
-            if parsed.password
+            if parsed.password is not None
             else (
                 SecretStr(str(raw_query_password))
                 if raw_query_password is not None
@@ -386,7 +395,7 @@ class URIParser:
             options.setdefault("domain", path_trimmed)
 
         explicit_backend = str(options.get("backend", "")).strip().lower()
-        port = parsed.port
+        port = cls._extract_port(parsed)
         is_local_tcp = (
             not explicit_backend
             and parsed.hostname in _LOCAL_QGA_HOSTS
@@ -419,7 +428,8 @@ class URIParser:
         from .models import ConnectionConfig
 
         options = cls._parse_options(parsed.query)
-        port = parsed.port if parsed.port is not None else cls.DEFAULT_PORTS["pve"]
+        parsed_port = cls._extract_port(parsed)
+        port = parsed_port if parsed_port is not None else cls.DEFAULT_PORTS["pve"]
 
         raw_user = unquote(parsed.username) if parsed.username else None
         username: str | None = raw_user
@@ -439,7 +449,7 @@ class URIParser:
         raw_query_password = options.pop("password", None)
         password_str = (
             unquote(parsed.password)
-            if parsed.password
+            if parsed.password is not None
             else (str(raw_query_password) if raw_query_password is not None else None)
         )
         if (

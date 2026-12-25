@@ -108,7 +108,7 @@ def sync_local_shell() -> None:
 async def main() -> None:
     """Точка входа примера."""
     await async_local_shell_and_expect()
-    sync_local_shell()
+    await asyncio.to_thread(sync_local_shell)
 
 
 if __name__ == "__main__":

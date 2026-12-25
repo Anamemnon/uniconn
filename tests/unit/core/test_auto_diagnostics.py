@@ -538,10 +538,15 @@ async def test_cassette_and_raw_password_scrubbing_and_sync_parity() -> None:
         assert "***REDACTED***" in log_line
 
     # 3. SyncConnection parity
-    sync_conn = conn.to_sync()
-    assert sync_conn.auto_diagnostics is True
-    sync_conn.auto_diagnostics = False
-    assert conn.auto_diagnostics is False
-    sync_res = sync_conn.run("fail_echo", diagnose=True)
-    assert sync_res.diagnostic is not None
-    assert sync_res.diagnostic.category == ErrorCategory.COMMAND_NOT_FOUND
+    import asyncio
+
+    def _check_sync_diag() -> None:
+        sync_conn = conn.to_sync()
+        assert sync_conn.auto_diagnostics is True
+        sync_conn.auto_diagnostics = False
+        assert conn.auto_diagnostics is False
+        sync_res = sync_conn.run("fail_echo", diagnose=True)
+        assert sync_res.diagnostic is not None
+        assert sync_res.diagnostic.category == ErrorCategory.COMMAND_NOT_FOUND
+
+    await asyncio.to_thread(_check_sync_diag)

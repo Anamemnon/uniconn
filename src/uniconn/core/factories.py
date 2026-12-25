@@ -279,7 +279,27 @@ def build_from_dict(
             )
         }
         if overrides:
-            conn = conn.with_overrides(resolve_secrets=resolve_secrets, **overrides)
+            if isinstance(overrides.get("options"), dict):
+                override_opts = overrides["options"]
+                if resolve_secrets:
+                    from ..config.models import _is_secret_option_key
+                    from ..config.secrets import SecretResolver
+
+                    resolved_overrides = {
+                        str(k): (
+                            SecretResolver.resolve_value(v)
+                            if _is_secret_option_key(str(k))
+                            else v
+                        )
+                        for k, v in override_opts.items()
+                    }
+                else:
+                    resolved_overrides = dict(override_opts)
+                overrides["options"] = {**conn.config.options, **resolved_overrides}
+                # Avoid double-resolving already-resolved URI secret options inside clone_connection
+                conn = conn.with_overrides(resolve_secrets=False, **overrides)
+            else:
+                conn = conn.with_overrides(resolve_secrets=resolve_secrets, **overrides)
         return conn
 
     token = _RESOLVE_SECRETS_VAR.set(resolve_secrets)
@@ -425,16 +445,31 @@ def clone_connection(
     else:
         new_passphrase = cfg.passphrase
 
+    import copy
+
+    def _safe_copy_options(src: Mapping[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in src.items():
+            if isinstance(v, (dict, list, set)):
+                try:
+                    out[str(k)] = copy.deepcopy(v)
+                except TypeError:
+                    out[str(k)] = v.copy()
+            else:
+                out[str(k)] = v
+        return out
+
     if options is not None:
+        raw_opts = _safe_copy_options(options)
         if resolve_secrets:
             new_options: dict[str, Any] = {
                 str(k): (SecretResolver.resolve_value(v) if _is_secret_option_key(str(k)) else v)
-                for k, v in options.items()
+                for k, v in raw_opts.items()
             }
         else:
-            new_options = dict(options)
+            new_options = raw_opts
     else:
-        new_options = dict(cfg.options)
+        new_options = _safe_copy_options(cfg.options)
 
     token = _RESOLVE_SECRETS_VAR.set(False)
     try:

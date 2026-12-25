@@ -124,6 +124,8 @@ class CommandRequest:
     eager_parse: bool = False
     diagnose: bool | None = None
     approval_id: str | None = None
+    retry_attempts: int | None = None
+    idempotent: bool = True
     transport_kwargs: dict[str, Any] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -914,10 +916,11 @@ class CircuitBreakerMiddleware:
         if not isinstance(cb, CircuitBreaker):
             return await call_next(request)
 
-        cb.check_or_raise(
+        ho_epoch = cb.check_or_raise_with_epoch(
             host=self._conn.config.host,
             command="***REDACTED***" if request.sensitive else request.command,
         )
+        recorded = False
         try:
             result = await call_next(request)
         except (
@@ -926,11 +929,16 @@ class CircuitBreakerMiddleware:
             builtins.TimeoutError,
         ) as exc:
             if is_transient_connection_error(exc):
-                cb.record_failure()
+                cb.record_failure(epoch=ho_epoch)
+                recorded = True
             raise
         else:
-            cb.record_success()
+            cb.record_success(epoch=ho_epoch)
+            recorded = True
             return result
+        finally:
+            if not recorded and ho_epoch is not None:
+                cb.release_half_open(ho_epoch)
 
 
 class RateLimitMiddleware:
@@ -1006,7 +1014,15 @@ class RetryMiddleware:
 
     async def __call__(self, request: CommandRequest, call_next: NextHandler) -> Result:
         """Выполнить запрос с экспоненциальными повторными попытками при сбоях сети."""
-        max_attempts = self._conn.retry_attempts
+        if not request.idempotent:
+            max_attempts = 1
+        elif (
+            isinstance(request.retry_attempts, int)
+            and not isinstance(request.retry_attempts, bool)
+        ):
+            max_attempts = max(1, request.retry_attempts)
+        else:
+            max_attempts = self._conn.retry_attempts
         if max_attempts <= 1:
             if not self._conn.transport.is_connected:
                 await self._conn.transport.connect()

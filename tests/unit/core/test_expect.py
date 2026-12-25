@@ -141,18 +141,21 @@ class TestDeclarativeExpect:
             assert res.ok
             assert "DONE:y:42" in res.stdout
 
-        with Connection.from_uri("local://").to_sync() as sync_conn:
-            res_sync = sync_conn.expect(
-                py_cmd,
-                patterns={
-                    r"Confirm \[y/N\]:": "y\n",
-                    r"Code:": "99\n",
-                },
-                final_prompt=r"DONE:y:99",
-                timeout=5.0,
-            )
-            assert res_sync.ok
-            assert "DONE:y:99" in res_sync.stdout
+        def _check_sync_expect() -> None:
+            with Connection.from_uri("local://").to_sync() as sync_conn:
+                res_sync = sync_conn.expect(
+                    py_cmd,
+                    patterns={
+                        r"Confirm \[y/N\]:": "y\n",
+                        r"Code:": "99\n",
+                    },
+                    final_prompt=r"DONE:y:99",
+                    timeout=5.0,
+                )
+                assert res_sync.ok
+                assert "DONE:y:99" in res_sync.stdout
+
+        await asyncio.to_thread(_check_sync_expect)
 
     @pytest.mark.asyncio
     async def test_serial_transport_open_shell_and_expect(self) -> None:

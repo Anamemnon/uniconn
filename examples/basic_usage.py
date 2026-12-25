@@ -107,7 +107,7 @@ async def local_full_walkthrough() -> None:
 async def main() -> None:
     """Точка входа примера (выполняется локально без внешних серверов)."""
     print("=== 1. Sync API ===")
-    sync_basic()
+    await asyncio.to_thread(sync_basic)
 
     print("\n=== 2. Async Walkthrough (run_commands, run_script, stream, copy) ===")
     await local_full_walkthrough()

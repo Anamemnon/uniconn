@@ -85,7 +85,13 @@ async def run_script(
         if is_winrm:
             arg_tokens = [ps_quote(str(a)) for a in (args or ())]
             if interpreter:
-                interp_parts = [ps_quote(p) for p in shlex.split(interpreter)]
+                raw_parts = shlex.split(interpreter, posix=False)
+                interp_parts = [
+                    ps_quote(
+                        p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p
+                    )
+                    for p in raw_parts
+                ]
                 exec_target: str | list[str] = " ".join(
                     ["&", *interp_parts, ps_quote(remote_script), *arg_tokens]
                 )
@@ -93,7 +99,7 @@ async def run_script(
                 exec_target = " ".join(["&", ps_quote(remote_script), *arg_tokens])
         else:
             if interpreter:
-                cmd_parts: list[str] = [*shlex.split(interpreter), remote_script]
+                cmd_parts: list[str] = [*shlex.split(interpreter, posix=True), remote_script]
             else:
                 cmd_parts = [remote_script]
 
@@ -111,7 +117,7 @@ async def run_script(
                     sudo_user=sudo_user,
                     sudo_password=sudo_password,
                     sensitive=sensitive,
-                    dry_run=dry_run,
+                    dry_run=effective_dry_run,
                 )
         return await conn.run(
             exec_target,
@@ -121,7 +127,7 @@ async def run_script(
             sudo_user=sudo_user,
             sudo_password=sudo_password,
             sensitive=sensitive,
-            dry_run=dry_run,
+            dry_run=effective_dry_run,
         )
 
 

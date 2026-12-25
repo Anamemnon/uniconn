@@ -107,6 +107,11 @@ async def test_mock_telnet_server_exec_and_sync_wrapper() -> None:
             assert res.ok
             assert "UniOS Software, Version 18.4R1" in res.text
 
-    with MockTelnetServer.from_cassette(cassette).to_sync() as sync_telnet:
-        assert sync_telnet.is_running
-        assert sync_telnet.port > 0
+    import asyncio
+
+    def _check_sync_telnet() -> None:
+        with MockTelnetServer.from_cassette(cassette).to_sync() as sync_telnet:
+            assert sync_telnet.is_running
+            assert sync_telnet.port > 0
+
+    await asyncio.to_thread(_check_sync_telnet)

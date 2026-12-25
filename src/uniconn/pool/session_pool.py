@@ -72,6 +72,8 @@ class SSHSessionPool:
         recovery_timeout: float = 30.0,
         adaptive: bool = True,
         min_sessions_per_conn: int = 1,
+        dry_run: bool = False,
+        auto_diagnostics: bool | None = None,
     ) -> None:
         """Инициализировать SSHSessionPool."""
         if max_sessions_per_conn < 1:
@@ -88,6 +90,8 @@ class SSHSessionPool:
         self._min_sessions = min(min_sessions_per_conn, max_sessions_per_conn)
         self._adaptive = adaptive
         self._retry_attempts = retry_attempts
+        self._dry_run = dry_run
+        self._auto_diagnostics = auto_diagnostics
         self._logger = logger or logging.getLogger(__name__)
         self._health_check = health_check
         self._rate_limiter = _resolve_rate_limiter(rate_limit, {})
@@ -102,6 +106,7 @@ class SSHSessionPool:
             self._circuit_breaker = None
 
         self._slots: list[_PooledConnectionSlot] = []
+        self._pending_releases: set[asyncio.Task[None]] = set()
         self._condition_holder: LoopBoundResource[asyncio.Condition] = LoopBoundResource(asyncio.Condition)
         self._scale_down_events = 0
 
@@ -299,11 +304,15 @@ class SSHSessionPool:
                     self._logger.debug(
                         f"Creating SSH connection #{active_count + 1} for {self._uri_safe}"
                     )
-                    conn = Connection.from_uri(
-                        self._uri,
-                        retry_attempts=self._retry_attempts,
-                        logger=self._logger,
-                    )
+                    conn_kwargs: dict[str, Any] = {
+                        "retry_attempts": self._retry_attempts,
+                        "logger": self._logger,
+                    }
+                    if self._dry_run:
+                        conn_kwargs["dry_run"] = True
+                    if self._auto_diagnostics is not None:
+                        conn_kwargs["auto_diagnostics"] = self._auto_diagnostics
+                    conn = Connection.from_uri(self._uri, **conn_kwargs)
                     if self._adaptive:
                         conn_cfg = getattr(conn, "config", None)
                         conn_opts = getattr(conn_cfg, "options", None)
@@ -487,10 +496,19 @@ class SSHSessionPool:
         **kwargs: Any,
     ) -> tuple[Result | None, bool]:
         """Выполнить команду в выделенном слоте."""
+        ho_epoch: int | None = None
         if self._circuit_breaker is not None:
-            self._circuit_breaker.check_or_raise(host=self._uri_safe, command=command)
+            ho_epoch = self._circuit_breaker.check_or_raise_with_epoch(
+                host=self._uri_safe, command=command
+            )
+        recorded = False
         if self._rate_limiter is not None:
-            await self._rate_limiter.acquire()
+            try:
+                await self._rate_limiter.acquire()
+            except BaseException:
+                if self._circuit_breaker is not None and ho_epoch is not None:
+                    self._circuit_breaker.release_half_open(ho_epoch)
+                raise
 
         slot.opening_or_running += 1
         channel_idx = slot.opening_or_running
@@ -514,14 +532,18 @@ class SSHSessionPool:
             if self._circuit_breaker is not None and is_transient_connection_error(
                 exc, include_os_error=True
             ):
-                self._circuit_breaker.record_failure()
+                self._circuit_breaker.record_failure(epoch=ho_epoch)
+                recorded = True
             raise
         else:
             slot.ever_succeeded = True
             if self._circuit_breaker is not None:
-                self._circuit_breaker.record_success()
+                self._circuit_breaker.record_success(epoch=ho_epoch)
+                recorded = True
             return res, False
         finally:
+            if not recorded and self._circuit_breaker is not None and ho_epoch is not None:
+                self._circuit_breaker.release_half_open(ho_epoch)
             if slot.connecting:
                 async with self._condition:
                     slot.connecting = False
@@ -561,6 +583,13 @@ class SSHSessionPool:
         await self._close_conns_safely(dead_conns, logger=self._logger)
         return self.active_connections
 
+    async def _shielded_release_slot(self, slot: _PooledConnectionSlot) -> None:
+        """Гарантированно освободить слот, удерживая strong reference на задачу при двойной отмене."""
+        task = asyncio.create_task(self._release_slot(slot))
+        self._pending_releases.add(task)
+        task.add_done_callback(self._pending_releases.discard)
+        await asyncio.shield(task)
+
     async def _execute(self, command: str, **kwargs: Any) -> Result:
         """Выполнить команду через доступный слот с поддержкой адаптивного повтора."""
         max_adaptive_attempts = max(8, self._max_connections + 2)
@@ -573,7 +602,7 @@ class SSHSessionPool:
                 if not retry_adaptively and res is not None:
                     return res
             finally:
-                await self._release_slot(slot)
+                await self._shielded_release_slot(slot)
 
         slot, is_creator = await self._acquire_slot()
         try:
@@ -588,7 +617,7 @@ class SSHSessionPool:
                 )
             return res
         finally:
-            await self._release_slot(slot)
+            await self._shielded_release_slot(slot)
 
     async def run(self, command: str, **kwargs: Any) -> Result:
         """Выполнить одну команду через пул."""
@@ -616,6 +645,9 @@ class SSHSessionPool:
 
     async def close(self) -> None:
         """Закрыть все соединения в пуле."""
+        pending = list(self._pending_releases)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         async with self._condition:
             slots_to_close = [s for s in self._slots if not s.closed]
             for s in slots_to_close:

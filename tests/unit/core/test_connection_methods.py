@@ -367,18 +367,23 @@ async def test_ping_single_and_pool_async_and_sync() -> None:
     assert bool(dead_pr) is False
     assert "Host unreachable" in (dead_pr.error or "")
 
-    with Connection.from_uri("local://").to_sync() as sync_conn:
-        assert sync_conn.rate_limiter is None
-        assert sync_conn.circuit_breaker is None
-        sync_pr = sync_conn.ping()
-        assert sync_pr.alive is True
+    import asyncio
 
-    pool = ConnectionPool(["local://?host=n1", "local://?host=n2"], rate_limit=100.0)
-    with pool.to_sync() as sync_pool:
-        assert sync_pool.rate_limiter is not None
-        ping_map = sync_pool.ping()
-        assert len(ping_map) == 2
-        assert all(item.alive for item in ping_map.values())
+    def _check_sync_ping() -> None:
+        with Connection.from_uri("local://").to_sync() as sync_conn:
+            assert sync_conn.rate_limiter is None
+            assert sync_conn.circuit_breaker is None
+            sync_pr = sync_conn.ping()
+            assert sync_pr.alive is True
+
+        pool = ConnectionPool(["local://?host=n1", "local://?host=n2"], rate_limit=100.0)
+        with pool.to_sync() as sync_pool:
+            assert sync_pool.rate_limiter is not None
+            ping_map = sync_pool.ping()
+            assert len(ping_map) == 2
+            assert all(item.alive for item in ping_map.values())
+
+    await asyncio.to_thread(_check_sync_ping)
 
 
 @pytest.mark.posix_only

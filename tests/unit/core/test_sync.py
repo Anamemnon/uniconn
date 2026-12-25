@@ -767,3 +767,36 @@ def test_sync_connection_factories_shared_loop_and_reentrant_context() -> None:
         assert c3.run("echo dry").text == ""
 
 
+@pytest.mark.asyncio
+async def test_sync_connection_raises_inside_running_event_loop() -> None:
+    """Calling SyncConnection.run() from async def raises RuntimeError and closes coroutine cleanly."""
+    from uniconn import SyncConnection
+    from uniconn.core._descriptors import _extract_buffer_size, _extract_timeout
+    from uniconn.sync.shell import SyncShellSession
+
+    sync_conn = SyncConnection.local()
+    with pytest.raises(RuntimeError, match="running asyncio event loop"):
+        sync_conn.run("echo hi")
+
+    assert _extract_timeout({"timeout": True}) is None
+    assert _extract_buffer_size({"buffer_size": True}, default=42) == 42
+    assert hasattr(SyncShellSession, "initialize")
+
+
+def test_iter_async_propagates_base_exception() -> None:
+    """iter_async() forwards non-Exception BaseException from the async generator."""
+
+    class _CustomFatal(BaseException):
+        pass
+
+    async def _gen():
+        yield 1
+        raise _CustomFatal("fatal-signal")
+
+    portal = EventLoopPortal("BaseExcPortal")
+    it = portal.iter_async(_gen())
+    assert next(it) == 1
+    with pytest.raises(_CustomFatal, match="fatal-signal"):
+        next(it)
+
+

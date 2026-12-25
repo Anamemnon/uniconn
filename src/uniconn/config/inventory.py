@@ -176,17 +176,26 @@ class InventoryLoader:
         if suffix in (".yaml", ".yml"):
             try:
                 import yaml
-
-                loader_cls = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-                raw_data = yaml.load(content, Loader=loader_cls)
             except ImportError:
                 raise ImportError("PyYAML not installed. Run: pip install pyyaml") from None
+
+            try:
+                loader_cls = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+                raw_data = yaml.load(content, Loader=loader_cls)
+            except yaml.YAMLError as exc:
+                raise ConfigurationError(f"Invalid YAML in inventory file {filepath}: {exc}") from exc
         elif suffix == ".json":
-            raw_data = json.loads(content)
+            try:
+                raw_data = json.loads(content)
+            except json.JSONDecodeError as exc:
+                raise ConfigurationError(f"Invalid JSON in inventory file {filepath}: {exc}") from exc
         elif suffix == ".toml":
             import tomllib
 
-            raw_data = tomllib.loads(content)
+            try:
+                raw_data = tomllib.loads(content)
+            except tomllib.TOMLDecodeError as exc:
+                raise ConfigurationError(f"Invalid TOML in inventory file {filepath}: {exc}") from exc
         else:
             raise ConfigurationError(
                 f"Unsupported file format: {filepath.suffix}. Use .json, .yaml, .yml or .toml"

@@ -307,10 +307,15 @@ async def test_connection_and_sync_run_with_input() -> None:
         assert res.ok
         assert res.stdout == "async stdin payload"
 
-    with Connection.from_uri("local://").to_sync() as sync_conn:
-        res_sync = sync_conn.run(["cat"], input="sync stdin payload")
-        assert res_sync.ok
-        assert res_sync.stdout == "sync stdin payload"
+    import asyncio
+
+    def _check_sync_input() -> None:
+        with Connection.from_uri("local://").to_sync() as sync_conn:
+            res_sync = sync_conn.run(["cat"], input="sync stdin payload")
+            assert res_sync.ok
+            assert res_sync.stdout == "sync stdin payload"
+
+    await asyncio.to_thread(_check_sync_input)
 
 
 class TestLazyDomainServices:
@@ -373,14 +378,20 @@ async def test_connection_domain_services_and_sync_parity(tmp_path: Path) -> Non
     assert isinstance(sync_conn.tunnels, SyncTunnelService)
 
     test_file = tmp_path / "service_test.txt"
-    with sync_conn:
-        sync_conn.files.write_file(str(test_file), "domain-service-ok")
-        assert sync_conn.files.exists(str(test_file))
-        content = sync_conn.files.read_file(str(test_file))
-        assert content == "domain-service-ok"
 
-        facts = sync_conn.state.gather_facts()
-        assert facts.os_family != ""
+    import asyncio
+
+    def _check_sync_services() -> None:
+        with sync_conn:
+            sync_conn.files.write_file(str(test_file), "domain-service-ok")
+            assert sync_conn.files.exists(str(test_file))
+            content = sync_conn.files.read_file(str(test_file))
+            assert content == "domain-service-ok"
+
+            facts = sync_conn.state.gather_facts()
+            assert facts.os_family != ""
+
+    await asyncio.to_thread(_check_sync_services)
 
 
 def test_cached_facts_access_does_not_instantiate_facts_collector() -> None:

@@ -7,6 +7,7 @@ import contextlib
 import functools
 import importlib
 import inspect
+import math
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -30,16 +31,22 @@ T = TypeVar("T")
 def _extract_timeout(kwargs: Mapping[str, Any]) -> float | None:
     """Извлечь и преобразовать параметр timeout в float | None."""
     val = kwargs.get("timeout")
-    return float(val) if isinstance(val, (int, float)) else None
+    return (
+        float(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+        else None
+    )
 
 
 def _extract_buffer_size(kwargs: dict[str, Any], default: int = 1000) -> int:
     """Извлечь и преобразовать параметр buffer_size в int."""
     val = kwargs.pop("buffer_size", default)
+    if isinstance(val, bool):
+        return default
     if isinstance(val, int):
         return val
     if isinstance(val, (float, str)):
-        with contextlib.suppress(ValueError, TypeError):
+        with contextlib.suppress(ValueError, TypeError, OverflowError):
             return int(val)
     return default
 

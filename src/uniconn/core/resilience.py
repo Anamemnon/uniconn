@@ -99,6 +99,7 @@ class CircuitBreaker:
         self._failure_count: int = 0
         self._opened_at: float | None = None
         self._half_open_calls: int = 0
+        self._half_open_epoch: int = 0
         self._lock = threading.RLock()
 
     @property
@@ -126,6 +127,7 @@ class CircuitBreaker:
                 if elapsed >= self._recovery_timeout:
                     self._state = CircuitState.HALF_OPEN
                     self._half_open_calls = 0
+                    self._half_open_epoch += 1
             return self._state
 
     @property
@@ -139,26 +141,41 @@ class CircuitBreaker:
 
     def allow_request(self) -> bool:
         """Проверить, разрешён ли очередной запрос в текущем состоянии цепи."""
+        allowed, _epoch = self._try_acquire()
+        return allowed
+
+    def _try_acquire(self) -> tuple[bool, int | None]:
+        """Атомарно проверить разрешение на вызов и вернуть ``(allowed, half_open_epoch)``."""
         with self._lock:
             current = self.state
             if current == CircuitState.CLOSED:
-                return True
+                return True, None
             if current == CircuitState.HALF_OPEN:
                 if self._half_open_calls < self._half_open_max_calls:
                     self._half_open_calls += 1
-                    return True
-                return False
-            return False
+                    return True, self._half_open_epoch
+                return False, None
+            return False, None
 
-    def check_or_raise(
+    def release_half_open(self, epoch: int | None = None) -> None:
+        """Освободить зарезервированный слот пробного вызова в ``HALF_OPEN`` (при отмене/не-transient ошибке)."""
+        with self._lock:
+            if self._state != CircuitState.HALF_OPEN:
+                return
+            if epoch is not None and epoch != self._half_open_epoch:
+                return
+            self._half_open_calls = max(0, self._half_open_calls - 1)
+
+    def check_or_raise_with_epoch(
         self,
         *,
         host: str | None = None,
         command: str | None = None,
-    ) -> None:
-        """Проверить разрешение на вызов или выбросить ``CircuitOpenError``."""
+    ) -> int | None:
+        """Проверить разрешение на вызов, вернуть epoch пробного вызова в ``HALF_OPEN`` или выбросить ошибку."""
         with self._lock:
-            if not self.allow_request():
+            allowed, epoch = self._try_acquire()
+            if not allowed:
                 rem = self.remaining_seconds
                 target = host or "target"
                 raise CircuitOpenError(
@@ -169,23 +186,45 @@ class CircuitBreaker:
                     remaining_seconds=rem,
                     command=command,
                 )
+            return epoch
 
-    def record_success(self) -> None:
+    def check_or_raise(
+        self,
+        *,
+        host: str | None = None,
+        command: str | None = None,
+    ) -> None:
+        """Проверить разрешение на вызов или выбросить ``CircuitOpenError``."""
+        self.check_or_raise_with_epoch(host=host, command=command)
+
+    def record_success(self, *, epoch: int | None = None) -> None:
         """Зафиксировать успешное выполнение и замкнуть цепь (CLOSED)."""
         with self._lock:
+            if epoch is not None and (
+                self._state != CircuitState.HALF_OPEN or epoch != self._half_open_epoch
+            ):
+                return
+            if self._state == CircuitState.HALF_OPEN:
+                self._half_open_epoch += 1
             self._state = CircuitState.CLOSED
             self._failure_count = 0
             self._opened_at = None
             self._half_open_calls = 0
 
-    def record_failure(self) -> None:
+    def record_failure(self, *, epoch: int | None = None) -> None:
         """Зафиксировать сбой и при достижении порога разомкнуть цепь (OPEN)."""
         with self._lock:
+            if epoch is not None and (
+                self._state != CircuitState.HALF_OPEN or epoch != self._half_open_epoch
+            ):
+                return
             self._failure_count += 1
             if (
                 self._state == CircuitState.HALF_OPEN
                 or self._failure_count >= self._failure_threshold
             ):
+                if self._state == CircuitState.HALF_OPEN:
+                    self._half_open_epoch += 1
                 self._state = CircuitState.OPEN
                 self._opened_at = time.monotonic()
                 self._half_open_calls = 0
@@ -240,8 +279,9 @@ class RateLimiter:
         """Получить asyncio.Lock, привязанный к текущему активному циклу событий."""
         asyncio.get_running_loop()
         lock, loop = self._lock_holder.get_with_loop()
-        self._async_lock = lock
-        self._async_lock_loop_ref = weakref.ref(loop) if loop is not None else None
+        with self._thread_lock:
+            self._async_lock = lock
+            self._async_lock_loop_ref = weakref.ref(loop) if loop is not None else None
         return lock
 
     @property

@@ -160,18 +160,23 @@ async def test_connection_run_pool_map_shell_and_sync_parity() -> None:
         assert dry_res.parsed == []
 
     # SyncConnection parity
-    with Connection.from_uri("local://").to_sync() as sync_conn:
-        sync_conn.transport.run = AsyncMock(
-            return_value=Result(
-                exit_code=0,
-                stdout='{"service": "api", "healthy": true}',
-                stderr="",
-                duration=0.01,
-                command="healthcheck --json",
+    import asyncio
+
+    def _check_sync_parse() -> None:
+        with Connection.from_uri("local://").to_sync() as sync_conn:
+            sync_conn.transport.run = AsyncMock(
+                return_value=Result(
+                    exit_code=0,
+                    stdout='{"service": "api", "healthy": true}',
+                    stderr="",
+                    duration=0.01,
+                    command="healthcheck --json",
+                )
             )
-        )
-        s_res = sync_conn.run("healthcheck --json", parse=True)
-        assert s_res.parsed == {"service": "api", "healthy": True}
+            s_res = sync_conn.run("healthcheck --json", parse=True)
+            assert s_res.parsed == {"service": "api", "healthy": True}
+
+    await asyncio.to_thread(_check_sync_parse)
 
     # ConnectionPool.map with parse=True
     c1 = Connection.from_uri("local://host1")

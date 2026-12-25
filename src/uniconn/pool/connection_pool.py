@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ from ..config.models import ConnectionConfig
 from ..core.bridge import LazyAttr, lazy_module_attr, pool_fan_out_dict
 from ..core.connection import Connection, _resolve_rate_limiter, format_command
 from ..core.resilience import CircuitBreaker, LoopBoundResource, RateLimiter
+from ..exceptions import ConfigurationError
 from ..result import EnsureResult, NetResult, PingResult, Result
 from ..services.facts_models import FactsDiffReport, FactSpec, diff_facts
 from .stream_mux import PoolStreamMultiplexer
@@ -76,6 +78,11 @@ class ConnectionPool:
         dry_run: bool = False,
         auto_diagnostics: bool | None = None,
     ) -> None:
+        self._validate_pool_bounds(
+            max_concurrent=max_concurrent,
+            batch_size=batch_size,
+            max_fail_ratio=max_fail_ratio,
+        )
         self._uris = list(uris)
         self._max_concurrent = max_concurrent
         self._retry_attempts = retry_attempts
@@ -350,16 +357,21 @@ class ConnectionPool:
 
         for old_idx, target in enumerate(self._uris):
             key = self._key_for_index(old_idx, target)
-            conn_obj = (
+            conn_obj: Connection | None = (
                 self._active_conns[old_idx]
                 if (self._is_entered and old_idx in self._active_conns)
                 else (
                     self._cassette_conns[old_idx]
                     if old_idx in self._cassette_conns
-                    else self._build_conn(target, with_defaults=True, key=key)
+                    else (target if isinstance(target, Connection) else None)
                 )
             )
-            short_host = conn_obj.config.host or key.split("://", 1)[-1]
+            if conn_obj is not None:
+                short_host = conn_obj.config.host or key.split("://", 1)[-1]
+            elif isinstance(target, ConnectionConfig):
+                short_host = target.host or key.split("://", 1)[-1]
+            else:
+                short_host = self._raw_target_host(target) or key.split("://", 1)[-1]
 
             matched = True
             if host_set is not None:
@@ -371,6 +383,8 @@ class ConnectionPool:
             if matched and host_filter_fn is not None:
                 matched = bool(host_filter_fn(key) or host_filter_fn(short_host))
             if matched and predicate is not None:
+                if conn_obj is None:
+                    conn_obj = self._build_conn(target, with_defaults=True, key=key)
                 matched = bool(predicate(key, conn_obj))
 
             if matched:
@@ -456,7 +470,7 @@ class ConnectionPool:
         """Извлечь имя хоста из элемента пула для обнаружения коллизий."""
         if isinstance(target, str):
             with contextlib.suppress(Exception):
-                return ConnectionConfig.from_uri(target).host
+                return ConnectionConfig.from_uri(target, resolve_secrets=False).host
             return None
         if isinstance(target, ConnectionConfig):
             return target.host
@@ -601,6 +615,33 @@ class ConnectionPool:
             return not val.alive
         return False
 
+    @staticmethod
+    def _validate_pool_bounds(
+        *,
+        max_concurrent: int | None = None,
+        batch_size: int | None = None,
+        max_fail_ratio: float | None = None,
+    ) -> None:
+        if max_concurrent is not None and (
+            isinstance(max_concurrent, bool)
+            or not isinstance(max_concurrent, int)
+            or max_concurrent < 1
+        ):
+            raise ConfigurationError("max_concurrent must be an int >= 1")
+        if batch_size is not None and (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or batch_size < 1
+        ):
+            raise ConfigurationError("batch_size must be an int >= 1")
+        if max_fail_ratio is not None and (
+            isinstance(max_fail_ratio, bool)
+            or not isinstance(max_fail_ratio, (int, float))
+            or not math.isfinite(max_fail_ratio)
+            or not (0.0 <= float(max_fail_ratio) <= 1.0)
+        ):
+            raise ConfigurationError("max_fail_ratio must be a finite number between 0.0 and 1.0")
+
     async def _execute_in_batches(
         self,
         worker: Callable[[str, Connection], Awaitable[T]],
@@ -615,6 +656,7 @@ class ConnectionPool:
 
         eff_batch = self._batch_size if batch_size is None else batch_size
         eff_ratio = self._max_fail_ratio if max_fail_ratio is None else max_fail_ratio
+        self._validate_pool_bounds(batch_size=eff_batch, max_fail_ratio=eff_ratio)
         if eff_batch is None or eff_batch <= 0:
             eff_batch = max(1, len(self._uris))
 

@@ -171,6 +171,13 @@ def register_default_hitl_provider(
         _gate_factory = gate_factory
 
 
+def reset_hitl_providers() -> None:
+    """Сбросить зарегистрированные HITL-провайдеры (для изоляции тестов)."""
+    global _classifier_factory, _gate_factory
+    _classifier_factory = None
+    _gate_factory = None
+
+
 def _ensure_default_hitl_registered() -> None:
     """Лениво загрузить слой ``uniconn.security``, если провайдеры ещё не зарегистрированы."""
     if _classifier_factory is not None and _gate_factory is not None:

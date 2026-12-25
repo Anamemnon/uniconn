@@ -115,9 +115,13 @@ async def main() -> None:
             print(f"changed={feat_res.changed}, reboot_required={feat_res.reboot_required}, details={feat_res.details}")
 
         print("\n=== 5. Синхронный dry_run через SyncConnection ===")
-        with SyncConnection.from_uri(replay_uri, dry_run=True) as sync_win:
-            dry_svc = sync_win.state.ensure_windows_service("W32Time", state="started", startup_type="automatic")
-            print("Sync dry-run:", dry_svc.details)
+
+        def _run_sync_dry() -> None:
+            with SyncConnection.from_uri(replay_uri, dry_run=True) as sync_win:
+                dry_svc = sync_win.state.ensure_windows_service("W32Time", state="started", startup_type="automatic")
+                print("Sync dry-run:", dry_svc.details)
+
+        await asyncio.to_thread(_run_sync_dry)
 
 
 if __name__ == "__main__":

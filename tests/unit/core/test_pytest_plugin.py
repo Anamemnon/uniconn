@@ -145,11 +145,16 @@ class TestUniconnCassetteFixtureUsage:
         await conn.close()
 
         # Синхронное подключение replay
-        sync_conn = fixture.sync_connection(cass_file)
-        res_sync = sync_conn.run("uptime")
-        assert res_sync.ok
-        assert res_sync.text == "10:00 up 5 days"
-        sync_conn.close()
+        import asyncio
+
+        def _check_sync_replay() -> None:
+            sync_conn = fixture.sync_connection(cass_file)
+            res_sync = sync_conn.run("uptime")
+            assert res_sync.ok
+            assert res_sync.text == "10:00 up 5 days"
+            sync_conn.close()
+
+        await asyncio.to_thread(_check_sync_replay)
 
 
 class TestCassetteSanitizationAndVerification:

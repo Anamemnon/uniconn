@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from pydantic import SecretStr
 
 from ..core._regex_safety import validate_safe_regex
-from ..exceptions import ConnectionError
+from ..exceptions import ConnectionError, ExecutionError
 
 
 class ExpectStateMachine:
@@ -22,6 +22,8 @@ class ExpectStateMachine:
         patterns: Mapping[str, str | SecretStr] | None = None,
         final_prompt: str | None = None,
         allow_eof: bool = True,
+        *,
+        max_buffer_bytes: int | None = 10 * 1024 * 1024,
     ) -> None:
         """Инициализировать конечный автомат скомпилированными регулярными выражениями."""
         self.compiled_patterns: list[tuple[re.Pattern[str], str]] = []
@@ -34,6 +36,19 @@ class ExpectStateMachine:
             validate_safe_regex(final_prompt, flags=re.MULTILINE) if final_prompt else None
         )
         self.allow_eof = allow_eof
+        self.max_buffer_bytes = max_buffer_bytes
+
+    def _check_buffer_limit(self, buf: str, cmd_for_error: str, host: str | None) -> None:
+        if (
+            self.max_buffer_bytes is not None
+            and len(buf) * 4 > self.max_buffer_bytes
+            and len(buf.encode("utf-8")) > self.max_buffer_bytes
+        ):
+            raise ExecutionError(
+                f"Expect output buffer exceeded limit of {self.max_buffer_bytes} bytes",
+                command=cmd_for_error,
+                host=host,
+            )
 
     async def run_dialog(
         self,
@@ -46,6 +61,7 @@ class ExpectStateMachine:
         effective_timeout: float,
         cmd_for_error: str,
         host: str | None,
+        tail_sink: list[str] | None = None,
     ) -> tuple[str, str]:
         """Прогнать цикл чтения и сопоставления паттернов.
 
@@ -54,6 +70,9 @@ class ExpectStateMachine:
 
         """
         accumulated = initial_buffer
+        self._check_buffer_limit(accumulated, cmd_for_error, host)
+        if tail_sink is not None:
+            tail_sink[:] = [accumulated[-200:]] if accumulated else []
         cursor = 0
         matched_indices: set[int] = set()
         zero_width_matched: set[tuple[int, int]] = set()
@@ -143,3 +162,6 @@ class ExpectStateMachine:
                     host=host,
                 )
             accumulated += chunk
+            self._check_buffer_limit(accumulated, cmd_for_error, host)
+            if tail_sink is not None:
+                tail_sink[:] = [accumulated[-200:]]

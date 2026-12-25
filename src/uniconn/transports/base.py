@@ -18,12 +18,15 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
-from typing import Any, Protocol, Self, TypedDict, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, Self, TypedDict, TypeVar, runtime_checkable
 
 from .._utils import IncrementalUTF8Decoder
 from ..config.models import ConnectionConfig
 from ..exceptions import CapabilityNotSupportedError
 from ..result import Result
+
+if TYPE_CHECKING:
+    from .network.base import StructuredNetworkTransport as StructuredNetworkTransport
 
 CapT = TypeVar("CapT")
 
@@ -802,7 +805,20 @@ __all__ = [
     "ShellProcessProtocol",
     "ShellStdinProtocol",
     "ShellStdoutProtocol",
+    "StructuredNetworkTransport",
     "TunnelCapableTransport",
     "require_capability",
     "supports_capability",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "StructuredNetworkTransport":
+        from .network.base import StructuredNetworkTransport
+
+        return StructuredNetworkTransport
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals().keys(), *__all__})

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING, Any
 
 from ..core.bridge import pool_fan_out_dict
@@ -75,6 +76,25 @@ class PoolNotificationBatch:
         self._results = {host: list(b.results) for host, b in self._batches.items()}
         return flushed
 
+    async def _cleanup_batches(
+        self,
+        exc_type: Any = None,
+        exc_val: Any = None,
+        exc_tb: Any = None,
+        *,
+        clear_batches: bool = False,
+    ) -> None:
+        try:
+            for batch in reversed(list(self._batches.values())):
+                with contextlib.suppress(Exception):
+                    batch._service._pop_batch(batch)
+            if clear_batches:
+                self._batches.clear()
+        finally:
+            if self._entered_pool_here:
+                self._entered_pool_here = False
+                await self._pool.__aexit__(exc_type, exc_val, exc_tb)
+
     async def __aenter__(self) -> PoolNotificationBatch:
         """Активировать ``NotificationBatch`` на всех соединениях пула."""
         if not self._pool._is_entered:
@@ -82,13 +102,17 @@ class PoolNotificationBatch:
             self._entered_pool_here = True
 
         self._batches.clear()
-        for idx, target in enumerate(self._pool._uris):
-            key = self._pool._key_for_index(idx, target)
-            conn = self._pool._active_conns.get(idx)
-            if conn is not None:
-                batch = conn.state.batch_notifications()
-                await batch.__aenter__()
-                self._batches[key] = batch
+        try:
+            for idx, target in enumerate(self._pool._uris):
+                key = self._pool._key_for_index(idx, target)
+                conn = self._pool._active_conns.get(idx)
+                if conn is not None:
+                    batch = conn.state.batch_notifications()
+                    await batch.__aenter__()
+                    self._batches[key] = batch
+        except BaseException:
+            await self._cleanup_batches(clear_batches=True)
+            raise
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -97,11 +121,7 @@ class PoolNotificationBatch:
             if exc_type is None:
                 await self.flush()
         finally:
-            for batch in self._batches.values():
-                batch._service._pop_batch(batch)
-            if self._entered_pool_here:
-                await self._pool.__aexit__(exc_type, exc_val, exc_tb)
-                self._entered_pool_here = False
+            await self._cleanup_batches(exc_type, exc_val, exc_tb)
 
 
 class _BasePoolPlanContext:
@@ -127,6 +147,17 @@ class _BasePoolPlanContext:
         """Вернуть объект, передаваемый в ``as ...`` блока ``async with``."""
         raise NotImplementedError
 
+    async def _cleanup_bindings(self, exc_type: Any = None, exc_val: Any = None, exc_tb: Any = None) -> None:
+        try:
+            for conn, binding in reversed(self._bindings):
+                with contextlib.suppress(Exception):
+                    self._unbind_connection(conn, binding)
+            self._bindings.clear()
+        finally:
+            if self._entered_pool_here:
+                self._entered_pool_here = False
+                await self._pool.__aexit__(exc_type, exc_val, exc_tb)
+
     async def __aenter__(self) -> Any:
         if not self._pool._is_entered:
             await self._pool.__aenter__()
@@ -142,24 +173,12 @@ class _BasePoolPlanContext:
                     binding = self._bind_connection(conn, key)
                     self._bindings.append((conn, binding))
         except BaseException:
-            for conn, binding in self._bindings:
-                self._unbind_connection(conn, binding)
-            self._bindings.clear()
-            if self._entered_pool_here:
-                await self._pool.__aexit__(None, None, None)
-                self._entered_pool_here = False
+            await self._cleanup_bindings()
             raise
         return self._enter_result()
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        try:
-            for conn, binding in self._bindings:
-                self._unbind_connection(conn, binding)
-            self._bindings.clear()
-        finally:
-            if self._entered_pool_here:
-                await self._pool.__aexit__(exc_type, exc_val, exc_tb)
-                self._entered_pool_here = False
+        await self._cleanup_bindings(exc_type, exc_val, exc_tb)
 
 
 class PoolPlanContext(_BasePoolPlanContext):

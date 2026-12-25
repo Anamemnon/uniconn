@@ -122,16 +122,19 @@ class FileOperationsService:
         local_path: str | Path,
         remote_path: str | Path,
         recurse: bool = False,
+        *,
+        dry_run: bool | None = None,
         **kwargs: Any,
     ) -> None:
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
         effective_path = await self._check_policy_gate(
             action_type="file_write",
             op="upload",
             remote_path=remote_path,
             risk_tier="MUTATING",
-            dry_run=self._conn.dry_run,
+            dry_run=effective_dry_run,
         )
-        if self._conn.dry_run:
+        if effective_dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping upload {str(local_path)!r} -> {str(remote_path)!r} "
                 f"on {self._conn.config.uri_safe}"
@@ -150,16 +153,18 @@ class FileOperationsService:
         recurse: bool = False,
         *,
         verify: bool = False,
+        dry_run: bool | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
         **kwargs: Any,
     ) -> None:
         """Загрузить файл или директорию на удалённый хост (с опциональной проверкой SHA-256 и прогрессом)."""
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
         if progress_callback is not None:
             kwargs["progress_callback"] = progress_callback
 
         handler = self._build_observed_handler("observe_upload", self._raw_upload)
-        await handler(local_path, remote_path, recurse=recurse, **kwargs)
-        if verify and not recurse and not self._conn.dry_run:
+        await handler(local_path, remote_path, recurse=recurse, dry_run=effective_dry_run, **kwargs)
+        if verify and not recurse and not effective_dry_run:
             if self._conn.transport_name in ("serial", "uart"):
                 raise CapabilityNotSupportedError(
                     "Post-transfer SHA-256 checksum verification via shell is not supported on serial/uart transport "
@@ -180,15 +185,24 @@ class FileOperationsService:
         remote_path: str | Path,
         local_path: str | Path,
         recurse: bool = False,
+        *,
+        dry_run: bool | None = None,
         **kwargs: Any,
     ) -> None:
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
         effective_path = await self._check_policy_gate(
             action_type="file_read",
             op="download",
             remote_path=remote_path,
             risk_tier="SAFE",
-            dry_run=self._conn.dry_run,
+            dry_run=effective_dry_run,
         )
+        if effective_dry_run:
+            self._conn.logger.info(
+                f"[DRY-RUN] Skipping download {str(remote_path)!r} -> {str(local_path)!r} "
+                f"on {self._conn.config.uri_safe}"
+            )
+            return
         await self._ensure_connected()
         await self._conn.transport.download(
             effective_path, str(local_path), recurse=recurse, **kwargs
@@ -201,16 +215,18 @@ class FileOperationsService:
         recurse: bool = False,
         *,
         verify: bool = False,
+        dry_run: bool | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
         **kwargs: Any,
     ) -> None:
         """Скачать файл или директорию с удалённого хоста (с опциональной проверкой SHA-256 и прогрессом)."""
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
         if progress_callback is not None:
             kwargs["progress_callback"] = progress_callback
 
         handler = self._build_observed_handler("observe_download", self._raw_download)
-        await handler(remote_path, local_path, recurse=recurse, **kwargs)
-        if verify and not recurse and not self._conn.dry_run:
+        await handler(remote_path, local_path, recurse=recurse, dry_run=effective_dry_run, **kwargs)
+        if verify and not recurse and not effective_dry_run:
             if self._conn.transport_name in ("serial", "uart"):
                 raise CapabilityNotSupportedError(
                     "Post-transfer SHA-256 checksum verification via shell is not supported on serial/uart transport "
@@ -233,10 +249,11 @@ class FileOperationsService:
         mode: Literal["checksum", "crc", "1k"] = "1k",
         trigger_command: str | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
+        dry_run: bool | None = None,
         **kwargs: Any,
     ) -> int:
         """Загрузить файл по протоколу XMODEM (поддерживается для Serial/UART транспорта)."""
-        if self._conn.dry_run:
+        if self._conn._effective_dry_run(dry_run):
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping XMODEM upload {str(local_path)!r} on {self._conn.config.uri_safe}"
             )
@@ -280,10 +297,11 @@ class FileOperationsService:
         *,
         trigger_command: str | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
+        dry_run: bool | None = None,
         **kwargs: Any,
     ) -> int:
         """Загрузить файл по протоколу YMODEM (поддерживается для Serial/UART транспорта)."""
-        if self._conn.dry_run:
+        if self._conn._effective_dry_run(dry_run):
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping YMODEM upload {str(local_path)!r} on {self._conn.config.uri_safe}"
             )
@@ -327,9 +345,15 @@ class FileOperationsService:
         mode: Literal["checksum", "crc", "1k"] = "crc",
         trigger_command: str | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
+        dry_run: bool | None = None,
         **kwargs: Any,
     ) -> int:
         """Скачать файл по протоколу XMODEM (поддерживается для Serial/UART транспорта)."""
+        if self._conn._effective_dry_run(dry_run):
+            self._conn.logger.info(
+                f"[DRY-RUN] Skipping XMODEM download to {str(local_path)!r} on {self._conn.config.uri_safe}"
+            )
+            return 0
         await self._ensure_connected()
         trans: Any = self._conn.transport
         if not hasattr(trans, "download_xmodem"):
@@ -368,9 +392,15 @@ class FileOperationsService:
         *,
         trigger_command: str | None = None,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        dry_run: bool | None = None,
         **kwargs: Any,
     ) -> list[Path]:
         """Скачать файлы по протоколу YMODEM-Batch в целевую директорию."""
+        if self._conn._effective_dry_run(dry_run):
+            self._conn.logger.info(
+                f"[DRY-RUN] Skipping YMODEM download to {str(destination_dir)!r} on {self._conn.config.uri_safe}"
+            )
+            return []
         await self._ensure_connected()
         trans: Any = self._conn.transport
         if not hasattr(trans, "download_ymodem"):

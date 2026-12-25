@@ -413,3 +413,65 @@ async def test_rate_limiter_uses_weakref_for_event_loop() -> None:
     assert rl._async_lock_loop_ref is not None
 
 
+@pytest.mark.asyncio
+async def test_circuit_breaker_half_open_release_and_epoch_guard() -> None:
+    """Cancellation in HALF_OPEN releases the slot and stale epochs cannot close/open the breaker."""
+    import asyncio
+
+    from uniconn import CommandRequest, Connection, Result
+    from uniconn.core._middlewares import CircuitBreakerMiddleware, RetryMiddleware
+
+    cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0.05, half_open_max_calls=1)
+    cb.record_failure()
+    assert cb.state == CircuitState.OPEN
+    await asyncio.sleep(0.1)
+    assert cb.state == CircuitState.HALF_OPEN
+
+    epoch1 = cb.check_or_raise_with_epoch(host="h1")
+    assert epoch1 is not None
+    assert cb.allow_request() is False
+    cb.release_half_open(epoch1)
+    epoch2 = cb.check_or_raise_with_epoch(host="h1")
+    assert epoch2 == epoch1
+    # Stale epoch ignored even after state transitions to CLOSED or OPEN
+    cb.record_success(epoch=epoch2)
+    assert cb.state == CircuitState.CLOSED
+    cb.record_failure(epoch=epoch2)
+    assert cb.state == CircuitState.CLOSED
+    assert cb.failure_count == 0
+    cb.record_failure()
+    assert cb.state == CircuitState.OPEN
+    cb.record_success(epoch=epoch2)
+    assert cb.state == CircuitState.OPEN
+
+    conn = Connection.local()
+    conn.circuit_breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=0.05, half_open_max_calls=1)
+    conn.circuit_breaker.record_failure()
+    await asyncio.sleep(0.1)
+    mw = CircuitBreakerMiddleware(conn)
+
+    async def _cancel(_req: CommandRequest) -> Result:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await mw(CommandRequest(raw_command="x", command="x", exec_command="x"), _cancel)
+    assert conn.circuit_breaker.state == CircuitState.HALF_OPEN
+    assert conn.circuit_breaker.allow_request() is True
+
+    calls = 0
+
+    async def _fail_once(_req: CommandRequest) -> Result:
+        nonlocal calls
+        calls += 1
+        raise TimeoutError("transient")
+
+    conn2 = Connection.local(retry_attempts=4)
+    retry_mw = RetryMiddleware(conn2)
+    with pytest.raises(TimeoutError):
+        await retry_mw(
+            CommandRequest(raw_command="x", command="x", exec_command="x", idempotent=False),
+            _fail_once,
+        )
+    assert calls == 1
+
+

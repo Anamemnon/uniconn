@@ -675,7 +675,7 @@ class DirectorySynchronizer:
         q_dst = shlex.quote(effective_remote)
         ext = ".tar.zst" if codec == "zst" else ".tar.gz"
         try:
-            async with self._conn.temp_dir() as remote_tmp:
+            async with self._conn.temp_dir(dry_run=False) as remote_tmp:
                 remote_archive = f"{str(remote_tmp).rstrip('/')}/uniconn_sync{ext}"
                 fail_marker = f"{str(remote_tmp).rstrip('/')}/uniconn_decomp.fail"
                 q_arch = shlex.quote(remote_archive)

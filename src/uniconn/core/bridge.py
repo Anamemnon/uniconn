@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import builtins
 import concurrent.futures
 import contextlib
 import contextvars
 import inspect
+import math
 import os
 import queue
 import threading
@@ -227,7 +229,11 @@ class EventLoopPortal:
         """Инициализировать портал фонового цикла событий."""
         self._owner_name = owner_name
         self._default_timeout = (
-            float(default_timeout) if isinstance(default_timeout, (int, float)) else None
+            float(default_timeout)
+            if isinstance(default_timeout, (int, float))
+            and not isinstance(default_timeout, bool)
+            and math.isfinite(default_timeout)
+            else None
         )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
@@ -285,6 +291,29 @@ class EventLoopPortal:
         self._loop_thread = thread
         return loop
 
+    def _check_not_in_event_loop(self, method_name: str, cleanup: Any) -> None:
+        shared_thread = _SHARED_LOOP_MANAGER.thread
+        current_thread = threading.current_thread()
+        if (
+            (self._loop_thread is not None and current_thread is self._loop_thread)
+            or (shared_thread is not None and current_thread is shared_thread)
+        ):
+            cleanup()
+            raise RuntimeError(
+                f"Deadlock detected: {self._owner_name}.{method_name}() cannot be called "
+                "from within the portal event loop thread. Await the coroutine directly instead."
+            )
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None:
+            cleanup()
+            raise RuntimeError(
+                f"Deadlock detected: {self._owner_name}.{method_name}() cannot be called "
+                "from within a running asyncio event loop. Await the async API directly instead."
+            )
+
     def call(self, coro: Any, timeout: float | None = None) -> Any:
         """Синхронно выполнить корутину в фоновом event loop и вернуть результат."""
         if (
@@ -296,20 +325,10 @@ class EventLoopPortal:
             self._loop_thread = None
 
         shared_thread = _SHARED_LOOP_MANAGER.thread
-        current_thread = threading.current_thread()
-
         if self._loop_thread is None and shared_thread is not None and shared_thread.is_alive():
             self._loop_thread = shared_thread
 
-        if (
-            (self._loop_thread is not None and current_thread is self._loop_thread)
-            or (shared_thread is not None and current_thread is shared_thread)
-        ):
-            _close_coro(coro)
-            raise RuntimeError(
-                f"Deadlock detected: {self._owner_name}.call() cannot be called "
-                "from within the portal event loop thread. Await the coroutine directly instead."
-            )
+        self._check_not_in_event_loop("call", lambda: _close_coro(coro))
 
         if self._closed:
             _close_coro(coro)
@@ -317,7 +336,11 @@ class EventLoopPortal:
 
         raw_timeout = timeout if timeout is not None else self._default_timeout
         effective_timeout = (
-            float(raw_timeout) if isinstance(raw_timeout, (int, float)) else None
+            float(raw_timeout)
+            if isinstance(raw_timeout, (int, float))
+            and not isinstance(raw_timeout, bool)
+            and math.isfinite(raw_timeout)
+            else None
         )
         try:
             loop = self.get_loop()
@@ -367,20 +390,10 @@ class EventLoopPortal:
             self._loop_thread = None
 
         shared_thread = _SHARED_LOOP_MANAGER.thread
-        current_thread = threading.current_thread()
-
         if self._loop_thread is None and shared_thread is not None and shared_thread.is_alive():
             self._loop_thread = shared_thread
 
-        if (
-            (self._loop_thread is not None and current_thread is self._loop_thread)
-            or (shared_thread is not None and current_thread is shared_thread)
-        ):
-            _close_async_gen_sync(async_gen)
-            raise RuntimeError(
-                f"Deadlock detected: {self._owner_name}.iter_async() cannot be called "
-                "from within the portal event loop thread. Iterate with 'async for' directly instead."
-            )
+        self._check_not_in_event_loop("iter_async", lambda: _close_async_gen_sync(async_gen))
 
         if self._closed:
             _close_async_gen_sync(async_gen)
@@ -388,7 +401,11 @@ class EventLoopPortal:
 
         raw_timeout = timeout if timeout is not None else self._default_timeout
         effective_timeout = (
-            float(raw_timeout) if isinstance(raw_timeout, (int, float)) else None
+            float(raw_timeout)
+            if isinstance(raw_timeout, (int, float))
+            and not isinstance(raw_timeout, bool)
+            and math.isfinite(raw_timeout)
+            else None
         )
         try:
             loop = self.get_loop()
@@ -421,9 +438,9 @@ class EventLoopPortal:
                             waiting_for_space = True
                         await space_event.wait()
                     sync_q.put((_STREAM_ITEM, item))
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
                 raise
-            except Exception as exc:
+            except BaseException as exc:
                 sync_q.put((_STREAM_ERROR, exc))
             else:
                 sync_q.put(_STREAM_DONE)
@@ -498,6 +515,14 @@ class EventLoopPortal:
 _register_at_fork = getattr(os, "register_at_fork", None)
 if callable(_register_at_fork):
     _register_at_fork(after_in_child=EventLoopPortal.reset_after_fork)
+
+
+def _atexit_shutdown_portal() -> None:
+    with contextlib.suppress(Exception):
+        EventLoopPortal.shutdown_all(timeout=1.0)
+
+
+atexit.register(_atexit_shutdown_portal)
 
 
 class SyncContextBridge(Generic[T]):

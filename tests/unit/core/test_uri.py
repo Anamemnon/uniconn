@@ -409,3 +409,31 @@ def test_fuzz_uri_parser_only_raises_expected_errors() -> None:
     _run_case()
 
 
+def test_uri_empty_password_invalid_port_inventory_errors_and_copy_deepcopy(tmp_path: Path) -> None:
+    """URI keeps empty password, raises ConfigurationError on bad port/inventory, deep-copies options."""
+    from uniconn import Connection
+    from uniconn.config.inventory import InventoryLoader
+
+    cfg = URIParser.parse("ssh://user:@host:22?password=fallback")
+    assert cfg.password is not None
+    assert cfg.password.get_secret_value() == ""
+
+    with pytest.raises(ConfigurationError, match="port"):
+        URIParser.parse("ssh://user@host:notaport")
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="Invalid JSON"):
+        InventoryLoader.load_file(bad_json)
+
+    conn = Connection.from_uri("ssh://user@host?keepalive=30")
+    conn.config.options["nested"] = {"k": 1}
+    cloned = conn.copy()
+    cloned.config.options["nested"]["k"] = 99
+    assert conn.config.options["nested"]["k"] == 1
+
+    merged = Connection.from_dict({"uri": "ssh://user@host?keepalive=30", "options": {"extra": "yes"}})
+    assert merged.config.options["keepalive"] == 30
+    assert merged.config.options["extra"] == "yes"
+
+

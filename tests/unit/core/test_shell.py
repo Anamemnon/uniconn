@@ -160,13 +160,24 @@ class TestShellSessionExecute:
         """Маркер с UUID не ломается на выводе, содержащем похожий текст с другим UUID."""
         proc = FakeShellProcess()
         session = ShellSession(proc, host="node1", session_uuid="realuuid0001")
+        captured_token: list[str] = []
 
-        # Переопределяем чтение: сначала приходит фальшивый маркер с другим UUID, затем настоящий
-        chunks = [
-            "line1\n__UNICONN_fakeuuid9999__99\nline2",
-            "\n__UNICONN_realuuid0001__0\n",
-        ]
-        proc.stdout.read = AsyncMock(side_effect=chunks)
+        def _capture_write(text: str) -> None:
+            m = re.search(r"(__UNICONN_[A-Za-z0-9]+__)", text)
+            if m:
+                captured_token.append(m.group(1))
+
+        proc.stdin.write = MagicMock(side_effect=_capture_write)
+        read_idx = 0
+
+        async def _fake_read(_n: int = 4096) -> str:
+            nonlocal read_idx
+            read_idx += 1
+            if read_idx == 1:
+                return "line1\n__UNICONN_fakeuuid9999__99\nline2"
+            return f"\n{captured_token[-1]}0\n"
+
+        proc.stdout.read = AsyncMock(side_effect=_fake_read)
 
         res = await session.execute("cat tricky.txt")
         assert res.exit_code == 0
@@ -213,8 +224,12 @@ class TestShellSessionExecute:
         session = ShellSession(proc, host="node1", session_uuid="lockuuid1234")
 
         order: list[str] = []
+        last_token: list[str] = []
 
         def custom_write(text: str) -> None:
+            m = re.search(r"(__UNICONN_[A-Za-z0-9]+__)", text)
+            if m:
+                last_token.append(m.group(1))
             if "cmd1" in text:
                 order.append("write_cmd1")
             elif "cmd2" in text:
@@ -224,9 +239,9 @@ class TestShellSessionExecute:
             await asyncio.sleep(0.03)
             if len(order) == 1:
                 order.append("read_cmd1")
-                return "out1\n__UNICONN_lockuuid1234__0\n"
+                return f"out1\n{last_token[-1]}0\n"
             order.append("read_cmd2")
-            return "out2\n__UNICONN_lockuuid1234__0\n"
+            return f"out2\n{last_token[-1]}0\n"
 
         proc.stdin.write = MagicMock(side_effect=custom_write)
         proc.stdout.read = AsyncMock(side_effect=custom_read)
@@ -541,7 +556,9 @@ async def test_resync_runs_before_next_command_after_cancellation() -> None:
     conn._transport.open_shell = AsyncMock(return_value=fake_proc)  # type: ignore[attr-defined]
 
     session = await conn.open_shell()
+    session._needs_resync = False
     written.clear()
+    read_started.clear()
     try:
         task = asyncio.create_task(session.execute("slow-cmd", timeout=5.0))
         await read_started.wait()
@@ -575,9 +592,13 @@ async def test_shell_session_execute_list_command() -> None:
 
     written: list[str] = []
     proc.stdin.write.side_effect = lambda data: written.append(data)
-    proc.stdout.read = AsyncMock(
-        return_value="hello world\n__UNICONN_fixeduuid__0\n"
-    )
+
+    async def _reply_with_nonce(_n: int = 4096) -> str:
+        m = re.search(r"(__UNICONN_[A-Za-z0-9]+__)", written[-1])
+        assert m is not None
+        return f"hello world\n{m.group(1)}0\n"
+
+    proc.stdout.read = AsyncMock(side_effect=_reply_with_nonce)
 
     session = ShellSession(proc=proc, host="testhost", session_uuid="fixeduuid")
     result = await session.execute(["echo", "hello world"])
@@ -585,7 +606,10 @@ async def test_shell_session_execute_list_command() -> None:
     assert result.ok
     assert result.stdout == "hello world"
     assert result.command == "echo 'hello world'"
-    assert written[-1] == "echo 'hello world'\nprintf '\\n__UNICONN_fixeduuid__%d\\n' $?\n"
+    assert re.fullmatch(
+        r"echo 'hello world'\nprintf '\\n__UNICONN_fixeduuid[a-f0-9]{8}__%d\\n' \$\?\n",
+        written[-1],
+    )
 
 
 def test_marker_protocol_wrap_search_and_clean() -> None:
@@ -630,9 +654,12 @@ async def test_shell_session_non_posix_and_resync_after_timeout() -> None:
         if call_idx == 1:
             await asyncio.sleep(0.3)
             return "stale slow output\n"
+        m = re.search(r"(__UNICONN_[A-Za-z0-9]+__)", written[-1])
+        assert m is not None
+        tok = m.group(1)
         if call_idx == 2:
-            return "stale residual chunk\n__UNICONN_sync1234__0\n"
-        return "fresh_ok\n__UNICONN_sync1234__0\n"
+            return f"stale residual chunk\n{tok}0\n"
+        return f"fresh_ok\n{tok}0\n"
 
     proc.stdout = MagicMock()
     proc.stdout.read = AsyncMock(side_effect=fake_read)
@@ -677,4 +704,53 @@ def test_fuzz_posix_marker_protocol_extracts_exact_exit_code() -> None:
         assert f"__UNICONN_{proto.uuid}__" not in cleaned
 
     _run_case()
+
+
+@pytest.mark.asyncio
+async def test_shell_marker_ansi_buffer_limit_and_sensitive_timeout() -> None:
+    """PosixMarkerProtocol requires trailing newline, strips ANSI, ExpectStateMachine limits buffer, sensitive hides tail."""
+    from uniconn.exceptions import ExecutionError
+    from uniconn.shell.expect_engine import ExpectStateMachine
+    from uniconn.shell.marker_protocol import PosixMarkerProtocol
+
+    proto = PosixMarkerProtocol(session_uuid="abc123")
+    # Split multi-digit exit code without trailing newline does not match prematurely
+    assert proto.search("__UNICONN_abc123__12") is None
+    # Literal backslash-n is NOT consumed as a newline separator
+    m = proto.search(r"prefix\n__UNICONN_abc123__0" + "\n")
+    assert m is not None and m.group(0).startswith("__UNICONN_")
+
+    assert PosixMarkerProtocol.clean_output("\x1b[32mgreen\x1b[0m\r\nline2\r", "cmd", "cmd", strip_ansi=True) == (
+        "green\nline2"
+    )
+
+    sm = ExpectStateMachine(final_prompt="NEVER", max_buffer_bytes=10)
+    with pytest.raises(ExecutionError, match="buffer exceeded"):
+        await sm.run_dialog(
+            initial_buffer="",
+            send_fn=AsyncMock(),
+            read_chunk_fn=AsyncMock(return_value="0123456789abcdef"),
+            is_alive_fn=lambda: True,
+            mark_closed_fn=lambda: None,
+            effective_timeout=1.0,
+            cmd_for_error="cmd",
+            host="h1",
+        )
+
+    proc = FakeShellProcess()
+    call_count = 0
+
+    async def _slow_secret_read(_n: int = 4096) -> str:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return "SECRET_TAIL_999"
+        await asyncio.sleep(2.0)
+        return ""
+
+    proc.stdout.read = AsyncMock(side_effect=_slow_secret_read)
+    session = ShellSession(proc, host="h1")
+    with pytest.raises(TimeoutError) as exc_info:
+        await session.expect("login", patterns={"pw:": "x"}, timeout=0.05, sensitive=True)
+    assert "SECRET_TAIL_999" not in str(exc_info.value)
 

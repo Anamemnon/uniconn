@@ -29,6 +29,7 @@ class SyncShellSession(SyncProxyMixin):
         """Проверить, что процесс оболочки активен."""
         return self._async_session.is_alive
 
+    initialize = sync_method(ShellSession.initialize)
     execute = sync_method(ShellSession.execute)
     send = sync_method(ShellSession.send)
     receive = sync_method(ShellSession.receive)

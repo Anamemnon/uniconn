@@ -116,17 +116,25 @@ async def test_gather_facts_accelerated_by_worker_with_transparent_fallback() ->
 
 async def test_sync_connection_and_pool_run_python() -> None:
     """SyncConnection, ConnectionPool и SyncConnectionPool поддерживают run_python."""
-    with Connection.from_uri("local://").to_sync() as sync_conn:
-        res = sync_conn.run_python(_sample_add, 3, 4, multiplier=2)
-        assert res == 14
+    import asyncio
+
+    def _check_sync_conn() -> None:
+        with Connection.from_uri("local://").to_sync() as sync_conn:
+            res = sync_conn.run_python(_sample_add, 3, 4, multiplier=2)
+            assert res == 14
+
+    await asyncio.to_thread(_check_sync_conn)
 
     async with ConnectionPool(["local://", "local://"]) as pool:
         pool_res = await pool.run_python(_sample_add, 7, 8)
         assert all(v == 15 for v in pool_res.values())
 
-    with ConnectionPool(["local://"]).to_sync() as sync_pool:
-        sync_pool_res = sync_pool.run_python(lambda: "pool_ok")
-        assert list(sync_pool_res.values()) == ["pool_ok"]
+    def _check_sync_pool() -> None:
+        with ConnectionPool(["local://"]).to_sync() as sync_pool:
+            sync_pool_res = sync_pool.run_python(lambda: "pool_ok")
+            assert list(sync_pool_res.values()) == ["pool_ok"]
+
+    await asyncio.to_thread(_check_sync_pool)
 
 
 async def test_run_python_cassette_record_and_replay(tmp_path: Path) -> None:

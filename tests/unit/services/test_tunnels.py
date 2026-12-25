@@ -69,12 +69,17 @@ class TestSSHPortForwarding:
         remote_listener.close.assert_called_once()
         remote_listener.wait_closed.assert_awaited_once()
 
-        sync_conn = conn.to_sync()
-        try:
-            with sync_conn.tunnels.forward_local_port("10.0.0.5", 5432) as sync_port:
-                assert sync_port == 54321
-        finally:
-            sync_conn.close()
+        import asyncio
+
+        def _check_sync_tunnel() -> None:
+            sync_conn = conn.to_sync()
+            try:
+                with sync_conn.tunnels.forward_local_port("10.0.0.5", 5432) as sync_port:
+                    assert sync_port == 54321
+            finally:
+                sync_conn.close()
+
+        await asyncio.to_thread(_check_sync_tunnel)
 
     @pytest.mark.asyncio
     async def test_forward_port_unsupported_transport_raises(self) -> None:
