@@ -851,16 +851,12 @@ class TestSSHProxyCommand:
 
     @pytest.mark.asyncio
     async def test_connect_with_proxy_command_option_and_disconnect_cleanup(self):
-        """SSHTransport запускает процесс proxy_command, передаёт его в tunnel и закрывает."""
+        """SSHTransport передаёт proxy_command напрямую в asyncssh.connect() (а не Process в tunnel)."""
         mock_asyncssh = MagicMock()
         mock_conn = MagicMock()
         mock_conn.close = MagicMock()
         mock_conn.wait_closed = AsyncMock()
         mock_asyncssh.connect = AsyncMock(return_value=mock_conn)
-
-        fake_proxy_proc = MagicMock()
-        fake_proxy_proc.terminate = MagicMock()
-        fake_proxy_proc.wait = AsyncMock()
 
         cfg = ConnectionConfig(
             transport="ssh",
@@ -871,29 +867,24 @@ class TestSSHProxyCommand:
         )
         with (
             patch("uniconn.transports._ssh.asyncssh", mock_asyncssh),
-            patch(
-                "asyncio.create_subprocess_shell",
-                new=AsyncMock(return_value=fake_proxy_proc),
-            ) as mock_subproc,
+            patch("asyncio.create_subprocess_shell", new=AsyncMock()) as mock_subproc,
         ):
             transport = SSHTransport(cfg)
             await transport.connect()
 
-            assert transport._active_proxy_command == (
-                "nc -X 5 -x socks.local:1080 target.internal 2222"
-            )
-            mock_subproc.assert_awaited_once()
+            expected_cmd = "nc -X 5 -x socks.local:1080 target.internal 2222"
+            assert transport._active_proxy_command == expected_cmd
+            mock_subproc.assert_not_awaited()
             connect_kwargs = mock_asyncssh.connect.await_args.kwargs
-            assert connect_kwargs["tunnel"] is fake_proxy_proc
+            assert connect_kwargs["proxy_command"] == expected_cmd
+            assert "tunnel" not in connect_kwargs
 
             await transport.disconnect()
-            fake_proxy_proc.terminate.assert_called_once()
-            fake_proxy_proc.wait.assert_awaited_once()
             assert transport._active_proxy_command is None
 
     @pytest.mark.asyncio
     async def test_connect_with_ssh_config_proxycommand(self, tmp_path: Path):
-        """Директива ProxyCommand из ssh_config автоматически запускается при connect()."""
+        """Директива ProxyCommand из ssh_config передаётся напрямую в asyncssh.connect()."""
         cfg_file = tmp_path / "config"
         cfg_file.write_text(
             "Host prod-db\n"
@@ -909,10 +900,6 @@ class TestSSHProxyCommand:
         mock_conn.wait_closed = AsyncMock()
         mock_asyncssh.connect = AsyncMock(return_value=mock_conn)
 
-        fake_proxy_proc = MagicMock()
-        fake_proxy_proc.terminate = MagicMock()
-        fake_proxy_proc.wait = AsyncMock()
-
         cfg = ConnectionConfig(
             transport="ssh",
             host="prod-db",
@@ -920,18 +907,17 @@ class TestSSHProxyCommand:
         )
         with (
             patch("uniconn.transports._ssh.asyncssh", mock_asyncssh),
-            patch(
-                "asyncio.create_subprocess_shell",
-                new=AsyncMock(return_value=fake_proxy_proc),
-            ) as mock_subproc,
+            patch("asyncio.create_subprocess_shell", new=AsyncMock()) as mock_subproc,
         ):
             transport = SSHTransport(cfg)
             await transport.connect()
 
-            assert transport._active_proxy_command == (
-                "socat - SOCKS4A:127.0.0.1:192.168.50.10:2222,socksport=9050"
-            )
-            mock_subproc.assert_awaited_once()
+            expected_cmd = "socat - SOCKS4A:127.0.0.1:192.168.50.10:2222,socksport=9050"
+            assert transport._active_proxy_command == expected_cmd
+            mock_subproc.assert_not_awaited()
+            connect_kwargs = mock_asyncssh.connect.await_args.kwargs
+            assert connect_kwargs["proxy_command"] == expected_cmd
+            assert "tunnel" not in connect_kwargs
             await transport.disconnect()
 
     def test_proxy_command_expansion_rejects_shell_injection(self) -> None:

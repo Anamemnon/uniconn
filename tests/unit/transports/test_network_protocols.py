@@ -1550,3 +1550,71 @@ def test_gnmi_transport_defaults_to_tls_true() -> None:
     assert tr._tls_mode is True
 
 
+def test_gnmi_proto_matches_official_wire_field_numbers() -> None:
+    """Golden wire-byte тесты соответствия gnmi_proto.py номерам полей openconfig/gnmi gnmi.proto."""
+    from uniconn.transports.network.gnmi_proto import (
+        GnmiWireCodec,
+        iter_proto_fields,
+        pack_grpc_frame,
+    )
+
+    # TypedValue: json_val=10 (tag 0x52), json_ietf_val=11 (tag 0x5a)
+    tv_json = GnmiWireCodec.encode_typed_value({"k": 1}, encoding="json")
+    assert tv_json[0] == (10 << 3) | 2
+    tv_ietf = GnmiWireCodec.encode_typed_value({"k": 1}, encoding="json_ietf")
+    assert tv_ietf[0] == (11 << 3) | 2
+
+    # Plain string under json_ietf encodes as valid JSON string leaf (incl. "NaN")
+    tv_str = GnmiWireCodec.encode_typed_value("spine-01", encoding="json_ietf")
+    assert tv_str[0] == (11 << 3) | 2
+    assert GnmiWireCodec.decode_typed_value(tv_str) == "spine-01"
+    raw_str_field = next(val for fnum, _, val in iter_proto_fields(tv_str) if fnum == 11)
+    assert raw_str_field == b'"spine-01"'
+    tv_nan = GnmiWireCodec.encode_typed_value("NaN", encoding="json_ietf")
+    assert next(val for fnum, _, val in iter_proto_fields(tv_nan) if fnum == 11) == b'"NaN"'
+
+    # SetResponse: timestamp=4 (NOT field 3 deprecated Error message)
+    set_resp = GnmiWireCodec.encode_set_response([("/system/config/hostname", "update")], timestamp=123456)
+    set_fields = {fnum: val for fnum, _, val in iter_proto_fields(set_resp)}
+    assert 4 in set_fields and set_fields[4] == 123456
+    assert 3 not in set_fields
+    assert GnmiWireCodec.decode_set_response(set_resp)["timestamp"] == 123456
+
+    # SubscriptionList: encoding=8 (NOT field 6 bool allow_aggregation)
+    sub_req = GnmiWireCodec.encode_subscribe_request(["/interfaces/interface"], encoding="json_ietf")
+    sub_list_bytes = next(val for fnum, _, val in iter_proto_fields(sub_req) if fnum == 1)
+    sub_list_fields = {fnum: val for fnum, _, val in iter_proto_fields(sub_list_bytes)}
+    assert sub_list_fields[8] == 4  # JSON_IETF
+    assert 6 not in sub_list_fields
+    assert GnmiWireCodec.decode_subscribe_request(sub_req)["encoding"] == "json_ietf"
+
+    # Frame size & compression checks
+    from uniconn.transports.network._h2_grpc import _GrpcFrameBuffer
+
+    fb = _GrpcFrameBuffer(max_message_bytes=16)
+    with pytest.raises(ExecutionError, match="exceeds maximum"):
+        fb.feed(pack_grpc_frame(b"x" * 32))
+    assert fb.trailing_bytes == 0  # poisoned buffer cleared on error
+    fb_comp = _GrpcFrameBuffer(max_message_bytes=16)
+    with pytest.raises(ExecutionError, match="Compressed"):
+        fb_comp.feed(pack_grpc_frame(b"abc", compressed=True))
+    assert fb_comp.trailing_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_gnmi_read_grpc_frame_rejects_compressed_and_oversized() -> None:
+    """read_grpc_frame отклоняет сжатые и превышающие лимит gRPC-кадры."""
+    from uniconn.transports.network.gnmi_proto import pack_grpc_frame, read_grpc_frame
+
+    reader_comp = asyncio.StreamReader()
+    reader_comp.feed_data(pack_grpc_frame(b"abc", compressed=True))
+    reader_comp.feed_eof()
+    with pytest.raises(ExecutionError, match="Compressed"):
+        await read_grpc_frame(reader_comp)
+
+    reader_big = asyncio.StreamReader()
+    reader_big.feed_data(pack_grpc_frame(b"x" * 64))
+    reader_big.feed_eof()
+    with pytest.raises(ExecutionError, match="exceeds maximum"):
+        await read_grpc_frame(reader_big, max_message_bytes=16)
+

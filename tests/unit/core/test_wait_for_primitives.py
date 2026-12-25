@@ -180,3 +180,64 @@ def test_sync_connection_wait_for_primitives(tmp_path: Path) -> None:
             marker, state="present", content_regex=r"OK:\s+200", timeout=1.0
         )
         assert elapsed >= 0.0
+
+
+@pytest.mark.asyncio
+async def test_wait_for_port_uses_argv_and_validates_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """wait_for_port передаёт target_host через sys.argv (без shell-инъекции) и валидирует параметры."""
+    from typing import Any
+
+    from uniconn.exceptions import ConfigurationError
+
+    conn = Connection.local()
+    captured: list[tuple[str, float | None]] = []
+
+    async def _fake_run(cmd: Any, **kwargs: Any) -> Result:
+        captured.append((str(cmd), kwargs.get("timeout")))
+        return Result(exit_code=0, stdout="", stderr="", duration=0.01, command=str(cmd))
+
+    monkeypatch.setattr(conn, "run", _fake_run)
+    # POSIX branch: target_host goes strictly via sys.argv (never interpolated into Python literal)
+    monkeypatch.setattr("uniconn.services.provisioning.windows.is_windows_connection", lambda _c: False)
+    evil_host = "'; id; #"
+    await conn.wait_for_port(8080, host=evil_host, check_from="remote", timeout=2.0, interval=0.1)
+    assert len(captured) == 1
+    cmd_str, probe_timeout = captured[0]
+    assert "sys.argv[1],int(sys.argv[2])" in cmd_str
+    assert "'; id; #" not in cmd_str.split("'", 2)[1]  # not inside Python -c source
+    assert probe_timeout is not None and 0.2 <= probe_timeout <= 2.1
+
+    # Windows branch: ps_quote escapes both ASCII and Unicode single quotes
+    captured.clear()
+    monkeypatch.setattr("uniconn.services.provisioning.windows.is_windows_connection", lambda _c: True)
+    await conn.wait_for_port(8080, host="bad'\u2019;whoami", check_from="remote", timeout=2.0, interval=0.1)
+    assert len(captured) == 1
+    assert "''\u2019\u2019;whoami" in captured[0][0]
+
+    with pytest.raises(ConfigurationError, match="interval"):
+        await conn.wait_for_port(80, interval=0.0)
+    with pytest.raises(ConfigurationError, match="interval"):
+        await conn.wait_for_port(80, interval=float("nan"))
+    with pytest.raises(ConfigurationError, match="timeout"):
+        await conn.wait_for_port(80, timeout=-1.0)
+    with pytest.raises(ConfigurationError, match="timeout"):
+        await conn.wait_for_port(80, timeout=float("inf"))
+    with pytest.raises(ConfigurationError, match="port"):
+        await conn.wait_for_port(70000)
+    with pytest.raises(ConfigurationError, match="port"):
+        await conn.wait_for_port(True)
+    with pytest.raises(ConfigurationError, match="Invalid target host"):
+        await conn.wait_for_port(80, host="bad\nhost")
+    with pytest.raises(ConfigurationError, match="Invalid target host"):
+        await conn.wait_for_port(80, host="   ")
+
+
+@pytest.mark.asyncio
+async def test_wait_for_path_rejects_redos_regex(tmp_path: Path) -> None:
+    """wait_for_path проверяет content_regex через validate_safe_regex."""
+    from uniconn.exceptions import ConfigurationError
+
+    conn = Connection.local()
+    with pytest.raises(ConfigurationError):
+        await conn.wait_for_path(tmp_path / "x", content_regex="(a+)+$", timeout=0.5, interval=0.1)
+

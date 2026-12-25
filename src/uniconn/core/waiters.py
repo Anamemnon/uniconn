@@ -5,16 +5,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import re
+import math
 import shlex
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from .._logging import get_logger
+from .._utils import ps_quote
+from ..exceptions import ConfigurationError, UniconnError
 from ..exceptions import TimeoutError as UniconnTimeoutError
-from ..exceptions import UniconnError
 from ..result import PingResult
+from ._regex_safety import validate_safe_regex
 
 _logger = get_logger("uniconn.core.waiters")
 
@@ -125,6 +127,16 @@ async def wait_for_port(
     if conn.dry_run:
         return 0.0
 
+    if not math.isfinite(interval) or interval <= 0:
+        raise ConfigurationError(f"interval must be finite and > 0 (got {interval!r})")
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ConfigurationError(f"timeout must be finite and >= 0 (got {timeout!r})")
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise ConfigurationError(f"port must be an integer in range 1..65535 (got {port!r})")
+    port_num = port
+    if not 1 <= port_num <= 65535:
+        raise ConfigurationError(f"port must be in range 1..65535 (got {port_num!r})")
+
     start = time.monotonic()
     deadline = start + timeout
     if delay > 0:
@@ -137,12 +149,14 @@ async def wait_for_port(
     else:
         target_host = "127.0.0.1"
 
-    port_num = int(port)
+    if not target_host.strip() or any(ch in target_host for ch in ("\x00", "\n", "\r")):
+        raise ConfigurationError(f"Invalid target host: {target_host!r}")
 
     while True:
         is_open = False
+        remaining = max(0.2, deadline - time.monotonic())
         if check_from == "local":
-            probe_timeout = max(0.2, min(2.0, interval))
+            probe_timeout = max(0.2, min(2.0, interval, remaining))
             try:
                 _reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(target_host, port_num),
@@ -158,7 +172,7 @@ async def wait_for_port(
             from ..services.provisioning.windows import is_windows_connection
 
             if conn.transport_name in ("winrm", "wsman") or is_windows_connection(conn):
-                ps_host = "'" + target_host.replace("'", "''") + "'"
+                ps_host = ps_quote(target_host)
                 probe_cmd = (
                     "$c = [System.Net.Sockets.TcpClient]::new(); "
                     "try { "
@@ -169,13 +183,19 @@ async def wait_for_port(
             else:
                 q_host = shlex.quote(target_host)
                 probe_cmd = (
-                    f"python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1.5); "
-                    f"sys.exit(0 if s.connect_ex(({target_host!r},{port_num}))==0 else 1)' 2>/dev/null "
+                    "python3 -c 'import socket,sys; "
+                    "socket.create_connection((sys.argv[1],int(sys.argv[2])),1.5).close()' "
+                    f"{q_host} {port_num} 2>/dev/null "
                     f"|| nc -z -w 2 {q_host} {port_num} 2>/dev/null "
                     f"|| (echo >/dev/tcp/{q_host}/{port_num}) >/dev/null 2>&1"
                 )
             try:
-                res = await conn.run(probe_cmd, raise_on_error=False, dry_run=False)
+                res = await conn.run(
+                    probe_cmd,
+                    timeout=remaining,
+                    raise_on_error=False,
+                    dry_run=False,
+                )
                 is_open = res.ok
             except (OSError, UniconnError, TimeoutError) as exc:
                 _logger.debug("wait_for_port remote probe failed on %s:%d: %s", target_host, port_num, exc)
@@ -210,6 +230,13 @@ async def wait_for_path(
     if conn.dry_run:
         return 0.0
 
+    if not math.isfinite(interval) or interval <= 0:
+        raise ConfigurationError(f"interval must be finite and > 0 (got {interval!r})")
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ConfigurationError(f"timeout must be finite and >= 0 (got {timeout!r})")
+
+    compiled_re = validate_safe_regex(content_regex) if content_regex is not None else None
+
     start = time.monotonic()
     deadline = start + timeout
     if delay > 0:
@@ -220,16 +247,17 @@ async def wait_for_path(
     path_str = str(remote_path)
     q_path = shlex.quote(path_str)
     is_win = conn.transport_name in ("winrm", "wsman") or is_windows_connection(conn)
-    ps_path = "'" + path_str.replace("'", "''") + "'"
-    compiled_re = re.compile(content_regex) if content_regex is not None else None
+    ps_path = ps_quote(path_str)
 
     while True:
         exists = False
+        remaining = max(0.2, deadline - time.monotonic())
         try:
             if sudo and not is_win:
                 chk = await conn.run(
                     f"test -e {q_path}",
                     sudo=True,
+                    timeout=remaining,
                     raise_on_error=False,
                     dry_run=False,
                 )
@@ -246,6 +274,7 @@ async def wait_for_path(
                     )
                     chk = await conn.run(
                         chk_cmd,
+                        timeout=remaining,
                         raise_on_error=False,
                         dry_run=False,
                     )
@@ -265,6 +294,7 @@ async def wait_for_path(
                     cat_res = await conn.run(
                         f"cat {q_path}",
                         sudo=True,
+                        timeout=max(0.2, deadline - time.monotonic()),
                         raise_on_error=False,
                         dry_run=False,
                     )

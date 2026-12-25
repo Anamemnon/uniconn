@@ -667,3 +667,91 @@ class TestPolicyFailClosedAndPathGuards:
                     "when": {"target_env": "prod"},
                 }
             )
+
+    @pytest.mark.asyncio
+    async def test_policy_guardrails_block_non_pipeline_apis_and_inspect_script_body(
+        self, tmp_path: Path
+    ) -> None:
+        """PolicyGuardrailMiddleware защищает open_shell, expect, files, net и тело run_script."""
+        from unittest.mock import AsyncMock
+
+        from uniconn.exceptions import CapabilityNotSupportedError
+
+        conn = Connection.local()
+        PolicyGuardrailMiddleware(
+            conn,
+            config=PolicyGuardrailConfig(enabled=True, preset="strict", default_role="readonly"),
+        ).attach()
+
+        script = tmp_path / "evil.sh"
+        script.write_text("#!/bin/sh\nrm -rf /\n", encoding="utf-8")
+        upload_spy = AsyncMock()
+        conn.transport.upload = upload_spy  # type: ignore[method-assign]
+
+        async with conn:
+            with pytest.raises(PolicyViolationError):
+                await conn.open_shell()
+            with pytest.raises(PolicyViolationError):
+                await conn.expect("rm -rf /tmp/x")
+            with pytest.raises(PolicyViolationError):
+                await conn.files.write_file(str(tmp_path / "blocked.txt"), "data")
+            with pytest.raises(PolicyViolationError):
+                await conn.run_script(script)
+            upload_spy.assert_not_awaited()
+
+        # cwd propagates into PolicyGuardrailMiddleware (AUD-006)
+        conn_cwd = Connection.local()
+        PolicyGuardrailMiddleware(
+            conn_cwd,
+            config=PolicyGuardrailConfig(enabled=True, preset="least-privilege", default_role="operator"),
+            is_production=True,
+        ).attach()
+        async with conn_cwd, conn_cwd.cd("/etc"):
+            with pytest.raises(PolicyViolationError):
+                await conn_cwd.run("rm passwd")
+
+        # dry_run blocks open_shell and prevents temp_dir creation in run_script
+        dry_conn = Connection.local(dry_run=True)
+        async with dry_conn:
+            with pytest.raises(CapabilityNotSupportedError, match="dry_run"):
+                await dry_conn.open_shell()
+        norm_conn = Connection.local(dry_run=False)
+        temp_spy = AsyncMock(wraps=norm_conn._create_temp_dir)
+        norm_conn._create_temp_dir = temp_spy  # type: ignore[method-assign]
+        async with norm_conn:
+            safe_script = tmp_path / "safe.sh"
+            safe_script.write_text("echo ok\n", encoding="utf-8")
+            res = await norm_conn.run_script(safe_script, dry_run=True)
+            assert res.ok
+            assert temp_spy.await_args.kwargs.get("dry_run") is True
+
+        # Denied file op does NOT connect first and respects evaluate_dry_run=True
+        unconn = Connection.local()
+        connect_spy = AsyncMock()
+        unconn.transport.connect = connect_spy  # type: ignore[method-assign]
+        unconn.transport._connected = False
+        PolicyGuardrailMiddleware(
+            unconn,
+            config=PolicyGuardrailConfig(
+                enabled=True, preset="strict", default_role="readonly", evaluate_dry_run=True
+            ),
+        ).attach()
+        with pytest.raises(PolicyViolationError):
+            await unconn.files.write_file(str(tmp_path / "never.txt"), "x", dry_run=True)
+        connect_spy.assert_not_awaited()
+
+        # sensitive=True run_script does not leak script body in PolicyViolationError
+        secret_script = tmp_path / "secret.sh"
+        secret_script.write_text("#!/bin/sh\n# TOP_SECRET_SCRIPT_TOKEN\nrm -rf /\n", encoding="utf-8")
+        sens_conn = Connection.local()
+        PolicyGuardrailMiddleware(
+            sens_conn,
+            config=PolicyGuardrailConfig(enabled=True, preset="strict", default_role="readonly"),
+        ).attach()
+        async with sens_conn:
+            with pytest.raises(PolicyViolationError) as exc_info:
+                await sens_conn.run_script(secret_script, sensitive=True)
+        assert "TOP_SECRET_SCRIPT_TOKEN" not in str(exc_info.value)
+        assert "TOP_SECRET_SCRIPT_TOKEN" not in (exc_info.value.command or "")
+
+

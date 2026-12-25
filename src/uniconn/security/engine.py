@@ -384,7 +384,7 @@ class PolicyGuardrailMiddleware:
             )
             risk_tier_enum = ActionRiskTier(risk_tier_val)
             eff_tool_name = "conn.run_python"
-        else:
+        elif action_type == "command_execution":
             ast = CommandASTParser.parse(
                 request.command,
                 sudo=request.sudo,
@@ -399,8 +399,21 @@ class PolicyGuardrailMiddleware:
             )
             risk_tier_enum = assessment.risk_tier
             risk_tier_val = risk_tier_enum.value
-            risk_reasons = assessment.reasons
-            eff_tool_name = "conn.run"
+            extra_reasons = tuple(request.metadata.get("risk_reasons") or ())
+            risk_reasons = tuple(dict.fromkeys([*assessment.reasons, *extra_reasons]))
+            eff_tool_name = str(request.metadata.get("tool_name") or "conn.run")
+        else:
+            target_path = request.metadata.get("target_path")
+            eff_tool_name = str(request.metadata.get("tool_name") or action_type)
+            ast = ParsedCommandAST(
+                raw_command=request.command,
+                executables=(eff_tool_name,),
+                target_paths=((str(target_path),) if target_path else ()),
+                parser_backend="uniconn-gate",
+            )
+            risk_tier_val = str(request.metadata.get("risk_tier") or ActionRiskTier.TIER_1_MUTATING.value)
+            risk_tier_enum = ActionRiskTier(risk_tier_val)
+            risk_reasons = tuple(request.metadata.get("risk_reasons") or ())
 
         req_role = str(request.metadata.get("role") or opts.get("role") or self.role)
         req_agent = str(request.metadata.get("agent_id") or opts.get("agent_id") or self.agent_id or "uniconn-agent")
@@ -428,6 +441,7 @@ class PolicyGuardrailMiddleware:
             tags=tags,
             agent_id=req_agent,
             role=req_role,
+            cwd=request.transport_kwargs.get("cwd") or (self._conn.current_cwd if self._conn is not None else None),
             is_maintenance_window=self.is_maintenance_window,
             maintenance_windows=self._config.maintenance_windows,
         )
@@ -436,14 +450,15 @@ class PolicyGuardrailMiddleware:
         request.metadata["policy_evaluation"] = eval_res
 
         if eval_res.decision == PolicyDecision.DENY:
+            shown_cmd = "***REDACTED***" if request.sensitive else request.command
             raise PolicyViolationError(
-                f"Command {request.command!r} on host {host!r} denied by security policy: "
+                f"Command {shown_cmd!r} on host {host!r} denied by security policy: "
                 f"{'; '.join(eval_res.reasons)}",
                 decision=eval_res.decision.value,
                 violations=list(eval_res.violations),
                 rule_names=list(eval_res.rule_names),
                 remediation_hint=eval_res.remediation_hint,
-                command=request.command,
+                command=shown_cmd,
                 host=host,
             )
 
@@ -470,6 +485,46 @@ class PolicyGuardrailMiddleware:
             agent_id=req_agent,
             reason_suffix=f"reasons={'; '.join(eval_res.reasons)}",
         )
+
+    async def check_operation(
+        self,
+        *,
+        action_type: str,
+        tool_name: str,
+        command: str,
+        path: str | None = None,
+        sudo: bool = False,
+        sensitive: bool = False,
+        dry_run: bool = False,
+        risk_tier: str | None = None,
+        risk_reasons: tuple[str, ...] = (),
+        approval_id: str | None = None,
+    ) -> None:
+        """Оценить non-pipeline операцию (``open_shell``, ``expect``, ``files``, ``net``, ``run_script``)."""
+        from ..core.pipeline import CommandRequest
+        from ..result import Result
+
+        synth_req = CommandRequest(
+            raw_command=command,
+            command=command,
+            exec_command=command,
+            sudo=sudo,
+            sensitive=sensitive,
+            dry_run=dry_run,
+            approval_id=approval_id,
+            metadata={
+                "action_type": action_type,
+                "tool_name": tool_name,
+                "target_path": path,
+                "risk_tier": risk_tier,
+                "risk_reasons": risk_reasons,
+            },
+        )
+
+        async def _noop_next(req: CommandRequest) -> Result:
+            return Result(exit_code=0, stdout="", stderr="", duration=0.0, command=req.command)
+
+        await self(synth_req, _noop_next)
 
 
 __all__ = [

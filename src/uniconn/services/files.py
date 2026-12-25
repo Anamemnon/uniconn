@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from ..core.pipeline import check_connection_policy_gate
 from ..exceptions import CapabilityNotSupportedError, ExecutionError, FileTransferError, TimeoutError
 from ..result import SyncResult
 from ..transports.base import FileStat as FileStat
@@ -91,6 +92,31 @@ class FileOperationsService:
             handler = _step
         return handler
 
+    async def _check_policy_gate(
+        self,
+        *,
+        action_type: str,
+        op: str,
+        remote_path: str | Path,
+        risk_tier: str,
+        sudo: bool = False,
+        dry_run: bool = False,
+        command: str | None = None,
+    ) -> str:
+        """Разрешить путь и проверить операцию через policy gate до ``dry_run`` и ``connect()``."""
+        effective_path = self._conn.context.resolve_path(remote_path)
+        await check_connection_policy_gate(
+            self._conn,
+            action_type=action_type,
+            tool_name=f"conn.files.{op}",
+            command=command or f"{op} {effective_path}",
+            path=effective_path,
+            sudo=sudo,
+            risk_tier=risk_tier,
+            dry_run=dry_run,
+        )
+        return effective_path
+
     async def _raw_upload(
         self,
         local_path: str | Path,
@@ -98,6 +124,13 @@ class FileOperationsService:
         recurse: bool = False,
         **kwargs: Any,
     ) -> None:
+        effective_path = await self._check_policy_gate(
+            action_type="file_write",
+            op="upload",
+            remote_path=remote_path,
+            risk_tier="MUTATING",
+            dry_run=self._conn.dry_run,
+        )
         if self._conn.dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping upload {str(local_path)!r} -> {str(remote_path)!r} "
@@ -106,7 +139,6 @@ class FileOperationsService:
             return
 
         await self._ensure_connected()
-        effective_path = self._conn.context.resolve_path(remote_path)
         await self._conn.transport.upload(
             str(local_path), effective_path, recurse=recurse, **kwargs
         )
@@ -150,8 +182,14 @@ class FileOperationsService:
         recurse: bool = False,
         **kwargs: Any,
     ) -> None:
+        effective_path = await self._check_policy_gate(
+            action_type="file_read",
+            op="download",
+            remote_path=remote_path,
+            risk_tier="SAFE",
+            dry_run=self._conn.dry_run,
+        )
         await self._ensure_connected()
-        effective_path = self._conn.context.resolve_path(remote_path)
         await self._conn.transport.download(
             effective_path, str(local_path), recurse=recurse, **kwargs
         )
@@ -368,8 +406,14 @@ class FileOperationsService:
         remote_path: str | Path,
         encoding: str | None = "utf-8",
     ) -> str | bytes:
+        effective_path = await self._check_policy_gate(
+            action_type="file_read",
+            op="read_file",
+            remote_path=remote_path,
+            risk_tier="SAFE",
+            dry_run=self._conn.dry_run,
+        )
         await self._ensure_connected()
-        effective_path = self._conn.context.resolve_path(remote_path)
         raw = await self._conn.transport.read_file(effective_path)
         if encoding is None:
             return raw
@@ -439,6 +483,14 @@ class FileOperationsService:
         dry_run: bool | None = None,
     ) -> None:
         effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        effective_path = await self._check_policy_gate(
+            action_type="file_write",
+            op="write_file",
+            remote_path=remote_path,
+            risk_tier="MUTATING",
+            sudo=sudo,
+            dry_run=effective_dry_run,
+        )
         if effective_dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping write_file to {str(remote_path)!r} on {self._conn.config.uri_safe}"
@@ -446,7 +498,6 @@ class FileOperationsService:
             return
 
         await self._ensure_connected("write_file")
-        effective_path = self._conn.context.resolve_path(remote_path)
         data = content.encode(encoding) if isinstance(content, str) else bytes(content)
 
         from .provisioning.windows import is_windows_connection
@@ -645,6 +696,13 @@ class FileOperationsService:
     ) -> None:
         """Создать директорию на хосте."""
         effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        effective_path = await self._check_policy_gate(
+            action_type="file_write",
+            op="mkdir",
+            remote_path=remote_path,
+            risk_tier="MUTATING",
+            dry_run=effective_dry_run,
+        )
         if effective_dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping mkdir {str(remote_path)!r} on {self._conn.config.uri_safe}"
@@ -652,7 +710,6 @@ class FileOperationsService:
             return
 
         await self._ensure_connected()
-        effective_path = self._conn.context.resolve_path(remote_path)
         await self._conn.transport.mkdir(
             effective_path,
             parents=parents,
@@ -669,6 +726,15 @@ class FileOperationsService:
     ) -> None:
         """Изменить права доступа к файлу на удалённом хосте."""
         effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        effective_path = self._conn.context.resolve_path(remote_path)
+        await self._check_policy_gate(
+            action_type="file_write",
+            op="chmod",
+            remote_path=remote_path,
+            risk_tier="MUTATING",
+            dry_run=effective_dry_run,
+            command=f"chmod {oct(mode)} {effective_path}",
+        )
         if effective_dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping chmod {oct(mode)} {str(remote_path)!r} "
@@ -677,7 +743,6 @@ class FileOperationsService:
             return
 
         await self._ensure_connected()
-        effective_path = self._conn.context.resolve_path(remote_path)
         await self._conn.transport.chmod(effective_path, mode)
 
     async def stat(self, remote_path: str | Path) -> RemoteStatResult:
@@ -701,6 +766,13 @@ class FileOperationsService:
     ) -> None:
         """Удалить файл на хосте."""
         effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        effective_path = await self._check_policy_gate(
+            action_type="file_delete",
+            op="remove_file",
+            remote_path=remote_path,
+            risk_tier="MUTATING",
+            dry_run=effective_dry_run,
+        )
         if effective_dry_run:
             self._conn.logger.info(
                 f"[DRY-RUN] Skipping remove_file {str(remote_path)!r} on {self._conn.config.uri_safe}"
@@ -708,7 +780,6 @@ class FileOperationsService:
             return
 
         await self._ensure_connected()
-        effective_path = self._conn.context.resolve_path(remote_path)
         await self._conn.transport.remove_file(effective_path)
 
     async def write_template(

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shlex
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -11,6 +12,14 @@ from typing import TYPE_CHECKING
 from pydantic import SecretStr
 
 from ..result import Result
+from .pipeline import check_connection_policy_gate, has_connection_policy_gate
+
+_MAX_SCRIPT_INSPECT_BYTES = 1024 * 1024  # 1 MiB
+
+
+def _read_script_for_policy(path: Path) -> str:
+    with path.open("rb") as fh:
+        return fh.read(_MAX_SCRIPT_INSPECT_BYTES).decode("utf-8", errors="replace")
 
 if TYPE_CHECKING:
     from .connection import Connection
@@ -38,7 +47,18 @@ async def run_script(
 
     effective_dry_run = conn.dry_run if dry_run is None else dry_run
     is_winrm = conn.transport_name in ("winrm", "wsman")
-    async with conn.temp_dir() as remote_dir:
+    if has_connection_policy_gate(conn):
+        script_text = await asyncio.to_thread(_read_script_for_policy, script_path)
+        await check_connection_policy_gate(
+            conn,
+            action_type="command_execution",
+            tool_name="conn.run_script",
+            command=script_text,
+            sudo=sudo,
+            sensitive=sensitive,
+            dry_run=effective_dry_run,
+        )
+    async with conn.temp_dir(dry_run=effective_dry_run) as remote_dir:
         if conn.transport_name == "local" and not effective_dry_run:
             remote_script = str(Path(remote_dir) / script_path.name)
         elif is_winrm and ("\\" in remote_dir or ":" in remote_dir):

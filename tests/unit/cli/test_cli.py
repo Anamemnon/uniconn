@@ -403,4 +403,30 @@ def test_cli_sync_passes_archive_option(tmp_path: Path) -> None:
     assert real_pool.files.sync_dir.await_args.kwargs["archive"] == "rar"
 
 
+def test_cli_shell_masks_uri_password_and_escapes_markup() -> None:
+    """uniconn shell не печатает plaintext-пароль из URI в stdout и экранирует Rich markup."""
+    from unittest.mock import MagicMock
+
+    from uniconn import cli
+    from uniconn.cli import CliRunner
+
+    fake_session = AsyncMock()
+    fake_session.__aenter__ = AsyncMock(return_value=fake_session)
+    fake_session.__aexit__ = AsyncMock(return_value=None)
+
+    fake_conn = MagicMock()
+    fake_conn.__aenter__ = AsyncMock(return_value=fake_conn)
+    fake_conn.__aexit__ = AsyncMock(return_value=None)
+    fake_conn.open_shell = AsyncMock(return_value=fake_session)
+
+    app = cli.create_cli_app()
+    runner = CliRunner()
+    with (
+        patch("uniconn.cli.Connection.from_uri", return_value=fake_conn),
+        patch("rich.console.Console.input", return_value="exit"),
+    ):
+        res = runner.invoke(app, ["shell", "ssh://admin:SUPER_SECRET_PW@[::1]:2222"])
+    assert res.exit_code == 0, res.output
+    assert "SUPER_SECRET_PW" not in res.output
+    assert "***REDACTED***" in res.output
 

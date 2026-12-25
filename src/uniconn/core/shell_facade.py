@@ -10,9 +10,10 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from pydantic import SecretStr
 
+from ..exceptions import CapabilityNotSupportedError
 from ..result import Result, SyncResult
 from ..shell.session import ShellSession
-from .pipeline import format_command
+from .pipeline import check_connection_policy_gate, format_command
 
 if TYPE_CHECKING:
     from .connection import Connection
@@ -154,10 +155,23 @@ async def raw_open_shell(
     **kwargs: Any,
 ) -> ShellSession:
     """Низкоуровневое открытие интерактивной сессии ``ShellSession`` на транспорте."""
+    if conn.dry_run:
+        raise CapabilityNotSupportedError(
+            "Interactive shell cannot be opened in dry_run mode",
+            host=conn.config.host,
+        )
+    shell_type = str(kwargs.pop("shell_type", conn.config.options.get("shell_type", "posix"))).strip().lower()
+    await check_connection_policy_gate(
+        conn,
+        action_type="command_execution",
+        tool_name="conn.open_shell",
+        command=f"open_shell:{shell_type}",
+        risk_tier="DESTRUCTIVE",
+        risk_reasons=("Interactive shell allows arbitrary uninspected commands",),
+    )
     if not conn.transport.is_connected:
         await conn.transport.connect()
 
-    shell_type = str(kwargs.pop("shell_type", conn.config.options.get("shell_type", "posix"))).strip().lower()
     proc = await conn.transport.open_shell(
         term_type=term_type,
         term_size=term_size,
@@ -229,6 +243,7 @@ async def expect_command(
     *,
     parse: Any = None,
     eager_parse: bool = False,
+    dry_run: bool | None = None,
     **kwargs: Any,
 ) -> Result:
     """Выполнить интерактивную команду с декларативным сопоставлением regex-паттернов."""
@@ -239,9 +254,18 @@ async def expect_command(
         and cmd_str.startswith("python3 ")
     ):
         cmd_str = f'"{sys.executable}" {cmd_str[len("python3 "):]}'
-    if conn.dry_run:
+    effective_dry_run = conn.dry_run if dry_run is None else dry_run
+    await check_connection_policy_gate(
+        conn,
+        action_type="command_execution",
+        tool_name="conn.expect",
+        command=cmd_str,
+        dry_run=effective_dry_run,
+    )
+    if effective_dry_run:
+        display_cmd = "***REDACTED***" if sensitive else cmd_str
         conn.logger.info(
-            f"[DRY-RUN] Skipping expect {cmd_str!r} on {conn.config.uri_safe}"
+            f"[DRY-RUN] Skipping expect {display_cmd!r} on {conn.config.uri_safe}"
         )
         return Result(
             exit_code=0,

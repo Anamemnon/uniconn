@@ -27,7 +27,7 @@ from ...exceptions import (
 from ...exceptions import (
     TimeoutError as UniconnTimeoutError,
 )
-from .gnmi_proto import pack_grpc_frame
+from .gnmi_proto import MAX_GRPC_FRAME_BYTES, pack_grpc_frame, validate_grpc_frame_header
 
 _logger = get_logger("uniconn.transports.network._h2_grpc")
 
@@ -77,9 +77,10 @@ def _headers_to_dict(raw_headers: Iterable[tuple[Any, Any]] | None) -> dict[str,
 class _GrpcFrameBuffer:
     """Инкрементальный O(1) буфер 5-байтовых gRPC Length-Prefixed кадров."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_message_bytes: int = MAX_GRPC_FRAME_BYTES) -> None:
         self._buf = bytearray()
         self._ready: deque[bytes] = deque()
+        self._max_message_bytes = max_message_bytes
 
     def feed(self, chunk: bytes) -> None:
         """Добавить сырой кусок HTTP/2 DATA и извлечь завершённые gRPC-кадры."""
@@ -88,18 +89,15 @@ class _GrpcFrameBuffer:
         self._buf.extend(chunk)
         while len(self._buf) >= 5:
             compressed, msg_len = struct.unpack(">BI", self._buf[:5])
-            if compressed not in (0, 1):
-                raise ExecutionError(
-                    f"Invalid gRPC compression flag: {compressed}",
-                    command="gnmi.grpc",
-                    exit_code=1,
+            try:
+                validate_grpc_frame_header(
+                    compressed,
+                    msg_len,
+                    max_message_bytes=self._max_message_bytes,
                 )
-            if compressed == 1:
-                raise ExecutionError(
-                    "Compressed gRPC frames are not supported (expected grpc-encoding=identity)",
-                    command="gnmi.grpc",
-                    exit_code=12,
-                )
+            except ExecutionError:
+                self._buf.clear()
+                raise
             if len(self._buf) < 5 + msg_len:
                 break
             payload = bytes(self._buf[5 : 5 + msg_len])
@@ -768,9 +766,9 @@ class AsyncGrpcHttp2Client:
                         await _flush_h2(self._h2, self._writer)
 
                 if self._writer is not None:
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(Exception, TimeoutError):
                         self._writer.close()
-                        await self._writer.wait_closed()
+                        await asyncio.wait_for(self._writer.wait_closed(), timeout=2.0)
         finally:
             if self._writer is not None:
                 with contextlib.suppress(Exception):
@@ -999,9 +997,9 @@ class _GrpcServerSession:
                             timeout=1.0,
                         )
                 async with self._write_lock:
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(Exception, TimeoutError):
                         self._writer.close()
-                        await self._writer.wait_closed()
+                        await asyncio.wait_for(self._writer.wait_closed(), timeout=2.0)
             finally:
                 with contextlib.suppress(Exception):
                     self._writer.close()

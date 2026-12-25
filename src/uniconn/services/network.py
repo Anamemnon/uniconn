@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from .._logging import get_logger
+from ..core.pipeline import check_connection_policy_gate
 from ..exceptions import CapabilityNotSupportedError, CassetteMissError, UniconnError
 from ..result import NetResult, TelemetrySample
 from ..transports.network.base import StructuredNetworkTransport
@@ -65,6 +66,14 @@ class NetworkOperationsService:
         datastore: str | None = None,
     ) -> NetResult:
         """Выполнить сетевую операцию с поддержкой режима ``dry_run`` и записи/воспроизведения кассет."""
+        await check_connection_policy_gate(
+            self._conn,
+            action_type="network_operation",
+            tool_name=f"conn.net.{op_key}",
+            command=f"net:{op_key}",
+            risk_tier="MUTATING" if is_mutation else "SAFE",
+            dry_run=self._conn.dry_run,
+        )
         if is_mutation and self._conn.dry_run:
             return NetResult(
                 ok=True,
@@ -287,6 +296,7 @@ class NetworkOperationsService:
         return await self._exec_via_cassette_or_transport(
             f"lock:{datastore}",
             lambda tr: tr.net_lock(datastore, timeout=timeout),
+            is_mutation=True,
             datastore=datastore,
         )
 
@@ -300,6 +310,7 @@ class NetworkOperationsService:
         return await self._exec_via_cassette_or_transport(
             f"unlock:{datastore}",
             lambda tr: tr.net_unlock(datastore, timeout=timeout),
+            is_mutation=True,
             datastore=datastore,
         )
 
@@ -325,6 +336,7 @@ class NetworkOperationsService:
         return await self._exec_via_cassette_or_transport(
             f"rpc:{path}",
             lambda tr: tr.net_rpc(payload, path=path, timeout=timeout),
+            is_mutation=True,
         )
 
     async def subscribe(

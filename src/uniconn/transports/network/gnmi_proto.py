@@ -213,6 +213,40 @@ def iter_proto_fields(buf: bytes) -> Iterator[tuple[int, int, int | bytes]]:
             )
 
 
+MAX_GRPC_FRAME_BYTES = 32 * 1024 * 1024  # 32 MiB default cap
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r}")
+
+
+def validate_grpc_frame_header(
+    compressed: int,
+    msg_len: int,
+    *,
+    max_message_bytes: int = MAX_GRPC_FRAME_BYTES,
+) -> None:
+    """Провалидировать 5-байтовый заголовок gRPC-кадра (флаг сжатия и лимит размера)."""
+    if compressed not in (0, 1):
+        raise ExecutionError(
+            f"Invalid gRPC compression flag: {compressed}",
+            command="gnmi.grpc",
+            exit_code=1,
+        )
+    if compressed == 1:
+        raise ExecutionError(
+            "Compressed gRPC frames are not supported (expected grpc-encoding=identity)",
+            command="gnmi.grpc",
+            exit_code=12,
+        )
+    if msg_len > max_message_bytes:
+        raise ExecutionError(
+            f"gRPC frame size {msg_len} exceeds maximum allowed {max_message_bytes} bytes",
+            command="gnmi.grpc",
+            exit_code=8,
+        )
+
+
 def pack_grpc_frame(payload: bytes, *, compressed: bool = False) -> bytes:
     """Упаковать бинарное сообщение Protobuf в 5-байтовый gRPC Length-Prefixed Frame."""
     flag = 1 if compressed else 0
@@ -223,6 +257,7 @@ async def read_grpc_frame(
     reader: asyncio.StreamReader,
     *,
     timeout: float | None = 30.0,
+    max_message_bytes: int = MAX_GRPC_FRAME_BYTES,
 ) -> bytes:
     """Прочитать один 5-байтовый gRPC Length-Prefixed Frame из ``StreamReader``."""
 
@@ -231,7 +266,8 @@ async def read_grpc_frame(
             header = await reader.readexactly(5)
         except asyncio.IncompleteReadError as exc:
             raise UniconnConnectionError("gNMI stream closed by remote peer") from exc
-        _compressed, msg_len = struct.unpack(">BI", header)
+        compressed, msg_len = struct.unpack(">BI", header)
+        validate_grpc_frame_header(compressed, msg_len, max_message_bytes=max_message_bytes)
         if msg_len == 0:
             return b""
         try:
@@ -318,12 +354,18 @@ class GnmiWireCodec:
         if isinstance(value, bytes) and enc == "bytes":
             return encode_bytes_field(5, value)
         if enc in ("json_ietf", "json") or isinstance(value, Mapping | list):
-            json_bytes = (
-                value.encode("utf-8")
-                if isinstance(value, str)
-                else (value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode("utf-8"))
-            )
-            field_no = 10 if enc == "json_ietf" else 11
+            if isinstance(value, bytes):
+                json_bytes = value
+            elif isinstance(value, str):
+                try:
+                    json.loads(value, parse_constant=_reject_json_constant)
+                    json_bytes = value.encode("utf-8")
+                except ValueError:
+                    json_bytes = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            else:
+                json_bytes = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            # gnmi.proto TypedValue: json_val = 10, json_ietf_val = 11
+            field_no = 11 if enc == "json_ietf" else 10
             return encode_bytes_field(field_no, json_bytes)
         if isinstance(value, bool):
             return encode_varint_field(4, 1 if value else 0)
@@ -547,14 +589,14 @@ class GnmiWireCodec:
         *,
         timestamp: int = 0,
     ) -> bytes:
-        """Закодировать ``SetResponse`` (response=2, timestamp=3)."""
+        """Закодировать ``SetResponse`` (response=2, timestamp=4 по ``gnmi.proto``)."""
         op_map = {"delete": 1, "replace": 2, "update": 3}
         out = bytearray()
         for path, op in results:
             ur = encode_bytes_field(2, cls.encode_path(path)) + encode_varint_field(3, op_map.get(op, 3))
             out.extend(encode_bytes_field(2, ur))
         if timestamp:
-            out.extend(encode_varint_field(3, timestamp))
+            out.extend(encode_varint_field(4, timestamp))
         return bytes(out)
 
     @classmethod
@@ -573,7 +615,7 @@ class GnmiWireCodec:
                     elif uf == 3 and isinstance(uval, int):
                         op_str = op_names.get(uval, "UPDATE")
                 responses.append({"path": p_str, "op": op_str})
-            elif fnum == 3 and isinstance(val, int):
+            elif fnum == 4 and isinstance(val, int):
                 timestamp = val
         return {"responses": responses, "timestamp": timestamp}
 
@@ -611,7 +653,8 @@ class GnmiWireCodec:
         list_mode_enum = SUB_LIST_MODE_TO_ENUM.get(list_mode.lower(), 0)
         sub_list.extend(encode_varint_field(5, list_mode_enum))
         enc_enum = ENCODING_NAME_TO_ENUM.get(encoding.lower(), 4)
-        sub_list.extend(encode_varint_field(6, enc_enum))
+        # gnmi.proto SubscriptionList: allow_aggregation = 6, encoding = 8
+        sub_list.extend(encode_varint_field(8, enc_enum))
 
         return encode_bytes_field(1, bytes(sub_list))
 
@@ -639,7 +682,7 @@ class GnmiWireCodec:
                                 sample_interval_ns = item_v
                     elif sf == 5 and isinstance(sval, int):
                         list_mode = rev_list_mode.get(sval, "stream")
-                    elif sf == 6 and isinstance(sval, int):
+                    elif sf == 8 and isinstance(sval, int):
                         encoding = ENCODING_ENUM_TO_NAME.get(sval, "json_ietf")
 
         return {

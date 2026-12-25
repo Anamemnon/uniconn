@@ -347,6 +347,51 @@ class CommandPipeline:
             yield line
 
 
+def has_connection_policy_gate(conn: Connection) -> bool:
+    """Проверить, подключён ли к ``Connection`` хотя бы один policy-gate middleware."""
+    pipeline = getattr(conn, "_pipeline", None)
+    if pipeline is None:
+        return False
+    return any(callable(getattr(mw, "check_operation", None)) for mw in pipeline.middlewares)
+
+
+async def check_connection_policy_gate(
+    conn: Connection,
+    *,
+    action_type: str,
+    tool_name: str,
+    command: str,
+    path: str | None = None,
+    sudo: bool = False,
+    sensitive: bool = False,
+    dry_run: bool = False,
+    risk_tier: str | None = None,
+    risk_reasons: tuple[str, ...] = (),
+    approval_id: str | None = None,
+) -> None:
+    """Проверить non-pipeline операцию через все подключённые ``PolicyGuardrailMiddleware``."""
+    pipeline = getattr(conn, "_pipeline", None)
+    if pipeline is None:
+        return
+    for mw in pipeline.middlewares:
+        checker = getattr(mw, "check_operation", None)
+        if callable(checker):
+            res = checker(
+                action_type=action_type,
+                tool_name=tool_name,
+                command=command,
+                path=path,
+                sudo=sudo,
+                sensitive=sensitive,
+                dry_run=dry_run,
+                risk_tier=risk_tier,
+                risk_reasons=risk_reasons,
+                approval_id=approval_id,
+            )
+            if inspect.isawaitable(res):
+                await res
+
+
 __all__ = [
     "AfterRunHook",
     "AutoDiagnosticMiddleware",
@@ -367,6 +412,8 @@ __all__ = [
     "RateLimitMiddleware",
     "RetryMiddleware",
     "SudoMiddleware",
+    "check_connection_policy_gate",
     "format_command",
+    "has_connection_policy_gate",
     "prepare_sudo_command",
 ]

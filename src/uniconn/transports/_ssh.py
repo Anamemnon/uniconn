@@ -265,7 +265,7 @@ class SSHTransport(BaseTransport):
                     username=connect_kwargs.get("username"),
                 )
                 self._active_proxy_command = expanded_cmd
-                connect_kwargs["tunnel"] = await self._start_proxy_command(expanded_cmd)
+                connect_kwargs["proxy_command"] = expanded_cmd
 
             self._conn = await asyncssh.connect(**connect_kwargs)
             self._connected = True

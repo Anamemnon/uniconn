@@ -8,7 +8,7 @@ import shlex
 import sys
 from typing import Annotated, Any
 
-from .._logging import get_logger
+from .._logging import get_logger, mask_uri_secrets
 from ..plugins._loader import TransportLoader
 from .renderers import (
     CLIOutputRenderer,
@@ -439,7 +439,10 @@ def register_exec_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
         """Interactive stateful PTY shell for remote host."""
 
         async def _interactive() -> None:
-            console.print(f"[dim]Connecting to {uri}...[/dim]\n")
+            from rich.markup import escape as rich_escape
+
+            safe_uri = rich_escape(mask_uri_secrets(uri))
+            console.print(f"[dim]Connecting to {safe_uri}...[/dim]\n")
             try:
                 async with (
                     cli_pkg.Connection.from_uri(uri) as conn,
