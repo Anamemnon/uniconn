@@ -10,6 +10,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from ..._logging import get_logger
 from ...config.models import ConnectionConfig
@@ -176,7 +177,7 @@ class RestconfClient(BaseAsyncHttpClient):
     def _resolve_url(self, url_path: str) -> str:
         return (
             url_path
-            if url_path.startswith(("http://", "https://"))
+            if url_path.lower().startswith(("http://", "https://"))
             else f"{self.base_url}/{url_path.lstrip('/')}"
         )
 
@@ -325,6 +326,7 @@ class RestconfClient(BaseAsyncHttpClient):
                 params=dict(params) if params else None,
                 headers=req_headers,
                 timeout=eff_timeout,
+                allow_redirects=False,
                 stream=True,
             )
         except timeout_errors as exc:
@@ -621,6 +623,21 @@ class RestconfTransport(BaseTransport):
 
     # ─── Реализация StructuredNetworkTransport ──────────────────────
 
+    async def _apply_candidate_param(
+        self,
+        datastore: str | None,
+        params: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        if datastore == "candidate":
+            if not await self._supports_operation("commit", timeout=timeout):
+                raise CapabilityNotSupportedError(
+                    "RESTCONF target does not advertise candidate datastore / commit support",
+                    host=self.config.host,
+                )
+            params["datastore"] = "candidate"
+
     async def net_get(
         self,
         path: str = "",
@@ -635,8 +652,7 @@ class RestconfTransport(BaseTransport):
         params: dict[str, Any] = {}
         if depth is not None:
             params["depth"] = depth
-        if datastore == "candidate" and await self._supports_operation("commit", timeout=timeout):
-            params["datastore"] = "candidate"
+        await self._apply_candidate_param(datastore, params, timeout=timeout)
         start_ts = time.perf_counter()
         status, text, raw = await self._client.raw_request(
             "GET",
@@ -664,8 +680,7 @@ class RestconfTransport(BaseTransport):
         """Получить только конфигурационные узлы (``content=config``) через RESTCONF ``GET``."""
         _ = filter_type
         params: dict[str, Any] = {"content": "config"}
-        if datastore == "candidate" and await self._supports_operation("commit", timeout=timeout):
-            params["datastore"] = "candidate"
+        await self._apply_candidate_param(datastore, params, timeout=timeout)
         start_ts = time.perf_counter()
         status, text, raw = await self._client.raw_request(
             "GET",
@@ -697,8 +712,7 @@ class RestconfTransport(BaseTransport):
         """Применить изменения конфигурации через HTTP ``PATCH`` / ``PUT`` / ``POST`` / ``DELETE``."""
         _ = (default_operation, test_option, error_option)
         params: dict[str, Any] = {}
-        if datastore == "candidate" and await self._supports_operation("commit", timeout=timeout):
-            params["datastore"] = "candidate"
+        await self._apply_candidate_param(datastore, params, timeout=timeout)
 
         if isinstance(config, Sequence) and not isinstance(config, str | bytes):
             return await self.yang_patch(
@@ -762,20 +776,29 @@ class RestconfTransport(BaseTransport):
             }
         }
         eff_params = dict(params or {})
-        eff_datastore = datastore or str(eff_params.get("datastore") or "running")
-        if (
-            datastore == "candidate"
-            and "datastore" not in eff_params
-            and await self._supports_operation("commit", timeout=timeout)
-        ):
-            eff_params["datastore"] = "candidate"
+        eff_datastore = str(eff_params.get("datastore") or datastore or "running")
+        if eff_datastore == "candidate" and "datastore" not in eff_params:
+            await self._apply_candidate_param(eff_datastore, eff_params, timeout=timeout)
 
         headers = self._client._default_headers(is_patch=True)
+        if self._client.fmt == "xml":
+            inner_patch: dict[str, Any] = {
+                "patch-id": patch_id,
+                **({"comment": comment} if comment else {}),
+                "edit": list(edits),
+            }
+            patch_bytes = data_to_xml(
+                inner_patch,
+                root_tag="yang-patch",
+                default_ns="urn:ietf:params:xml:ns:yang:ietf-yang-patch",
+            ).encode("utf-8")
+        else:
+            patch_bytes = json.dumps(patch_body, ensure_ascii=False).encode("utf-8")
         start_ts = time.perf_counter()
         status, text, raw = await self._client.raw_request(
             "PATCH",
             self._data_path(path),
-            data=json.dumps(patch_body, ensure_ascii=False).encode("utf-8"),
+            data=patch_bytes,
             params=eff_params or None,
             headers=headers,
             timeout=timeout,
@@ -944,6 +967,46 @@ class RestconfTransport(BaseTransport):
             duration=time.perf_counter() - start_ts,
         )
 
+    def _validate_same_origin_sse_url(self, candidate: str) -> str:
+        """Разрешить только относительные пути или URL того же origin, что и ``base_url``."""
+        raw = str(candidate).strip()
+        if (
+            not raw
+            or any(ord(ch) < 32 for ch in raw)
+            or raw.startswith(("//", "\\", "/\\"))
+        ):
+            raise ExecutionError(
+                f"Blocked unsafe RESTCONF SSE URL: {raw!r}",
+                host=self.config.host,
+            )
+        if raw.startswith("/"):
+            return raw
+        parsed_cand = urlsplit(raw)
+        if not parsed_cand.scheme and not parsed_cand.netloc:
+            return raw
+        if parsed_cand.username is not None or parsed_cand.password is not None:
+            raise ExecutionError(
+                f"Blocked RESTCONF SSE URL with userinfo: {raw!r}",
+                host=self.config.host,
+            )
+        parsed_base = urlsplit(self._client.base_url)
+        default_ports = {"http": 80, "https": 443}
+        cand_scheme = parsed_cand.scheme.lower()
+        base_scheme = parsed_base.scheme.lower()
+        cand_port = parsed_cand.port or default_ports.get(cand_scheme)
+        base_port = parsed_base.port or default_ports.get(base_scheme)
+        if (
+            cand_scheme != base_scheme
+            or (parsed_cand.hostname or "").lower() != (parsed_base.hostname or "").lower()
+            or cand_port != base_port
+        ):
+            raise ExecutionError(
+                f"Blocked cross-origin RESTCONF SSE URL: {raw!r} "
+                f"(expected origin {base_scheme}://{parsed_base.hostname}:{base_port})",
+                host=self.config.host,
+            )
+        return raw
+
     async def _discover_sse_stream_url(
         self,
         *,
@@ -951,7 +1014,7 @@ class RestconfTransport(BaseTransport):
     ) -> str:
         explicit_url = self.config.options.get("stream_url")
         if explicit_url:
-            return str(explicit_url)
+            return self._validate_same_origin_sse_url(str(explicit_url))
 
         root = self._client.root.rstrip("/")
         status, text, raw = await self._client.raw_request(
@@ -985,7 +1048,7 @@ class RestconfTransport(BaseTransport):
                         if isinstance(access_list, list):
                             for acc in access_list:
                                 if isinstance(acc, Mapping) and acc.get("location"):
-                                    return str(acc["location"])
+                                    return self._validate_same_origin_sse_url(str(acc["location"]))
         return f"{root}/streams/NETCONF"
 
     def _parse_sse_notification(

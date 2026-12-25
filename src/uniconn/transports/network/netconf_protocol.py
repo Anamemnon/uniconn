@@ -251,9 +251,14 @@ class NetconfVendorAdapter:
         if not cleaned or cleaned == "/":
             return ""
         if cleaned.startswith("<"):
+            from .base import safe_parse_xml
+
             if cleaned.startswith("<filter"):
+                safe_parse_xml(cleaned)
                 return cleaned
-            return f'<filter type="subtree">{cleaned}</filter>'
+            wrapped = f'<filter type="subtree">{cleaned}</filter>'
+            safe_parse_xml(wrapped)
+            return wrapped
         if filter_type == "xpath" and supports_xpath:
             escaped_select = saxutils.escape(cleaned, {'"': "&quot;"})
             return f'<filter type="xpath" select="{escaped_select}"/>'

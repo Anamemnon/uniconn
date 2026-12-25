@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
+import os
 import re
+import stat
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -230,7 +234,23 @@ class Cassette(BaseModel):
                 sort_keys=False,
                 default_flow_style=False,
             )
-        file_path.write_text(text, encoding="utf-8")
+        existing_mode = stat.S_IMODE(file_path.stat().st_mode) if file_path.exists() else None
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(file_path.parent),
+            prefix=f".{file_path.name[:40]}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            if existing_mode is not None:
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_name, existing_mode)
+            os.replace(tmp_name, file_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
 
     @property
     def total_interactions(self) -> int:

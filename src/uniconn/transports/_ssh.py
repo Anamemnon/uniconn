@@ -317,7 +317,7 @@ class SSHTransport(BaseTransport):
                 self._conn = None
                 with contextlib.suppress(Exception):
                     conn.close()
-                    await conn.wait_closed()
+                    await asyncio.wait_for(conn.wait_closed(), timeout=2.0)
         finally:
             self._close_shell_procs_sync()
             if self._conn is not None:

@@ -6,13 +6,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, Literal, cast
+from xml.sax import saxutils
 
 import asyncssh
 
+from ..._utils import parse_bool
 from ...config.models import ConnectionConfig
 from ...core.resilience import LoopBoundResource
 from ...exceptions import (
@@ -63,6 +66,8 @@ class NetconfTransport(BaseTransport):
         self._session_id: str | None = None
         self._vendor: str = "ietf"
         self._default_datastore: str = str(config.options.get("datastore") or "candidate")
+        self._desynced = False
+        self._subscription_active = False
 
     @property
     def _rpc_lock(self) -> asyncio.Lock:
@@ -191,7 +196,7 @@ class NetconfTransport(BaseTransport):
             )
 
             # 3. Проверка strict_capabilities
-            if bool(opts.get("strict_capabilities", False)):
+            if parse_bool(opts.get("strict_capabilities"), default=False):
                 required_caps = opts.get("required_capabilities") or [BASE_10_CAP]
                 if isinstance(required_caps, str):
                     required_caps = [c.strip() for c in required_caps.split(",") if c.strip()]
@@ -261,7 +266,7 @@ class NetconfTransport(BaseTransport):
                 self._ssh_conn = None
                 with contextlib.suppress(Exception):
                     ssh_conn.close()
-                    await ssh_conn.wait_closed()
+                    await asyncio.wait_for(ssh_conn.wait_closed(), timeout=2.0)
         finally:
             if self._ssh_conn is not None:
                 with contextlib.suppress(Exception):
@@ -269,6 +274,8 @@ class NetconfTransport(BaseTransport):
                 self._ssh_conn = None
             self._process = None
             self._connected = False
+            self._desynced = False
+            self._subscription_active = False
 
     async def disconnect(self) -> None:
         """Корректно закрыть сессию NETCONF (``<close-session/>``) и SSH-канал."""
@@ -316,13 +323,27 @@ class NetconfTransport(BaseTransport):
         )
         start_ts = time.perf_counter()
         async with self._rpc_lock:
+            if self._subscription_active:
+                raise ExecutionError(
+                    "Cannot send NETCONF RPC while a notification subscription is active on this session",
+                    command=operation,
+                    host=self.config.host,
+                )
+            if self._desynced:
+                raise UniconnConnectionError(
+                    "NETCONF session is desynchronized after a previous timeout; reconnect required",
+                    command=operation,
+                    host=self.config.host,
+                )
             if self._process is None:
                 raise UniconnConnectionError(
                     "NETCONF SSH subsystem process is not connected",
                     host=self.config.host,
                 )
+            wrote_frame = False
             try:
                 self._process.stdin.write(encoded_frame)
+                wrote_frame = True
                 if hasattr(self._process.stdin, "drain"):
                     res_drain = self._process.stdin.drain()
                     if asyncio.iscoroutine(res_drain):
@@ -334,20 +355,33 @@ class NetconfTransport(BaseTransport):
                     timeout=eff_timeout,
                 )
             except TimeoutError as exc:
+                if wrote_frame:
+                    self._desynced = True
                 raise UniconnTimeoutError(
                     f"NETCONF RPC {operation!r} timed out after {eff_timeout}s",
                     command=operation,
                     host=self.config.host,
                 ) from exc
+            except BaseException:
+                if wrote_frame:
+                    self._desynced = True
+                raise
 
-        duration = time.perf_counter() - start_ts
-        ok, data, text, errors, reply_msg_id = parse_rpc_reply(
-            reply_bytes,
-            operation=operation,
-            datastore=datastore,
-            duration=duration,
-            host=self.config.host,
-        )
+            duration = time.perf_counter() - start_ts
+            ok, data, text, errors, reply_msg_id = parse_rpc_reply(
+                reply_bytes,
+                operation=operation,
+                datastore=datastore,
+                duration=duration,
+                host=self.config.host,
+            )
+            if reply_msg_id and reply_msg_id != msg_id:
+                self._desynced = True
+                raise UniconnConnectionError(
+                    f"NETCONF message-id mismatch: expected {msg_id!r}, got {reply_msg_id!r}",
+                    command=operation,
+                    host=self.config.host,
+                )
         return NetResult(
             ok=ok,
             data=data,
@@ -388,6 +422,12 @@ class NetconfTransport(BaseTransport):
             timeout=timeout,
         )
 
+    @staticmethod
+    def _validate_xml_tag(name: str, *, label: str = "datastore") -> str:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", name):
+            raise ValueError(f"Invalid NETCONF {label} name: {name!r}")
+        return name
+
     async def net_get_config(
         self,
         datastore: str | None = None,
@@ -397,7 +437,7 @@ class NetconfTransport(BaseTransport):
         timeout: float | None = None,
     ) -> NetResult:
         """Выполнить NETCONF ``<get-config>`` из указанного хранилища."""
-        target_ds = datastore or self._default_datastore
+        target_ds = self._validate_xml_tag(datastore or self._default_datastore)
         filter_xml = NetconfVendorAdapter.build_filter_xml(
             path,
             filter_type=filter_type,
@@ -457,9 +497,10 @@ class NetconfTransport(BaseTransport):
 
         config_xml = data_to_xml(payload_data, root_tag="config", default_ns=NETCONF_BASE_NS)
         def_op = default_operation or (operation if operation in ("merge", "replace", "none") else "merge")
-        def_op_xml = f"<default-operation>{def_op}</default-operation>" if def_op else ""
-        test_xml = f"<test-option>{test_option}</test-option>" if test_option else ""
-        err_xml = f"<error-option>{error_option}</error-option>" if error_option else ""
+        target_ds = self._validate_xml_tag(target_ds)
+        def_op_xml = f"<default-operation>{saxutils.escape(str(def_op))}</default-operation>" if def_op else ""
+        test_xml = f"<test-option>{saxutils.escape(str(test_option))}</test-option>" if test_option else ""
+        err_xml = f"<error-option>{saxutils.escape(str(error_option))}</error-option>" if error_option else ""
 
         rpc_body = (
             f"<edit-config>"
@@ -490,9 +531,9 @@ class NetconfTransport(BaseTransport):
             parts.append("<confirmed/>")
             parts.append(f"<confirm-timeout>{int(confirm_timeout)}</confirm-timeout>")
         if persist:
-            parts.append(f"<persist>{persist}</persist>")
+            parts.append(f"<persist>{saxutils.escape(str(persist))}</persist>")
         if persist_id:
-            parts.append(f"<persist-id>{persist_id}</persist-id>")
+            parts.append(f"<persist-id>{saxutils.escape(str(persist_id))}</persist-id>")
         parts.append("</commit>")
         return await self.send_rpc(
             "".join(parts),
@@ -509,7 +550,7 @@ class NetconfTransport(BaseTransport):
     ) -> NetResult:
         """Подтвердить активный ``confirmed commit`` отправкой подтверждающего ``<commit>``."""
         rpc_body = (
-            f"<commit><persist-id>{persist_id}</persist-id></commit>"
+            f"<commit><persist-id>{saxutils.escape(str(persist_id))}</persist-id></commit>"
             if persist_id
             else "<commit/>"
         )
@@ -540,7 +581,7 @@ class NetconfTransport(BaseTransport):
         timeout: float | None = None,
     ) -> NetResult:
         """Выполнить NETCONF ``<validate>`` для хранилища ``source``."""
-        target_src = source or self._default_datastore
+        target_src = self._validate_xml_tag(source or self._default_datastore)
         rpc_body = f"<validate><source><{target_src}/></source></validate>"
         return await self.send_rpc(
             rpc_body,
@@ -556,7 +597,7 @@ class NetconfTransport(BaseTransport):
         timeout: float | None = None,
     ) -> NetResult:
         """Выполнить NETCONF ``<lock>`` для указанного хранилища."""
-        target_ds = datastore or self._default_datastore
+        target_ds = self._validate_xml_tag(datastore or self._default_datastore)
         rpc_body = f"<lock><target><{target_ds}/></target></lock>"
         return await self.send_rpc(
             rpc_body,
@@ -572,7 +613,7 @@ class NetconfTransport(BaseTransport):
         timeout: float | None = None,
     ) -> NetResult:
         """Выполнить NETCONF ``<unlock>`` для указанного хранилища."""
-        target_ds = datastore or self._default_datastore
+        target_ds = self._validate_xml_tag(datastore or self._default_datastore)
         rpc_body = f"<unlock><target><{target_ds}/></target></unlock>"
         return await self.send_rpc(
             rpc_body,
@@ -622,6 +663,13 @@ class NetconfTransport(BaseTransport):
             inner = "".join(ET.tostring(child, encoding="unicode") for child in root)
         else:
             inner = str(payload)
+            if self._framing_version == "1.0" and "]]>" in inner:
+                raise ExecutionError(
+                    "NETCONF 1.0 RPC payload cannot contain frame delimiter ']]>'",
+                    command="rpc",
+                    host=self.config.host,
+                )
+            safe_parse_xml(f"<rpc-payload>{inner}</rpc-payload>")
         return await self.send_rpc(inner, operation="rpc", timeout=timeout)
 
     async def net_subscribe(
@@ -655,7 +703,7 @@ class NetconfTransport(BaseTransport):
                 )
         sub_rpc = (
             f'<create-subscription xmlns="{NETCONF_NOTIFICATION_NS}">'
-            f"<stream>{stream_name}</stream>"
+            f"<stream>{saxutils.escape(str(stream_name))}</stream>"
             f"{filter_xml}"
             "</create-subscription>"
         )
@@ -663,31 +711,40 @@ class NetconfTransport(BaseTransport):
         res.raise_for_status()
 
         eff_timeout = timeout if timeout is not None else self.config.timeout
-        while self._connected and self._process is not None:
-            try:
-                frame = await NetconfFrameCodec.read_frame(
-                    self._process.stdout,
-                    self._read_buf,
-                    version=self._framing_version,
-                    timeout=eff_timeout,
+        self._subscription_active = True
+        exited_cleanly = False
+        try:
+            while self._connected and self._process is not None:
+                try:
+                    frame = await NetconfFrameCodec.read_frame(
+                        self._process.stdout,
+                        self._read_buf,
+                        version=self._framing_version,
+                        timeout=eff_timeout,
+                    )
+                except (UniconnConnectionError, asyncio.CancelledError):
+                    break
+                root = safe_parse_xml(frame)
+                parsed = xml_to_data(root)
+                event_time = 0
+                if isinstance(parsed, Mapping) and "eventTime" in parsed:
+                    parsed = dict(parsed)
+                    parsed.pop("eventTime", None)
+                yield TelemetrySample(
+                    path=paths[0] if paths else f"/{stream_name}",
+                    values=parsed if isinstance(parsed, dict) else {"value": parsed},
+                    timestamp=event_time or int(time.time() * 1e9),
+                    protocol="netconf",
+                    host=self.config.host,
                 )
-            except (UniconnConnectionError, asyncio.CancelledError):
-                break
-            root = safe_parse_xml(frame)
-            parsed = xml_to_data(root)
-            event_time = 0
-            if isinstance(parsed, Mapping) and "eventTime" in parsed:
-                parsed = dict(parsed)
-                parsed.pop("eventTime", None)
-            yield TelemetrySample(
-                path=paths[0] if paths else f"/{stream_name}",
-                values=parsed if isinstance(parsed, dict) else {"value": parsed},
-                timestamp=event_time or int(time.time() * 1e9),
-                protocol="netconf",
-                host=self.config.host,
-            )
-            if once:
-                break
+                if once:
+                    break
+            exited_cleanly = not self._connected or self._process is None
+        finally:
+            self._subscription_active = False
+            if not exited_cleanly:
+                # Server subscription may still emit <notification> frames; force reconnect before RPCs
+                self._desynced = True
 
     async def gather_network_native_facts(
         self,
@@ -805,7 +862,7 @@ class NetconfTransport(BaseTransport):
         try:
             if not self._connected:
                 await self.connect()
-            return self._connected and self._process is not None
+            return self._connected and self._process is not None and not self._desynced
         except Exception:
             return False
 

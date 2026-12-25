@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import time
+from collections import deque
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -417,23 +418,12 @@ class RedfishTransport(BaseTransport):
         """Выполнить POST-действие Redfish с динамическим резолвингом target URI и ожиданием Task."""
         norm_parent = self._normalize_path(parent_path).rstrip("/")
         cached_parent = self._discovery.cached_resources.get(norm_parent)
-        action_path, allowable = resolve_action_target(
+        action_path, _allowable = resolve_action_target(
             cached_parent, action_name, default_action_path
         )
 
         effective_payload = dict(payload)
-        if allowable and "ResetType" in effective_payload:
-            req_rt = str(effective_payload["ResetType"])
-            if req_rt not in allowable:
-                # Автоматический подбор совместимого типа перезагрузки при различиях вендора
-                fallback_pairs = {
-                    "GracefulRestart": "ForceRestart",
-                    "ForceRestart": "GracefulRestart",
-                    "GracefulShutdown": "ForceOff",
-                }
-                alt = fallback_pairs.get(req_rt)
-                if alt and alt in allowable:
-                    effective_payload["ResetType"] = alt
+        # Never silently downgrade ForceRestart -> GracefulRestart or escalate GracefulShutdown -> ForceOff
 
         st, resp_data, resp_headers = await self._request_json_with_headers(
             "POST", action_path, payload=effective_payload, timeout=timeout
@@ -444,7 +434,7 @@ class RedfishTransport(BaseTransport):
         if st == 404 and cached_parent is None:
             pst, pdata = await self._request_json("GET", norm_parent, timeout=timeout)
             if 200 <= pst < 300:
-                resolved_target, allowable = resolve_action_target(
+                resolved_target, _allowable = resolve_action_target(
                     pdata, action_name, default_action_path
                 )
                 if resolved_target != action_path:
@@ -1099,6 +1089,8 @@ class RedfishTransport(BaseTransport):
 
         log_path = await self._discovery.discover_log_service_path(timeout=timeout)
         seen_keys: set[tuple[str, str, str]] = set()
+        seen_order: deque[tuple[str, str, str]] = deque()
+        max_seen = 10_000
         deadline = (time.monotonic() + timeout) if timeout is not None else None
 
         while True:
@@ -1107,6 +1099,7 @@ class RedfishTransport(BaseTransport):
             )
             raw_members = entries_data.get("Members") or []
             if isinstance(raw_members, list):
+                eff_max_seen = max(max_seen, len(raw_members) * 2)
                 for item in raw_members:
                     if not isinstance(item, dict):
                         continue
@@ -1119,6 +1112,9 @@ class RedfishTransport(BaseTransport):
                     if key in seen_keys:
                         continue
                     seen_keys.add(key)
+                    seen_order.append(key)
+                    if len(seen_order) > eff_max_seen:
+                        seen_keys.discard(seen_order.popleft())
                     payload = {
                         "transport_mode": "polling",
                         "log_service_uri": log_path,

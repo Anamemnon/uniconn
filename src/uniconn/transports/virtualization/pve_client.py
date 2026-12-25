@@ -219,7 +219,7 @@ class PveHttpClient(BaseAsyncHttpClient):
         """Базовый префикс эндпоинтов целевой QEMU ВМ."""
         if not self.node:
             raise ConnectionError("Proxmox node is not resolved")
-        return f"/api2/json/nodes/{self.node}/qemu/{self.vmid}"
+        return f"/api2/json/nodes/{quote(str(self.node), safe='')}/qemu/{quote(str(self.vmid), safe='')}"
 
     async def agent_ping(self, timeout: float = 5.0) -> bool:
         """Проверить доступность QEMU Guest Agent через ``POST /agent/ping``."""
@@ -363,18 +363,38 @@ class PveHttpClient(BaseAsyncHttpClient):
         if not upid or not upid.startswith("UPID:"):
             return {"status": "stopped", "exitstatus": "OK", "upid": upid}
 
+        if not self.node:
+            raise ConnectionError("Proxmox node is not configured")
+        encoded_node = quote(str(self.node), safe="")
         encoded_upid = quote(upid, safe="")
         deadline = time.monotonic() + timeout
         delay = self.poll_interval
+        non_200_streak = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"Proxmox task {upid} timed out after {timeout}s")
             status, body = await self.request_json(
                 "GET",
-                f"/api2/json/nodes/{self.node}/tasks/{encoded_upid}/status",
+                f"/api2/json/nodes/{encoded_node}/tasks/{encoded_upid}/status",
                 timeout=min(remaining, 10.0),
             )
+            if status in (401, 403):
+                raise AuthenticationError(
+                    f"Proxmox task {upid} status check unauthorized (HTTP {status})"
+                )
+            if status in (400, 404):
+                raise ExecutionError(
+                    f"Proxmox task {upid} status check failed with HTTP {status}"
+                )
+            if status != 200:
+                non_200_streak += 1
+                if non_200_streak >= 5:
+                    raise ExecutionError(
+                        f"Proxmox task {upid} status check failed persistently (HTTP {status})"
+                    )
+            else:
+                non_200_streak = 0
             data = body.get("data") if isinstance(body, dict) else None
             if status == 200 and isinstance(data, dict) and data.get("status") == "stopped":
                 exit_status = str(data.get("exitstatus") or "OK")

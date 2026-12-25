@@ -669,7 +669,7 @@ class StateManagementService:
         path: str,
         data: Mapping[str, Any] | str | bytes | None = None,
         *,
-        datastore: str = "candidate",
+        datastore: str | None = None,
         operation: Literal["merge", "replace"] = "merge",
         state: Literal["present", "absent"] = "present",
         auto_commit: bool = True,

@@ -330,7 +330,7 @@ class TelnetTransport(BaseTransport):
                     if callable(wait_closed):
                         res = wait_closed()
                         if inspect.isawaitable(res):
-                            await res
+                            await asyncio.wait_for(res, timeout=2.0)
         finally:
             self._connected = False
             self._reader = None

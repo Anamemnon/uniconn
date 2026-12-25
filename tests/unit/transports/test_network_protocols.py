@@ -1628,3 +1628,57 @@ def test_gnmi_encode_typed_value_rejects_nan_and_infinity() -> None:
             GnmiWireCodec.encode_typed_value(bad_val, encoding="json_ietf")
 
 
+@pytest.mark.asyncio
+async def test_stage5_restconf_netconf_gnmi_security_and_capabilities() -> None:
+    """RESTCONF blocks cross-origin SSE & unsupported candidate; NETCONF blocks bad tags; gNMI rejects locks."""
+    from unittest.mock import AsyncMock
+
+    from uniconn.config.models import ConnectionConfig
+    from uniconn.exceptions import CapabilityNotSupportedError
+    from uniconn.transports.network.gnmi import GnmiTransport
+    from uniconn.transports.network.netconf import NetconfTransport
+    from uniconn.transports.network.restconf import RestconfTransport
+
+    rc = RestconfTransport(ConnectionConfig(transport="restconf", host="rtr1", port=443))
+    with pytest.raises(ExecutionError, match="cross-origin"):
+        rc._validate_same_origin_sse_url("https://evil.example/stream")
+    with pytest.raises(ExecutionError, match="unsafe"):
+        rc._validate_same_origin_sse_url("//evil.example/stream")
+    assert rc._validate_same_origin_sse_url("/restconf/streams/NETCONF") == "/restconf/streams/NETCONF"
+    assert rc._validate_same_origin_sse_url("https://rtr1/restconf/streams/NETCONF") == (
+        "https://rtr1/restconf/streams/NETCONF"
+    )
+    for bad_sse in (
+        "https://user@rtr1:443/stream",
+        r"\\evil.example/stream",
+        r"/\evil.example/stream",
+        "https://rtr1:443/stream\r\nX-Injected: 1",
+    ):
+        with pytest.raises(ExecutionError):
+            rc._validate_same_origin_sse_url(bad_sse)
+
+    from uniconn.transports.network.base import data_to_xml
+
+    escaped_xml = data_to_xml("x</config><evil/>")
+    assert "</config><evil/>" not in escaped_xml
+    assert "&lt;/config&gt;" in escaped_xml
+
+    rc._supports_operation = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    with pytest.raises(CapabilityNotSupportedError):
+        await rc.net_get("/system", datastore="candidate")
+
+    nc = NetconfTransport(ConnectionConfig(transport="netconf", host="rtr1", port=830))
+    with pytest.raises(ValueError, match="Invalid NETCONF"):
+        await nc.net_get_config('running"/><evil')
+
+    gn = GnmiTransport(ConnectionConfig(transport="gnmi", host="rtr1", port=57400))
+    with pytest.raises(CapabilityNotSupportedError):
+        await gn.net_lock()
+    with pytest.raises(CapabilityNotSupportedError):
+        await gn.net_unlock()
+    with pytest.raises(CapabilityNotSupportedError):
+        await gn.net_discard_changes()
+    with pytest.raises(CapabilityNotSupportedError):
+        await gn.net_commit_confirm()
+
+

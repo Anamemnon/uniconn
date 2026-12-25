@@ -289,11 +289,15 @@ def data_to_xml(
             if isinstance(parsed_json, Mapping):
                 config = parsed_json
             else:
+                from xml.sax import saxutils
+
                 ns_attr = f' xmlns="{default_ns}"' if default_ns else ""
-                return f"<{root_tag}{ns_attr}>{stripped}</{root_tag}>"
+                return f"<{root_tag}{ns_attr}>{saxutils.escape(stripped)}</{root_tag}>"
         except ValueError:
+            from xml.sax import saxutils
+
             ns_attr = f' xmlns="{default_ns}"' if default_ns else ""
-            return f"<{root_tag}{ns_attr}>{stripped}</{root_tag}>"
+            return f"<{root_tag}{ns_attr}>{saxutils.escape(stripped)}</{root_tag}>"
 
     root = ET.Element(root_tag)
     if default_ns:

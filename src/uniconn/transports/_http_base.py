@@ -175,7 +175,7 @@ class BaseAsyncHttpClient:
         """Выполнить HTTP-вызов через ``session`` с разрешением lazy-ответов и маппингом таймаутов/сбоев."""
         eff_timeout = timeout if timeout is not None else self.default_timeout
         method_upper = method.upper()
-        call_kwargs: dict[str, Any] = {"timeout": eff_timeout}
+        call_kwargs: dict[str, Any] = {"timeout": eff_timeout, "allow_redirects": False}
         if params:
             call_kwargs["params"] = dict(params)
         if json_payload is not None:

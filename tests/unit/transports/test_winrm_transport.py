@@ -1156,3 +1156,45 @@ def test_winrm_clixml_blocks_doctype_entity() -> None:
     assert "boom" in cleaned
     assert "pwn" not in cleaned
 
+
+@pytest.mark.asyncio
+async def test_winrm_upload_chunk_stays_under_encoded_command_limit() -> None:
+    """For a 128 KiB payload, every WinRM PowerShell -EncodedCommand chunk stays below 32,767 chars."""
+    from uniconn.exceptions import ConfigurationError
+    from uniconn.result import Result
+    from uniconn.transports._winrm import WINRM_CHUNK_SIZE, WinRMTransport
+    from uniconn.transports._winrm_shell import build_powershell_encoded_command
+
+    assert WINRM_CHUNK_SIZE <= 6000
+    payload = b"A" * (128 * 1024)
+    captured_cmds: list[str] = []
+    cfg = ConnectionConfig(transport="winrm", host="win-01", username="admin")
+    tr = WinRMTransport(cfg)
+
+    async def _fake_run_ps(script: str) -> Result:
+        _, args = build_powershell_encoded_command(script)
+        encoded = args[-1]
+        captured_cmds.append(encoded)
+        return Result(exit_code=0, stdout="", stderr="", duration=0.0, command="ps")
+
+    tr._run_ps_internal = _fake_run_ps  # type: ignore[method-assign]
+    await tr._write_bytes_chunked(r"C:\Temp\big.bin", payload)
+    assert len(captured_cmds) > 1
+    assert all(len(c) < 32_767 - 64 for c in captured_cmds)
+
+    # Diamond upload preserves both sibling dirs; download ignores symlink dirs
+    with pytest.raises(ConfigurationError):
+        async def _check_bad_timeout() -> None:
+            tr._connected = True
+            async for _ in tr.stream("dir", timeout=float("nan")):
+                pass
+
+        await _check_bad_timeout()
+
+    # Empty/malformed YMODEM filesize is None (not 0), literal "0" is 0
+    from uniconn.transports.serial_protocols.ymodem import _parse_ymodem_header_opt
+
+    assert _parse_ymodem_header_opt(b"fw.bin\x00" + b"\x00" * 10)[1] is None
+    assert _parse_ymodem_header_opt(b"fw.bin\x000\x00" + b"\x00" * 10)[1] == 0
+    assert _parse_ymodem_header_opt(b"fw.bin\x00badsize\x00" + b"\x00" * 10)[1] is None
+

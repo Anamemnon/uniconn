@@ -14,10 +14,11 @@ from typing import Any, Literal
 from ...config.models import ConnectionConfig
 from ...core._shell_quoting import parse_bool
 from ...exceptions import (
-    ConnectionError as UniconnConnectionError,
+    CapabilityNotSupportedError,
+    ExecutionError,
 )
 from ...exceptions import (
-    ExecutionError,
+    ConnectionError as UniconnConnectionError,
 )
 from ...result import NetResult, Result, TelemetrySample
 from ..base import BaseTransport
@@ -382,16 +383,10 @@ class GnmiTransport(BaseTransport):
         persist_id: str | None = None,
         timeout: float | None = None,
     ) -> NetResult:
-        """Подтвердить коммит в gNMI."""
+        """Не поддерживается в gNMI (Set выполняется атомарно без двухфазного подтверждения)."""
         _ = (persist_id, timeout)
-        return NetResult(
-            ok=True,
-            data={"status": "confirmed"},
-            text='{"status": "confirmed"}',
-            raw=b'{"status": "confirmed"}',
-            operation="commit-confirm",
-            datastore="running",
-            protocol="gnmi",
+        raise CapabilityNotSupportedError(
+            "gNMI does not support two-phase commit-confirm (Set RPC is atomic)",
             host=self.config.host,
         )
 
@@ -400,16 +395,10 @@ class GnmiTransport(BaseTransport):
         *,
         timeout: float | None = None,
     ) -> NetResult:
-        """Очистить буфер отложенных изменений в gNMI."""
+        """Не поддерживается в gNMI (нет candidate datastore)."""
         _ = timeout
-        return NetResult(
-            ok=True,
-            data={"status": "discarded"},
-            text='{"status": "discarded"}',
-            raw=b'{"status": "discarded"}',
-            operation="discard-changes",
-            datastore="candidate",
-            protocol="gnmi",
+        raise CapabilityNotSupportedError(
+            "gNMI does not support discard-changes (no candidate datastore)",
             host=self.config.host,
         )
 
@@ -419,13 +408,13 @@ class GnmiTransport(BaseTransport):
         source: str = "candidate",
         timeout: float | None = None,
     ) -> NetResult:
-        """Проверить валидность конфигурации в gNMI."""
+        """В gNMI нет отдельного RPC validate — возвращается явная отметка ``noop=True``."""
         _ = timeout
         return NetResult(
             ok=True,
-            data={"status": "valid", "source": source},
-            text=json.dumps({"status": "valid", "source": source}),
-            raw=b'{"status": "valid"}',
+            data={"status": "unsupported_noop", "noop": True, "source": source},
+            text=json.dumps({"status": "unsupported_noop", "noop": True, "source": source}),
+            raw=b'{"status": "unsupported_noop", "noop": true}',
             operation="validate",
             datastore=source,
             protocol="gnmi",
@@ -438,16 +427,10 @@ class GnmiTransport(BaseTransport):
         *,
         timeout: float | None = None,
     ) -> NetResult:
-        """Логическая блокировка хранилища в gNMI."""
-        _ = timeout
-        return NetResult(
-            ok=True,
-            data={"locked": datastore},
-            text=json.dumps({"locked": datastore}),
-            raw=b'{"locked": true}',
-            operation="lock",
-            datastore=datastore,
-            protocol="gnmi",
+        """Не поддерживается в gNMI (нет RPC lock)."""
+        _ = (datastore, timeout)
+        raise CapabilityNotSupportedError(
+            "gNMI does not support datastore locking",
             host=self.config.host,
         )
 
@@ -457,16 +440,10 @@ class GnmiTransport(BaseTransport):
         *,
         timeout: float | None = None,
     ) -> NetResult:
-        """Снятие логической блокировки в gNMI."""
-        _ = timeout
-        return NetResult(
-            ok=True,
-            data={"unlocked": datastore},
-            text=json.dumps({"unlocked": datastore}),
-            raw=b'{"unlocked": true}',
-            operation="unlock",
-            datastore=datastore,
-            protocol="gnmi",
+        """Не поддерживается в gNMI (нет RPC unlock)."""
+        _ = (datastore, timeout)
+        raise CapabilityNotSupportedError(
+            "gNMI does not support datastore unlocking",
             host=self.config.host,
         )
 

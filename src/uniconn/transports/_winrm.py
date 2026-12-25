@@ -56,7 +56,7 @@ except ImportError:
     WinRMOperationTimeoutError = None
     WinRMTransportError = None
 
-WINRM_CHUNK_SIZE = 131072  # 128 КБ сырых байт на один WS-Man SOAP запрос
+WINRM_CHUNK_SIZE = 5000  # Keep UTF-16LE Base64 -EncodedCommand safely below 32,767 chars
 _ps_quote = ps_quote
 
 
@@ -633,6 +633,55 @@ class WinRMTransport(_WinRMShellMixin, BaseTransport):
         if mode is not None:
             await self.chmod(remote_path, mode)
 
+    async def _upload_impl(
+        self,
+        local_path: str,
+        remote_path: str,
+        *,
+        recurse: bool,
+        progress_cb: Callable[[int, int], None] | None,
+        visited: set[Path],
+    ) -> None:
+        src = Path(local_path)
+        exists = await asyncio.to_thread(src.exists)
+        if not exists:
+            raise FileNotFoundError(f"Local path not found: {local_path}")
+
+        if await asyncio.to_thread(src.is_dir):
+            if not recurse:
+                raise FileTransferError(
+                    f"Cannot upload directory {local_path} without recurse=True",
+                    host=self.config.host,
+                )
+            resolved = await asyncio.to_thread(src.resolve)
+            if resolved in visited:
+                return
+            visited.add(resolved)
+            try:
+                await self.mkdir(remote_path, parents=True, exist_ok=True)
+                items = await asyncio.to_thread(lambda: sorted(src.iterdir()))
+                for item in items:
+                    child_remote = _join_win_or_posix(remote_path, item.name)
+                    await self._upload_impl(
+                        str(item),
+                        child_remote,
+                        recurse=True,
+                        progress_cb=progress_cb,
+                        visited=visited,
+                    )
+            finally:
+                visited.discard(resolved)
+            return
+
+        total_size = int((await asyncio.to_thread(src.stat)).st_size)
+        await self._write_stream_chunked(
+            remote_path,
+            _iter_local_file_chunks(src, WINRM_CHUNK_SIZE),
+            total_size=total_size,
+            progress_callback=progress_cb,
+            error_context=f"Failed to upload {local_path} -> {remote_path}",
+        )
+
     async def upload(
         self,
         local_path: str,
@@ -642,35 +691,61 @@ class WinRMTransport(_WinRMShellMixin, BaseTransport):
         """Потоково загрузить локальный файл или директорию на Windows-хост."""
         recurse = bool(kwargs.get("recurse", False))
         progress_cb: Callable[[int, int], None] | None = kwargs.get("progress_callback")
+        await self._upload_impl(
+            local_path,
+            remote_path,
+            recurse=recurse,
+            progress_cb=progress_cb,
+            visited=set(),
+        )
 
-        src = Path(local_path)
-        if not src.exists():
-            raise FileNotFoundError(f"Local path not found: {local_path}")
+    async def _download_impl(
+        self,
+        remote_path: str,
+        local_path: str,
+        *,
+        recurse: bool,
+        progress_cb: Callable[[int, int], None] | None,
+        visited: set[str],
+    ) -> None:
+        info = await self.stat(remote_path)
+        dst = Path(local_path)
 
-        if src.is_dir():
+        if info.get("is_dir"):
             if not recurse:
                 raise FileTransferError(
-                    f"Cannot upload directory {local_path} without recurse=True",
+                    f"Cannot download remote directory {remote_path} without recurse=True",
                     host=self.config.host,
                 )
-            await self.mkdir(remote_path, parents=True, exist_ok=True)
-            for item in sorted(src.iterdir()):
-                child_remote = _join_win_or_posix(remote_path, item.name)
-                await self.upload(
-                    str(item),
-                    child_remote,
-                    recurse=True,
-                    progress_callback=progress_cb,
-                )
+            if info.get("is_symlink"):
+                return
+            norm_remote = remote_path.replace("\\", "/").rstrip("/").casefold() or "/"
+            if norm_remote in visited:
+                return
+            visited.add(norm_remote)
+            try:
+                await asyncio.to_thread(dst.mkdir, parents=True, exist_ok=True)
+                entries = await self.listdir(remote_path)
+                for name in entries:
+                    if name in (".", ".."):
+                        continue
+                    child_remote = _join_win_or_posix(remote_path, name)
+                    child_local = dst / posixpath.basename(name.replace("\\", "/"))
+                    await self._download_impl(
+                        child_remote,
+                        str(child_local),
+                        recurse=True,
+                        progress_cb=progress_cb,
+                        visited=visited,
+                    )
+            finally:
+                visited.discard(norm_remote)
             return
 
-        total_size = int(src.stat().st_size)
-        await self._write_stream_chunked(
-            remote_path,
-            _iter_local_file_chunks(src, WINRM_CHUNK_SIZE),
-            total_size=total_size,
+        await _save_chunk_stream_to_file(
+            dst,
+            self._iter_file_chunks_with_total(remote_path),
             progress_callback=progress_cb,
-            error_context=f"Failed to upload {local_path} -> {remote_path}",
         )
 
     async def download(
@@ -682,35 +757,12 @@ class WinRMTransport(_WinRMShellMixin, BaseTransport):
         """Потоково скачать файл или директорию с Windows-хоста."""
         recurse = bool(kwargs.get("recurse", False))
         progress_cb: Callable[[int, int], None] | None = kwargs.get("progress_callback")
-
-        info = await self.stat(remote_path)
-        dst = Path(local_path)
-
-        if info.get("is_dir"):
-            if not recurse:
-                raise FileTransferError(
-                    f"Cannot download remote directory {remote_path} without recurse=True",
-                    host=self.config.host,
-                )
-            dst.mkdir(parents=True, exist_ok=True)
-            entries = await self.listdir(remote_path)
-            for name in entries:
-                if name in (".", ".."):
-                    continue
-                child_remote = _join_win_or_posix(remote_path, name)
-                child_local = dst / posixpath.basename(name.replace("\\", "/"))
-                await self.download(
-                    child_remote,
-                    str(child_local),
-                    recurse=True,
-                    progress_callback=progress_cb,
-                )
-            return
-
-        await _save_chunk_stream_to_file(
-            dst,
-            self._iter_file_chunks_with_total(remote_path),
-            progress_callback=progress_cb,
+        await self._download_impl(
+            remote_path,
+            local_path,
+            recurse=recurse,
+            progress_cb=progress_cb,
+            visited=set(),
         )
 
 

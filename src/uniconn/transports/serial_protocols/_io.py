@@ -57,6 +57,16 @@ class BufferedByteReader:
         """Внутренний буфер непрочитанных байт."""
         return self._buf
 
+    def unread(self, data: bytes | int) -> None:
+        """Вернуть байт(ы) в начало внутреннего буфера."""
+        if isinstance(data, int):
+            if not (0 <= data <= 0xFF):
+                raise ValueError(f"Byte value out of range (0..255): {data}")
+            raw = bytes([data])
+        else:
+            raw = bytes(data)
+        self._buf[0:0] = raw
+
     async def read_exact(self, n: int, timeout: float) -> bytes:
         """Прочитать ровно n байт с учётом общего таймаута."""
         deadline = time.monotonic() + timeout
@@ -160,6 +170,10 @@ async def read_validated_frame(
                     raise ModemCancelledError(
                         f"{protocol_label} transfer cancelled by remote sender (CAN CAN)"
                     )
+                # Preserve non-CAN byte so it is not silently dropped
+                if hasattr(reader, "unread"):
+                    reader.unread(nxt)
+                can_count = 0
             except TimeoutError:
                 pass
             continue

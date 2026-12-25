@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import math
 import re
 import threading
 import time
@@ -15,8 +16,9 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from ..core._shell_quoting import parse_bool, ps_quote
 from ..core.resilience import LoopBoundResource
-from ..exceptions import ConfigurationError, ConnectionError, UniconnError
+from ..exceptions import ConfigurationError, ConnectionError, ExecutionError, TimeoutError, UniconnError
 from ..result import Result
+from .network.base import safe_parse_xml
 
 if TYPE_CHECKING:
     from ..config.models import ConnectionConfig
@@ -25,7 +27,6 @@ _CLIXML_PREFIX = "#< CLIXML"
 _HEX_ESCAPE_SEQ_RE = re.compile(r"(?:_x[0-9a-fA-F]{4}_)+")
 _HEX_UNIT_RE = re.compile(r"_x([0-9a-fA-F]{4})_")
 _XML_DECL_RE = re.compile(r"<\?xml[^>]*\?>", flags=re.IGNORECASE)
-_FORBIDDEN_XML_RE = re.compile(r"<!\s*(DOCTYPE|ENTITY)\b", flags=re.IGNORECASE)
 _CMD_UNSAFE_CWD_RE = re.compile(r'[\r\n\x00&|^%<>"!]')
 _R = TypeVar("_R")
 
@@ -73,10 +74,8 @@ def clean_clixml_stderr(raw_stderr: bytes | str) -> str:
         extracted_messages.append(leading)
 
     try:
-        if _FORBIDDEN_XML_RE.search(xml_part):
-            raise ET.ParseError("Forbidden XML DOCTYPE/ENTITY declaration in CLIXML stderr")
         wrapped_xml = f"<Root>{xml_part}</Root>"
-        root = ET.fromstring(wrapped_xml)
+        root = safe_parse_xml(wrapped_xml)
         for elem in root.iter():
             tag_name = elem.tag.rsplit("}", 1)[-1]
             stream_attr = (elem.attrib.get("S") or "").lower()
@@ -85,17 +84,20 @@ def clean_clixml_stderr(raw_stderr: bytes | str) -> str:
                 if stream_attr == "warning" and not msg_text.upper().startswith("WARNING:"):
                     msg_text = f"WARNING: {msg_text}\n"
                 extracted_messages.append(msg_text)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError, ExecutionError):
         matches = re.findall(
-            r'<S\s+S="(?:Error|Warning|error|warning)"[^>]*>(.*?)</S>',
+            r'<S\s+S=["\'](Error|Warning|Verbose)["\'][^>]*>(.*?)</S>',
             xml_part,
-            flags=re.DOTALL,
+            flags=re.DOTALL | re.IGNORECASE,
         )
         if matches:
-            for m in matches:
-                extracted_messages.append(_unescape_clixml_text(m))
+            for s_kind, m in matches:
+                msg_text = _unescape_clixml_text(m)
+                if s_kind.lower() == "warning" and not msg_text.upper().startswith("WARNING:"):
+                    msg_text = f"WARNING: {msg_text}\n"
+                extracted_messages.append(msg_text)
         else:
-            return text
+            return leading or ""
 
     joined = "".join(extracted_messages).replace("\r\n", "\n")
     return joined.strip()
@@ -308,25 +310,29 @@ class _WinRMShellMixin:
         apply_timeouts: bool = True,
         wait_timeout: float | None = None,
     ) -> _R:
-        prev_op = getattr(protocol, "operation_timeout_sec", None)
-        prev_read = getattr(protocol, "read_timeout_sec", None)
-        if apply_timeouts and timeout is not None:
-            op_sec, read_sec = self._compute_timeouts(timeout)
-            with contextlib.suppress(Exception):
-                protocol.operation_timeout_sec = op_sec
-                protocol.read_timeout_sec = read_sec
-        try:
-            coro = asyncio.to_thread(self._invoke_sync_io, fn, protocol)
-            if wait_timeout is not None:
-                return await asyncio.wait_for(coro, timeout=wait_timeout)
-            return await coro
-        finally:
+        def _run_with_scoped_timeouts(proto: Any) -> _R:
+            prev_op = getattr(proto, "operation_timeout_sec", None)
+            prev_read = getattr(proto, "read_timeout_sec", None)
             if apply_timeouts and timeout is not None:
+                op_sec, read_sec = self._compute_timeouts(timeout)
                 with contextlib.suppress(Exception):
-                    if prev_op is not None:
-                        protocol.operation_timeout_sec = prev_op
-                    if prev_read is not None:
-                        protocol.read_timeout_sec = prev_read
+                    proto.operation_timeout_sec = op_sec
+                    proto.read_timeout_sec = read_sec
+            try:
+                return fn(proto)
+            finally:
+                # Restore inside _sync_io_lock so cancelled awaiters never mutate live protocol timeouts
+                if apply_timeouts and timeout is not None:
+                    with contextlib.suppress(Exception):
+                        if prev_op is not None:
+                            proto.operation_timeout_sec = prev_op
+                        if prev_read is not None:
+                            proto.read_timeout_sec = prev_read
+
+        coro = asyncio.to_thread(self._invoke_sync_io, _run_with_scoped_timeouts, protocol)
+        if wait_timeout is not None:
+            return await asyncio.wait_for(coro, timeout=wait_timeout)
+        return await coro
 
     def _get_protocol_for_call(self, timeout: float | None = None) -> Any:
         """Вернуть экземпляр ``Protocol`` для выполнения запроса."""
@@ -586,6 +592,23 @@ class _WinRMShellMixin:
             else None
         )
 
+        eff_stream_timeout: float | None = None
+        if timeout is not None:
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout)
+            ):
+                raise ConfigurationError(f"Invalid WinRM stream timeout: {timeout!r}")
+            if timeout <= 0:
+                raise TimeoutError(
+                    f"WinRM stream timed out after {timeout}s",
+                    command=command,
+                    host=self.config.host,
+                )
+            eff_stream_timeout = float(timeout)
+        deadline = (time.monotonic() + eff_stream_timeout) if eff_stream_timeout is not None else None
+
         exec_cmd, exec_args, _, _ = self._prepare_execution(
             command,
             shell_mode=shell_mode,
@@ -596,11 +619,11 @@ class _WinRMShellMixin:
         async with self._protocol_lock:
             if not self._connected:
                 raise ConnectionError("WinRM transport is not connected", host=self.config.host)
-            protocol = self._get_protocol_for_call(timeout=timeout)
+            protocol = self._get_protocol_for_call(timeout=eff_stream_timeout)
             supports_raw_poll = hasattr(protocol, "_raw_get_command_output")
 
         if not supports_raw_poll:
-            res = await self.run(command, timeout=timeout, **kwargs)
+            res = await self.run(command, timeout=eff_stream_timeout, **kwargs)
             for line in res.stdout.splitlines(keepends=True):
                 yield line
             return
@@ -615,24 +638,35 @@ class _WinRMShellMixin:
             async with self._protocol_lock:
                 if not self._connected:
                     return
-                protocol = self._get_protocol_for_call(timeout=timeout)
+                protocol = self._get_protocol_for_call(timeout=eff_stream_timeout)
                 shell_id = await self._exec_on_protocol_locked(
                     protocol,
                     lambda proto: proto.open_shell(),
-                    timeout=timeout,
+                    timeout=eff_stream_timeout,
                 )
             command_id = await self._call_existing_protocol(
                 lambda proto: proto.run_command(shell_id, exec_cmd, exec_args),
-                timeout=timeout,
+                timeout=eff_stream_timeout,
                 require_connected=True,
             )
             if command_id is None:
                 return
             command_done = False
             while not command_done:
+                if deadline is not None:
+                    poll_timeout: float | None = deadline - time.monotonic()
+                    if poll_timeout <= 0:
+                        raise TimeoutError(
+                            f"WinRM stream timed out after {timeout}s",
+                            command=command,
+                            host=self.config.host,
+                        )
+                else:
+                    poll_timeout = eff_stream_timeout
                 poll_res = await self._call_existing_protocol(
                     lambda proto: proto._raw_get_command_output(shell_id, command_id),
-                    timeout=timeout,
+                    timeout=poll_timeout,
+                    wait_timeout=poll_timeout,
                     require_connected=True,
                 )
                 if poll_res is None:

@@ -613,10 +613,13 @@ class TestSFTPClientAdapterExtended:
         await transport.write_file("/etc/conf", b"new_data", mode=0o600)
         mock_sftp.chmod.assert_awaited_with("/etc/conf", 0o600)
 
-        # exists (True and False on error)
+        # exists (True and False on NoSuchFile; other errors propagate)
         assert await transport.exists("/etc/conf") is True
-        mock_sftp.lstat.side_effect = asyncssh_mock.Error("No such file")
+        mock_sftp.lstat.side_effect = FileNotFoundError("No such file")
         assert await transport.exists("/etc/missing") is False
+        mock_sftp.lstat.side_effect = asyncssh_mock.Error("Permission denied")
+        with pytest.raises(ConnectionError, match="Permission denied"):
+            await transport.exists("/root/secret")
 
         # mkdir & remove_file
         await transport.mkdir("/var/app/releases", parents=True, exist_ok=True, mode=0o755)

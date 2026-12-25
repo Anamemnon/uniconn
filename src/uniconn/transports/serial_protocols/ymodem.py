@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import tempfile
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -59,20 +61,17 @@ def build_ymodem_header_packet(
     return build_xmodem_packet(0, payload, block_size=PACKET_SIZE_128, use_crc=True, pad_byte=b"\x00")
 
 
-def parse_ymodem_header_payload(payload: bytes) -> tuple[str, int, int | None, int | None]:
-    """Распарсить 128-байтный payload Пакета 0 YMODEM.
-
-    Возвращает ``(filename, filesize, mtime, mode)``. Для End-of-Batch пакета ``filename == ""``.
-    """
+def _parse_ymodem_header_opt(payload: bytes) -> tuple[str, int | None, int | None, int | None]:
+    """Внутренний парсер Packet 0, различающий отсутствующий/битый размер (``None``) и явный ``0``."""
     if not payload or payload[0] == 0:
-        return ("", 0, None, None)
+        return ("", None, None, None)
 
     parts = payload.split(b"\x00")
     filename = parts[0].decode("utf-8", errors="replace").strip()
     if not filename:
-        return ("", 0, None, None)
+        return ("", None, None, None)
 
-    filesize = 0
+    filesize: int | None = None
     mtime: int | None = None
     mode: int | None = None
 
@@ -80,9 +79,10 @@ def parse_ymodem_header_payload(payload: bytes) -> tuple[str, int, int | None, i
         fields = parts[1].decode("ascii", errors="replace").strip().split()
         if len(fields) >= 1:
             try:
-                filesize = int(fields[0], 10)
+                parsed_size = int(fields[0], 10)
+                filesize = parsed_size if parsed_size >= 0 else None
             except ValueError:
-                filesize = 0
+                filesize = None
         if len(fields) >= 2:
             try:
                 mtime = int(fields[1], 8)
@@ -95,6 +95,15 @@ def parse_ymodem_header_payload(payload: bytes) -> tuple[str, int, int | None, i
                 mode = None
 
     return (filename, filesize, mtime, mode)
+
+
+def parse_ymodem_header_payload(payload: bytes) -> tuple[str, int, int | None, int | None]:
+    """Распарсить 128-байтный payload Пакета 0 YMODEM.
+
+    Возвращает ``(filename, filesize, mtime, mode)``. Для End-of-Batch пакета ``filename == ""``.
+    """
+    filename, filesize, mtime, mode = _parse_ymodem_header_opt(payload)
+    return (filename, filesize if filesize is not None else 0, mtime, mode)
 
 
 class AsyncYmodemSender:
@@ -248,7 +257,21 @@ class AsyncYmodemSender:
                     ack_received = True
                     break
                 if resp2 == CAN:
-                    raise ModemCancelledError("YMODEM cancelled during EOT handshake")
+                    can_count += 1
+                    if can_count >= 2:
+                        raise ModemCancelledError("YMODEM cancelled during EOT handshake (CAN CAN)")
+                    try:
+                        nxt = await self._reader.read_byte(0.5)
+                    except TimeoutError:
+                        nxt = None
+                    if nxt == CAN:
+                        raise ModemCancelledError("YMODEM cancelled during EOT handshake (CAN CAN)")
+                    if nxt == ACK:
+                        ack_received = True
+                        break
+                    if nxt is not None and hasattr(self._reader, "unread"):
+                        self._reader.unread(nxt)
+                    continue
 
         if not ack_received:
             await send_cancel_sequence(self._writer)
@@ -417,7 +440,7 @@ class AsyncYmodemReceiver:
                     cancel_event=cancel_event,
                     protocol_label="YMODEM",
                 )
-                filename, filesize, _, _ = parse_ymodem_header_payload(pkt0_data)
+                filename, filesize, _, _ = _parse_ymodem_header_opt(pkt0_data)
                 if not filename:
                     await write_and_drain(self._writer, ACK)
                     break
@@ -445,36 +468,49 @@ class AsyncYmodemReceiver:
 
                 expected_seq = 1
                 bytes_written = 0
-                with target_path.open("wb") as fp:
-                    while True:
-                        hdr, _, data = await read_validated_frame(
-                            self._reader,
-                            self._writer,
-                            expected_seq,
-                            use_crc=True,
-                            packet_timeout=self._packet_timeout,
-                            max_retries=self._max_retries,
-                            request_char=None,
-                            cancel_event=cancel_event,
-                            protocol_label="YMODEM",
-                        )
-                        if hdr == EOT:
+                tmp_fd, tmp_name = tempfile.mkstemp(
+                    dir=str(target_path.parent),
+                    prefix=f".{target_path.name[:40]}.",
+                    suffix=".ymodem.part",
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(tmp_fd, "wb") as fp:
+                        while True:
+                            hdr, _, data = await read_validated_frame(
+                                self._reader,
+                                self._writer,
+                                expected_seq,
+                                use_crc=True,
+                                packet_timeout=self._packet_timeout,
+                                max_retries=self._max_retries,
+                                request_char=None,
+                                cancel_event=cancel_event,
+                                protocol_label="YMODEM",
+                            )
+                            if hdr == EOT:
+                                await write_and_drain(self._writer, ACK)
+                                break
+
+                            if filesize is not None:
+                                remaining = max(0, filesize - bytes_written)
+                                to_write = data[: min(len(data), remaining)]
+                            else:
+                                to_write = data
+
+                            if to_write:
+                                fp.write(to_write)
+                                bytes_written += len(to_write)
+                            expected_seq = (expected_seq + 1) & 0xFF
                             await write_and_drain(self._writer, ACK)
-                            break
 
-                        if filesize > 0:
-                            remaining = max(0, filesize - bytes_written)
-                            to_write = data[: min(len(data), remaining)]
-                        else:
-                            to_write = data
-
-                        fp.write(to_write)
-                        bytes_written += len(to_write)
-                        expected_seq = (expected_seq + 1) & 0xFF
-                        await write_and_drain(self._writer, ACK)
-
-                        if progress_callback is not None:
-                            progress_callback(bytes_written, filesize or bytes_written, safe_name)
+                            if progress_callback is not None:
+                                total_est = filesize if filesize is not None else bytes_written
+                                progress_callback(bytes_written, total_est, safe_name)
+                    tmp_path.replace(target_path)
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
 
                 saved_files.append(target_path)
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 from collections.abc import Mapping
@@ -57,7 +58,9 @@ async def _finalize_yang_mutation(
     if validate:
         val_res = await conn.net.validate(source=datastore)
         if not val_res.ok:
-            await conn.net.discard_changes()
+            if datastore == "candidate":
+                with contextlib.suppress(Exception):
+                    await conn.net.discard_changes()
             return EnsureResult(
                 target=path,
                 state=state,
@@ -67,7 +70,7 @@ async def _finalize_yang_mutation(
                 diff=diff_str,
             )
 
-    if auto_commit and datastore == "candidate" and conn.transport_name == "netconf":
+    if auto_commit and datastore == "candidate":
         com_res = await conn.net.commit()
         if not com_res.ok:
             return EnsureResult(
@@ -94,7 +97,7 @@ async def ensure_yang(
     path: str,
     data: Mapping[str, Any] | str | bytes | None = None,
     *,
-    datastore: str = "candidate",
+    datastore: str | None = None,
     operation: Literal["merge", "replace"] = "merge",
     state: Literal["present", "absent"] = "present",
     auto_commit: bool = True,
@@ -103,13 +106,21 @@ async def ensure_yang(
 ) -> EnsureResult:
     """Идемпотентно обеспечить целевое состояние YANG-узла по пути ``path``."""
     conn = service._conn
+    eff_datastore = (
+        datastore
+        if datastore
+        else (
+            getattr(conn.transport, "_default_datastore", None)
+            or ("candidate" if conn.transport_name == "netconf" else "running")
+        )
+    )
     effective_dry_run = conn.dry_run if dry_run is None else dry_run
     desired = _coerce_desired_data(data)
 
     # 1. Читаем текущее состояние узла (если возможно в текущем режиме)
     current_sub: Any = None
     if not effective_dry_run or service._can_inspect_in_dry_run():
-        get_res = await conn.net.get(path=path, datastore="running")
+        get_res = await conn.net.get(path=path, datastore=eff_datastore)
         if get_res.ok and get_res.data is not None and get_res.data != {}:
             raw_cur = get_res.data
             if (
@@ -146,7 +157,7 @@ async def ensure_yang(
         del_res = await conn.net.edit(
             desired or {},
             path=path,
-            datastore=datastore,
+            datastore=eff_datastore,
             operation="delete",
         )
         if not del_res.ok:
@@ -161,7 +172,7 @@ async def ensure_yang(
             conn,
             path=path,
             state="absent",
-            datastore=datastore,
+            datastore=eff_datastore,
             validate=validate,
             auto_commit=auto_commit,
             details=f"Deleted YANG node {path}",
@@ -223,7 +234,7 @@ async def ensure_yang(
     edit_res = await conn.net.edit(
         data if data is not None else desired,
         path=path,
-        datastore=datastore,
+        datastore=eff_datastore,
         operation=operation,
     )
     if not edit_res.ok:
@@ -240,7 +251,7 @@ async def ensure_yang(
         conn,
         path=path,
         state="present",
-        datastore=datastore,
+        datastore=eff_datastore,
         validate=validate,
         auto_commit=auto_commit,
         details=f"Applied YANG {operation} at {path}",

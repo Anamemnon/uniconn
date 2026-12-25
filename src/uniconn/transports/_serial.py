@@ -32,7 +32,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-from .._utils import bound_stream_line
+from .._utils import bound_stream_line, parse_bool
 from ..core._regex_safety import validate_safe_regex
 from ..exceptions import (
     ConfigurationError,
@@ -284,11 +284,11 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
                 )
 
         if "xonxoff" in opts:
-            kwargs["xonxoff"] = bool(opts["xonxoff"])
+            kwargs["xonxoff"] = parse_bool(opts["xonxoff"], default=False)
         if "rtscts" in opts:
-            kwargs["rtscts"] = bool(opts["rtscts"])
+            kwargs["rtscts"] = parse_bool(opts["rtscts"], default=False)
         if "dsrdtr" in opts:
-            kwargs["dsrdtr"] = bool(opts["dsrdtr"])
+            kwargs["dsrdtr"] = parse_bool(opts["dsrdtr"], default=False)
 
         return kwargs
 
@@ -526,6 +526,15 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
         read_start = time.monotonic()
         received_lines = 0
 
+        def _decode_tail(buf: bytearray) -> str:
+            tail = bytes(buf[-8192:])
+            if len(buf) > 8192 and encoding.lower().replace("-", "") == "utf8":
+                start = 0
+                while start < len(tail) and (tail[start] & 0xC0) == 0x80:
+                    start += 1
+                tail = tail[start:]
+            return tail.decode(encoding, errors="replace")
+
         while True:
             elapsed = time.monotonic() - read_start
             time_left = cmd_timeout - elapsed
@@ -536,7 +545,7 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
                         host=self._device,
                     )
                 if prompt_regex is not None:
-                    decoded = accumulated.decode(encoding, errors="replace")
+                    decoded = _decode_tail(accumulated)
                     if not prompt_regex.search(decoded):
                         raise UniconnTimeoutError(
                             f"Serial command timeout after {cmd_timeout:.1f}s waiting for prompt pattern",
@@ -553,7 +562,7 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
             if read_until is not None and read_until in accumulated:
                 break
             if prompt_regex is not None:
-                decoded = accumulated.decode(encoding, errors="replace")
+                decoded = _decode_tail(accumulated)
                 if prompt_regex.search(decoded):
                     break
             if read_lines is not None and received_lines >= read_lines:
@@ -576,8 +585,13 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
                 if not chunk:
                     break
                 accumulated.extend(chunk)
+                if len(accumulated) > 10 * 1024 * 1024:
+                    raise ExecutionError(
+                        "Serial response buffer exceeded 10 MiB limit",
+                        host=self._device,
+                    )
                 if read_lines is not None:
-                    received_lines = accumulated.count(b"\n")
+                    received_lines += chunk.count(b"\n")
             except TimeoutError:
                 if waiting_for_specific:
                     continue

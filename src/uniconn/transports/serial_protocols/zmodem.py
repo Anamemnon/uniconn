@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import sys
@@ -14,6 +15,13 @@ from typing import Any
 
 from ...exceptions import CapabilityNotSupportedError
 from .exceptions import ModemTransferError
+
+
+async def _terminate_proc(proc: Any, timeout: float = 2.0) -> None:
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+    with contextlib.suppress(TimeoutError, ProcessLookupError, OSError):
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
 
 
 @contextmanager
@@ -88,6 +96,7 @@ class ZmodemSubprocessAdapter:
             proc = await asyncio.create_subprocess_exec(
                 sz_bin,
                 "--zmodem",
+                "--",
                 str(path),
                 stdin=stdin_arg,
                 stdout=stdout_arg,
@@ -95,9 +104,11 @@ class ZmodemSubprocessAdapter:
             )
             try:
                 _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except asyncio.CancelledError:
+                await _terminate_proc(proc)
+                raise
             except TimeoutError as exc:
-                proc.kill()
-                await proc.wait()
+                await _terminate_proc(proc)
                 raise ModemTransferError(
                     f"ZMODEM transfer timed out after {timeout:.1f}s for {path}",
                     host=port_path,
@@ -152,6 +163,7 @@ class ZmodemSubprocessAdapter:
             proc = await asyncio.create_subprocess_exec(
                 rz_bin,
                 "--zmodem",
+                "-R",
                 cwd=str(dest),
                 stdin=stdin_arg,
                 stdout=stdout_arg,
@@ -159,9 +171,11 @@ class ZmodemSubprocessAdapter:
             )
             try:
                 _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except asyncio.CancelledError:
+                await _terminate_proc(proc)
+                raise
             except TimeoutError as exc:
-                proc.kill()
-                await proc.wait()
+                await _terminate_proc(proc)
                 raise ModemTransferError(
                     f"ZMODEM receive timed out after {timeout:.1f}s",
                     host=port_path,

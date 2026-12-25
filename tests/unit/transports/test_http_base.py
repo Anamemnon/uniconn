@@ -198,6 +198,7 @@ class TestBaseAsyncHttpClient:
         fake_session.get.assert_awaited_once_with(
             "/api2/json/nodes",
             timeout=12.5,
+            allow_redirects=False,
             params={"limit": 5},
             headers={"X-Test": "1"},
         )
@@ -216,6 +217,7 @@ class TestBaseAsyncHttpClient:
             "POST",
             "/api2/json/action",
             timeout=5.0,
+            allow_redirects=False,
             json={"ok": True},
         )
 

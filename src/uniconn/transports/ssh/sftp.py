@@ -135,7 +135,7 @@ class SFTPClientAdapter:
     ) -> None:
         """Загрузить файл или директорию через SFTP."""
         conn = self._require_conn(asyncssh_mod)
-        if recurse is False and os.path.isdir(local_path):
+        if recurse is False and await asyncio.to_thread(os.path.isdir, local_path):
             recurse = True
 
         if progress_callback is not None and "progress_handler" not in kwargs:
@@ -360,12 +360,27 @@ class SFTPClientAdapter:
 
     async def exists(self, asyncssh_mod: Any, remote_path: str) -> bool:
         """Проверить существование пути через SFTP lstat."""
-        self._require_conn(asyncssh_mod)
+        conn = self._require_conn(asyncssh_mod)
+        not_found_cls = getattr(asyncssh_mod, "SFTPNoSuchFile", None)
+        if isinstance(not_found_cls, type) and issubclass(not_found_cls, BaseException):
+            not_found_excs: tuple[type[BaseException], ...] = (FileNotFoundError, not_found_cls)
+        else:
+            not_found_excs = (FileNotFoundError,)
         try:
-            await self.stat(asyncssh_mod, remote_path)
+            sftp = await self._get_sftp(asyncssh_mod)
+            await sftp.lstat(remote_path)
             return True
-        except ConnectionError:
+        except not_found_excs:
             return False
+        except asyncssh_mod.Error as exc:
+            if not_found_cls is None and "no such file" in str(exc).lower():
+                return False
+            if self._is_conn_closed(conn, exc):
+                await self.close()
+            raise ConnectionError(
+                f"SFTP exists failed: {remote_path}: {exc}",
+                host=self._transport.config.host,
+            ) from exc
 
     async def mkdir(
         self,
