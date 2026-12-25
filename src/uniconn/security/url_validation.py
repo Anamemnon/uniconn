@@ -17,9 +17,11 @@ from ..exceptions import ConfigurationError
 _METADATA_HOSTNAMES: frozenset[str] = frozenset(
     {
         "169.254.169.254",
+        "metadata",
         "metadata.google.internal",
         "metadata.goog",
         "metadata.azure.internal",
+        "instance-data",
         "100.100.100.200",
         "fd00:ec2::254",
     }
@@ -35,6 +37,9 @@ _METADATA_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = 
 _LOCAL_HOSTNAMES: frozenset[str] = frozenset({"localhost", "localhost.localdomain"})
 _NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
 _NAT64_LOCAL_USE_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV4_COMPAT_NET = ipaddress.ip_network("::/96")
+_IPV4_TRANSLATED_NET = ipaddress.ip_network("::ffff:0:0:0/96")
+_THIS_HOST_V4_NET = ipaddress.ip_network("0.0.0.0/8")
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]*|[1-9][0-9]*)$", re.IGNORECASE)
 
 
@@ -91,16 +96,7 @@ def _validate_ip_address(
 ) -> None:
     """Проверить IPv4/IPv6-адрес (включая IPv4-mapped IPv6) на принадлежность к запрещённым сетям."""
     if isinstance(ip_obj, ipaddress.IPv6Address):
-        embedded_v4: list[ipaddress.IPv4Address] = []
-        if ip_obj.ipv4_mapped is not None:
-            embedded_v4.append(ip_obj.ipv4_mapped)
-        if ip_obj.sixtofour is not None:
-            embedded_v4.append(ip_obj.sixtofour)
-        if ip_obj.teredo is not None:
-            embedded_v4.extend(ip_obj.teredo)
-        if ip_obj in _NAT64_WELL_KNOWN_NET or ip_obj in _NAT64_LOCAL_USE_NET:
-            embedded_v4.append(ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF))
-        for v4 in embedded_v4:
+        for v4 in _extract_embedded_ipv4(ip_obj):
             _validate_ip_address(
                 v4,
                 allow_private_network=allow_private_network,
@@ -126,6 +122,71 @@ def _validate_ip_address(
         raise ConfigurationError(
             f"Outbound URL target {context_host!r} points to restricted loopback/private/reserved IP {ip_obj}"
         )
+
+
+def _extract_embedded_ipv4(ip_obj: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
+    """Извлечь встроенные IPv4-адреса из IPv4-mapped, 6to4, Teredo, NAT64 (RFC 6052) и compat/translated IPv6."""
+    embedded: list[ipaddress.IPv4Address] = []
+    if ip_obj.ipv4_mapped is not None:
+        embedded.append(ip_obj.ipv4_mapped)
+    if ip_obj.sixtofour is not None:
+        embedded.append(ip_obj.sixtofour)
+    if ip_obj.teredo is not None:
+        embedded.extend(ip_obj.teredo)
+    val = int(ip_obj)
+    if ip_obj in _NAT64_WELL_KNOWN_NET:
+        embedded.append(ipaddress.IPv4Address(val & 0xFFFFFFFF))
+    if ip_obj in _NAT64_LOCAL_USE_NET:
+        # RFC 6052: extract IPv4 for /48, /56, /64, and /96 embeddings under 64:ff9b:1::/48
+        raw = ip_obj.packed
+        embedded.append(ipaddress.IPv4Address(raw[6:8] + raw[9:11]))  # /48 (skip u byte 8)
+        embedded.append(ipaddress.IPv4Address(raw[7:8] + raw[9:12]))  # /56
+        embedded.append(ipaddress.IPv4Address(raw[9:13]))             # /64
+        embedded.append(ipaddress.IPv4Address(raw[12:16]))            # /96
+    if ip_obj in _IPV4_TRANSLATED_NET:
+        embedded.append(ipaddress.IPv4Address(val & 0xFFFFFFFF))
+    if ip_obj in _IPV4_COMPAT_NET and val not in (0, 1):
+        embedded.append(ipaddress.IPv4Address(val & 0xFFFFFFFF))
+    return embedded
+
+
+def validate_dynamic_target_host(host: str) -> None:
+    """Проверить хост динамического MCP URI: блокировать loopback, metadata, link-local и unspecified.
+
+    В отличие от ``validate_outbound_url(allow_private_network=False)``, разрешает обычные
+    корпоративные RFC1918-адреса (``10.x``, ``172.16.x``, ``192.168.x``), но блокирует все
+    нестандартные формы IPv4 (decimal/hex/octal/127.1) и IPv6-обёртки (mapped/NAT64/6to4/Teredo).
+    """
+    cleaned = host.strip().strip("[]").rstrip(".").lower()
+    if not cleaned:
+        raise ConfigurationError("Dynamic target host must not be empty")
+    if cleaned in _METADATA_HOSTNAMES or cleaned in _LOCAL_HOSTNAMES or cleaned.endswith(".localhost"):
+        raise ConfigurationError(f"Dynamic target host {cleaned!r} is blocked by SSRF guard")
+
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError:
+        ip_obj = _parse_nonstandard_ipv4(cleaned)
+
+    if ip_obj is None:
+        return
+
+    check_list: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        check_list.extend(_extract_embedded_ipv4(ip_obj))
+    for cand in check_list:
+        is_this_net = isinstance(cand, ipaddress.IPv4Address) and cand in _THIS_HOST_V4_NET
+        if (
+            cand.is_loopback
+            or cand.is_link_local
+            or cand.is_unspecified
+            or is_this_net
+            or _is_metadata_ip(cand)
+        ):
+            raise ConfigurationError(
+                f"Dynamic target host {cleaned!r} resolves to blocked loopback/metadata/link-local IP {cand}"
+            )
 
 
 def _resolve_and_validate(

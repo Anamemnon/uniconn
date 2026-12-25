@@ -13,6 +13,7 @@ import contextlib
 import contextvars
 import importlib
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,10 +136,11 @@ class InMemoryTracer:
     а также удобен для контрактного и unit-тестирования телеметрии.
     """
 
-    def __init__(self, service_name: str = "uniconn") -> None:
-        """Инициализировать InMemoryTracer."""
+    def __init__(self, service_name: str = "uniconn", *, max_spans: int = 1000) -> None:
+        """Инициализировать InMemoryTracer с ограниченным кольцевым буфером ``max_spans``."""
         self.service_name = service_name
-        self.spans: list[RecordedSpan] = []
+        self.max_spans = max(1, int(max_spans))
+        self.spans: deque[RecordedSpan] = deque(maxlen=self.max_spans)
         self._counter = 0
 
     def clear(self) -> None:
@@ -319,7 +321,22 @@ class OtelTracingHook:
             return
         raw_msg = str(exc)
         safe_msg = self._sanitize(raw_msg)
-        if safe_msg != raw_msg:
+        chain_dirty = False
+        cur: BaseException | None = exc.__cause__ or exc.__context__
+        seen_ids: set[int] = {id(exc)}
+        while cur is not None and id(cur) not in seen_ids:
+            seen_ids.add(id(cur))
+            cur_msg = str(cur)
+            if self._sanitize(cur_msg) != cur_msg:
+                chain_dirty = True
+                break
+            cur = cur.__cause__ or cur.__context__
+        if not chain_dirty and isinstance(exc, ExecutionError):
+            for field_val in (exc.stdout, exc.stderr, exc.command):
+                if isinstance(field_val, str) and self._sanitize(field_val) != field_val:
+                    chain_dirty = True
+                    break
+        if safe_msg != raw_msg or chain_dirty:
             span.record_exception(RuntimeError(f"{type(exc).__name__}: {safe_msg}"))
         else:
             span.record_exception(exc)

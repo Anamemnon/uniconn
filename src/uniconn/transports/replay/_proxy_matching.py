@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ..._logging import SecretMaskingFilter, sanitize_nested_value
-from ...config.models import collect_config_secrets
+from ...config.models import collect_config_secrets, scrub_known_secrets
 from ...exceptions import CassetteMissError, UniconnError
 from .models import (
     _ERROR_MAP,
@@ -66,11 +66,7 @@ class _CassetteMatchingMixin:
 
         def _scrub(node: Any) -> Any:
             if isinstance(node, str):
-                out = node
-                for secret in secrets:
-                    if secret in out:
-                        out = out.replace(secret, "***REDACTED***")
-                return out
+                return scrub_known_secrets(node, secrets)
             if isinstance(node, list):
                 return [_scrub(x) for x in node]
             if isinstance(node, tuple):
@@ -86,8 +82,7 @@ class _CassetteMatchingMixin:
             return text
         res = normalize_temp_paths(text) if (normalize and self._normalize_temp) else text
         if self._mask_secrets:
-            for secret in self._known_secrets():
-                res = res.replace(secret, "***REDACTED***")
+            res = scrub_known_secrets(res, self._known_secrets())
             res = SecretMaskingFilter._mask_string(res)
         return res
 
@@ -96,8 +91,7 @@ class _CassetteMatchingMixin:
             return None
         res = normalize_temp_paths(text) if self._normalize_temp else text
         if self._mask_secrets:
-            for secret in self._known_secrets():
-                res = res.replace(secret, "***REDACTED***")
+            res = scrub_known_secrets(res, self._known_secrets())
             res = SecretMaskingFilter._mask_string(res)
         return res
 
@@ -214,6 +208,8 @@ class _CassetteMatchingMixin:
         kwargs: dict[str, Any],
     ) -> RecordedPyRpcInteraction | None:
         norm_source = (self._norm_key(source) or "").strip()
+        norm_args = self._sanitize_nested(args) if self._mask_secrets else args
+        norm_kwargs = self._sanitize_nested(kwargs) if self._mask_secrets else kwargs
         matched_repeat: RecordedPyRpcInteraction | None = None
 
         for idx, item in enumerate(self._cassette.interactions):
@@ -226,9 +222,9 @@ class _CassetteMatchingMixin:
                     continue
                 if norm_source and item.source and (self._norm_key(item.source) or "").strip() != norm_source:
                     continue
-                if item.args != args or item.kwargs != kwargs:
+                if item.args != norm_args or item.kwargs != norm_kwargs:
                     continue
-            elif item.kwargs and kwargs and item.kwargs != kwargs:
+            elif item.kwargs and norm_kwargs and item.kwargs != norm_kwargs:
                 continue
             if idx not in self._consumed_indices:
                 self._consumed_indices.add(idx)

@@ -355,15 +355,20 @@ class GnmiWireCodec:
             return encode_bytes_field(5, value)
         if enc in ("json_ietf", "json") or isinstance(value, Mapping | list):
             if isinstance(value, bytes):
+                try:
+                    decoded_json = value.decode("utf-8")
+                    json.loads(decoded_json, parse_constant=_reject_json_constant)
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise ValueError(f"Invalid RFC 8259 JSON payload for {enc!r}: {exc}") from exc
                 json_bytes = value
             elif isinstance(value, str):
                 try:
                     json.loads(value, parse_constant=_reject_json_constant)
                     json_bytes = value.encode("utf-8")
                 except ValueError:
-                    json_bytes = json.dumps(value, ensure_ascii=False).encode("utf-8")
+                    json_bytes = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
             else:
-                json_bytes = json.dumps(value, ensure_ascii=False).encode("utf-8")
+                json_bytes = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
             # gnmi.proto TypedValue: json_val = 10, json_ietf_val = 11
             field_no = 11 if enc == "json_ietf" else 10
             return encode_bytes_field(field_no, json_bytes)
@@ -774,6 +779,7 @@ class GnmiWireCodec:
 __all__ = [
     "ENCODING_ENUM_TO_NAME",
     "ENCODING_NAME_TO_ENUM",
+    "MAX_GRPC_FRAME_BYTES",
     "GnmiPath",
     "GnmiPathElem",
     "GnmiWireCodec",
@@ -787,4 +793,5 @@ __all__ = [
     "pack_grpc_frame",
     "parse_gnmi_path",
     "read_grpc_frame",
+    "validate_grpc_frame_header",
 ]

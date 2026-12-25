@@ -201,9 +201,15 @@ def build_mcp_client_config(
     if inventory:
         args.extend(["--inventory", str(Path(inventory).resolve())])
     if uris:
+        from ..config.secrets import SecretResolver
+
+        secret_schemes = tuple(f":{s.lower()}://" for s in SecretResolver.list_schemes())
         masked_uris: list[str] = []
         redacted_any = False
         for u in uris:
+            if any(marker in u.lower() for marker in secret_schemes):
+                masked_uris.append(u)
+                continue
             mu = mask_uri_secrets(u)
             if mu != u:
                 redacted_any = True
@@ -267,7 +273,14 @@ def build_mcp_client_config(
     if policy_file:
         args.extend(["--policy-file", str(Path(policy_file).resolve())])
     if opa_url:
-        args.extend(["--opa-url", opa_url])
+        masked_opa = mask_uri_secrets(opa_url)
+        if masked_opa != opa_url:
+            print(
+                "Warning: secrets in --opa-url were redacted from generated MCP config; "
+                "configure OPA credentials via environment variables.",
+                file=sys.stderr,
+            )
+        args.extend(["--opa-url", masked_opa])
     if agent_role != "operator":
         args.extend(["--agent-role", agent_role])
 
@@ -377,7 +390,7 @@ def _build_mcp_server_from_args(
         group=group,
         host=host,
         include_local=local,
-        default_to_local=not has_tenant_regs,
+        default_to_local=not has_tenant_regs and not auth_config,
         policy=policy,
     )
     tenant_regs: dict[str, MCPHostRegistry] = {}

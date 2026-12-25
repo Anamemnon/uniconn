@@ -124,23 +124,17 @@ async def wait_for_port(
     delay: float = 0.0,
 ) -> float:
     """Ожидать открытия (``open``) или закрытия (``closed``) TCP-порта."""
-    if conn.dry_run:
-        return 0.0
-
-    if not math.isfinite(interval) or interval <= 0:
+    if isinstance(interval, bool) or not math.isfinite(interval) or interval <= 0:
         raise ConfigurationError(f"interval must be finite and > 0 (got {interval!r})")
-    if not math.isfinite(timeout) or timeout < 0:
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout < 0:
         raise ConfigurationError(f"timeout must be finite and >= 0 (got {timeout!r})")
+    if isinstance(delay, bool) or not math.isfinite(delay) or delay < 0:
+        raise ConfigurationError(f"delay must be finite and >= 0 (got {delay!r})")
     if isinstance(port, bool) or not isinstance(port, int):
         raise ConfigurationError(f"port must be an integer in range 1..65535 (got {port!r})")
     port_num = port
     if not 1 <= port_num <= 65535:
         raise ConfigurationError(f"port must be in range 1..65535 (got {port_num!r})")
-
-    start = time.monotonic()
-    deadline = start + timeout
-    if delay > 0:
-        await asyncio.sleep(delay)
 
     if host is not None:
         target_host = host
@@ -149,14 +143,28 @@ async def wait_for_port(
     else:
         target_host = "127.0.0.1"
 
-    if not target_host.strip() or any(ch in target_host for ch in ("\x00", "\n", "\r")):
+    if (
+        not target_host.strip()
+        or target_host.lstrip().startswith("-")
+        or any(ch in target_host for ch in ("\x00", "\n", "\r"))
+    ):
         raise ConfigurationError(f"Invalid target host: {target_host!r}")
+
+    if conn.dry_run:
+        return 0.0
+
+    start = time.monotonic()
+    deadline = start + timeout
+    if delay > 0:
+        await asyncio.sleep(delay)
 
     while True:
         is_open = False
-        remaining = max(0.2, deadline - time.monotonic())
+        remaining = max(0.05, deadline - time.monotonic())
+        if timeout > 0:
+            remaining = min(remaining, timeout)
         if check_from == "local":
-            probe_timeout = max(0.2, min(2.0, interval, remaining))
+            probe_timeout = max(0.05, min(2.0, interval, remaining))
             try:
                 _reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(target_host, port_num),

@@ -460,9 +460,9 @@ def register_exec_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
                                 continue
                             result = await session.execute(cmd)
                             if result.stdout:
-                                console.print(result.stdout)
+                                console.print(result.stdout, markup=False)
                             if result.stderr:
-                                console.print(f"[red]{result.stderr}[/red]")
+                                console.print(f"[red]{rich_escape(result.stderr)}[/red]")
                         except KeyboardInterrupt:
                             console.print("\n[dim]Use 'exit' to quit[/dim]")
                             continue
@@ -473,7 +473,7 @@ def register_exec_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
             except Exception as e:
                 console.print(
                     Panel(
-                        f"[red]Connection error:[/red] {e}",
+                        f"[red]Connection error:[/red] {rich_escape(mask_uri_secrets(str(e)))}",
                         border_style="red",
                     )
                 )

@@ -221,4 +221,38 @@ class TestRegexSafetyAndReDoS:
         with pytest.raises(ConfigurationError):
             Cassette(transport="local").sanitize(custom_patterns={redos: "x"})
 
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "http://[64:ff9b:1:a9fe:00a9:fe00::]/latest/meta-data/",  # RFC 6052 /48
+            "http://[64:ff9b:1:00a9:00fe:a9fe::]/latest/meta-data/",  # RFC 6052 /56
+            "http://[64:ff9b:1:0:00a9:fea9:fe00:0]/latest/meta-data/",  # RFC 6052 /64
+            "http://[::ffff:0:169.254.169.254]/latest/meta-data/",  # RFC 2765
+            "http://[::127.0.0.1]/admin",  # IPv4-compatible IPv6
+            "http://0.1.2.3/admin",  # 0.0.0.0/8
+            "http://metadata/latest/meta-data/",
+            "http://instance-data/latest/meta-data/",
+        ],
+    )
+    def test_validate_outbound_url_blocks_rfc6052_and_zero_net(self, bad_url: str) -> None:
+        with pytest.raises(ConfigurationError, match=r"blocked|restricted"):
+            validate_outbound_url(bad_url, allow_private_network=False, allow_metadata=False)
+
+    @pytest.mark.parametrize(
+        "bad_pattern",
+        [
+            r"(?i)(a|A)+$",
+            r"(?i:ab|Ab)+$",
+            r"([α-ω]|[α-ε])+$",
+        ],
+    )
+    def test_validate_safe_regex_handles_inline_flags_and_greek(self, bad_pattern: str) -> None:
+        with pytest.raises(ConfigurationError, match="Overlapping alternation"):
+            validate_safe_regex(bad_pattern)
+
+    def test_validate_safe_regex_rejects_locale_flag_safely(self) -> None:
+        with pytest.raises(ConfigurationError, match="Invalid regular expression"):
+            validate_safe_regex(r"(?L:[a-z]|[a-f])+$")
+
+
 

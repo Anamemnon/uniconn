@@ -155,11 +155,6 @@ async def raw_open_shell(
     **kwargs: Any,
 ) -> ShellSession:
     """Низкоуровневое открытие интерактивной сессии ``ShellSession`` на транспорте."""
-    if conn.dry_run:
-        raise CapabilityNotSupportedError(
-            "Interactive shell cannot be opened in dry_run mode",
-            host=conn.config.host,
-        )
     shell_type = str(kwargs.pop("shell_type", conn.config.options.get("shell_type", "posix"))).strip().lower()
     await check_connection_policy_gate(
         conn,
@@ -169,6 +164,11 @@ async def raw_open_shell(
         risk_tier="DESTRUCTIVE",
         risk_reasons=("Interactive shell allows arbitrary uninspected commands",),
     )
+    if conn.dry_run:
+        raise CapabilityNotSupportedError(
+            "Interactive shell cannot be opened in dry_run mode",
+            host=conn.config.host,
+        )
     if not conn.transport.is_connected:
         await conn.transport.connect()
 
@@ -254,12 +254,13 @@ async def expect_command(
         and cmd_str.startswith("python3 ")
     ):
         cmd_str = f'"{sys.executable}" {cmd_str[len("python3 "):]}'
-    effective_dry_run = conn.dry_run if dry_run is None else dry_run
+    effective_dry_run = conn._effective_dry_run(dry_run)
     await check_connection_policy_gate(
         conn,
         action_type="command_execution",
         tool_name="conn.expect",
         command=cmd_str,
+        sensitive=sensitive,
         dry_run=effective_dry_run,
     )
     if effective_dry_run:

@@ -654,7 +654,7 @@ def build_default_tools(policy: MCPSecurityPolicy) -> list[MCPToolDefinition]:
                     "checkpoint_token": {
                         "type": "string",
                         "description": (
-                            "Optional HMAC-signed opaque checkpoint token ('ucp1....') from a failed Flow run "
+                            "Optional HMAC-signed opaque checkpoint token ('ucp2....') from a failed Flow run "
                             "for 100% stateless resume without shared storage."
                         ),
                     },
@@ -675,7 +675,7 @@ def build_default_tools(policy: MCPSecurityPolicy) -> list[MCPToolDefinition]:
             name="uniconn_resume_flow",
             description=(
                 "Resume a previously failed Flow execution from its checkpoint run_id or a stateless "
-                "signed opaque checkpoint_token ('ucp1....'), skipping (host, task) nodes that already "
+                "signed opaque checkpoint_token ('ucp2....'), skipping (host, task) nodes that already "
                 "succeeded in earlier runs. Provide either 'run_id' or 'checkpoint_token'."
             ),
             input_schema={
@@ -691,7 +691,7 @@ def build_default_tools(policy: MCPSecurityPolicy) -> list[MCPToolDefinition]:
                     "checkpoint_token": {
                         "type": "string",
                         "description": (
-                            "HMAC-signed opaque checkpoint token ('ucp1....') returned by a failed Flow run "
+                            "HMAC-signed opaque checkpoint token ('ucp2....') returned by a failed Flow run "
                             "for 100% stateless resume without shared storage."
                         ),
                     },

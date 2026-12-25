@@ -21,7 +21,7 @@ import logging
 import logging.handlers
 import re
 import sys
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, TextIO
@@ -173,6 +173,22 @@ def mask_uri_secrets(uri: str) -> str:
 
         scheme_prefix = uri[: scheme_sep + 3]
         rest = uri[scheme_sep + 3 :]
+        if "@" in rest:
+            # Scan '@' across full userinfo+authority so '/', '?', '#' inside a password never evade masking
+            at_idx = rest.rfind("@")
+            before_at = rest[:at_idx]
+            after_at = rest[at_idx + 1 :]
+            tail_idx = len(after_at)
+            for sep in ("/", "?", "#"):
+                pos = after_at.find(sep)
+                if pos != -1 and pos < tail_idx:
+                    tail_idx = pos
+            hostinfo = after_at[:tail_idx]
+            tail = after_at[tail_idx:]
+            if hostinfo and not any(ch.isspace() for ch in hostinfo):
+                masked_head = f"{_mask_userinfo(before_at)}@{hostinfo}"
+                return f"{scheme_prefix}{masked_head}{_mask_uri_tail(tail)}"
+
         path_idx = len(rest)
         for sep in ("/", "?"):
             pos = rest.find(sep)
@@ -181,10 +197,7 @@ def mask_uri_secrets(uri: str) -> str:
 
         raw_head = rest[:path_idx]
         tail = rest[path_idx:]
-        if "@" in raw_head:
-            userinfo, hostinfo = raw_head.rsplit("@", 1)
-            masked_head = f"{_mask_userinfo(userinfo)}@{hostinfo}"
-        elif "#" in raw_head:
+        if "#" in raw_head:
             host_only, frag = raw_head.split("#", 1)
             masked_head = host_only
             tail = f"#{frag}{tail}"
@@ -222,15 +235,15 @@ class SecretMaskingFilter(logging.Filter):
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
             "***REDACTED_PRIVATE_KEY***",
         ),
-        ("auth_bearer", r"Authorization:\s*Bearer\s+\S+", "Authorization: Bearer ***"),
-        ("auth_basic", r"Authorization:\s*Basic\s+\S+", "Authorization: Basic ***"),
-        ("auth_token", r"Authorization:\s*Token\s+\S+", "Authorization: Token ***"),
-        ("auth_digest", r"Authorization:\s*Digest\s+[^\r\n;]+", "Authorization: Digest ***"),
+        ("auth_bearer", r'Authorization["\']?\s*:\s*["\']?Bearer\s+[^\s"\',}]+', "Authorization: Bearer ***"),
+        ("auth_basic", r'Authorization["\']?\s*:\s*["\']?Basic\s+[^\s"\',}]+', "Authorization: Basic ***"),
+        ("auth_token", r'Authorization["\']?\s*:\s*["\']?Token\s+[^\s"\',}]+', "Authorization: Token ***"),
+        ("auth_digest", r'Authorization["\']?\s*:\s*["\']?Digest\s+[^\r\n;]+', "Authorization: Digest ***"),
         ("bearer", r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", "Bearer ***"),
         ("jwt", r"(?-i:\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]*)", "***REDACTED_JWT***"),
-        ("x_auth_token", rf"X-Auth-Token\s*:\s*{_HEADER_VAL}", "X-Auth-Token: ***"),
-        ("pve_auth_cookie", rf"PVEAuthCookie\s*[=:]\s*{_HEADER_VAL}", "PVEAuthCookie=***"),
-        ("csrf_token", rf"CSRFPreventionToken\s*:\s*{_HEADER_VAL}", "CSRFPreventionToken: ***"),
+        ("x_auth_token", rf'X-Auth-Token["\']?\s*:\s*{_HEADER_VAL}', "X-Auth-Token: ***"),
+        ("pve_auth_cookie", rf'PVEAuthCookie["\']?\s*[=:]\s*{_HEADER_VAL}', "PVEAuthCookie=***"),
+        ("csrf_token", rf'CSRFPreventionToken["\']?\s*:\s*{_HEADER_VAL}', "CSRFPreventionToken: ***"),
         ("pve_token", r"PVEAPIToken=\S+", "PVEAPIToken=***"),
         ("aws_secret", rf'["\']?aws_secret_access_key{_KV_SEP}{_KV_VAL}', "aws_secret_access_key=***"),
         ("private_key", rf'["\']?private[_-]?key{_KV_SEP}{_KV_VAL}', "private_key=***"),
@@ -238,10 +251,10 @@ class SecretMaskingFilter(logging.Filter):
         ("sudo_password", rf'["\']?sudo_password{_KV_SEP}{_KV_VAL}', "sudo_password=***"),
         ("passphrase", rf'["\']?passphrase{_KV_SEP}{_KV_VAL}', "passphrase=***"),
         ("password", rf'["\']?password{_KV_SEP}{_KV_VAL}', "password=***"),
-        ("pass_short", rf'\bpass{_KV_SEP}{_KV_VAL}', "pass=***"),
+        ("pass_short", rf'(?:(?<=_)|(?<=-)|\b)pass{_KV_SEP}{_KV_VAL}', "pass=***"),
         ("secret", rf'["\']?secret{_KV_SEP}{_KV_VAL}', "secret=***"),
         ("token", rf'["\']?token{_KV_SEP}{_KV_VAL}', "token=***"),
-        ("uri", r"://[^:\s/@]+:[^\s/?#]+@", "://***:***@"),
+        ("uri", r"://[^:\s/@]+:[^\s@]+@", "://***:***@"),
     )
 
     PATTERNS: list[tuple[re.Pattern[str], str]] = [
@@ -332,7 +345,7 @@ def _sanitize_value(
     if isinstance(value, str):
         return SecretMaskingFilter._mask_string(value) if mask_patterns else value
 
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         mutated_dict: dict[str, Any] | None = None
         for k, v in value.items():
             sk = str(k)

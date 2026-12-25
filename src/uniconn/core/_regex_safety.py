@@ -94,7 +94,16 @@ _INLINE_FLAG_MAP: dict[str, int] = {
     "u": re.UNICODE,
     "x": re.VERBOSE,
 }
-_SAMPLE_CHARS: tuple[str, ...] = (*(chr(c) for c in range(128)), "\u00e9", "\u0430", "\u0410", "\u4e2d")
+_SAMPLE_CHARS: tuple[str, ...] = (
+    *(chr(c) for c in range(128)),
+    "\u00e9",
+    "\u03b1",
+    "\u03b5",
+    "\u03c9",
+    "\u0430",
+    "\u0410",
+    "\u4e2d",
+)
 
 
 def _extract_group_flags(group_body: str, base_flags: int) -> tuple[str, int]:
@@ -118,11 +127,9 @@ def _has_overlapping_char_classes(alts: list[str], *, flags: int = 0) -> bool:
     """Проверить пересечение множеств символов у односимвольных альтернатив (напр. ``[a-z]|[a-f]``)."""
     compiled: list[re.Pattern[str]] = []
     for alt in alts:
-        if len(alt) > 64:
-            continue
         try:
             comp = re.compile(alt, flags)
-        except re.error:
+        except (re.error, ValueError):
             return False
         compiled.append(comp)
     if len(compiled) < 2:
@@ -147,8 +154,10 @@ def _has_overlapping_alternatives(group_body: str, *, flags: int = 0) -> bool:
     alts = _split_top_level_alternatives(cleaned)
     if len(alts) < 2:
         return False
+    ignore_case = bool(eff_flags & re.IGNORECASE)
+    norm_alts = [a.lower() if ignore_case else a for a in alts]
     seen: set[str] = set()
-    for alt in alts:
+    for alt in norm_alts:
         if not alt:
             return True
         if alt in seen:
@@ -157,8 +166,8 @@ def _has_overlapping_alternatives(group_body: str, *, flags: int = 0) -> bool:
     # Проверка тривиального префиксного пересечения (например, (a|ab)+ или (\w|\d)+)
     if any(a == "." or a == "\\w" for a in alts):
         return True
-    for idx, left in enumerate(alts):
-        for right in alts[idx + 1 :]:
+    for idx, left in enumerate(norm_alts):
+        for right in norm_alts[idx + 1 :]:
             if (left.startswith(right) or right.startswith(left)) and min(len(left), len(right)) > 0:
                 return True
     return _has_overlapping_char_classes(alts, flags=eff_flags)
@@ -248,6 +257,9 @@ def _detect_nested_quantifier_redos(pattern: str, *, flags: int = 0) -> str | No
     return None
 
 
+_LEADING_INLINE_FLAGS_RE = re.compile(r"^\(\?([aiLmsux]+)\)")
+
+
 def validate_safe_regex(
     pattern: str,
     *,
@@ -277,7 +289,13 @@ def validate_safe_regex(
             f"(got {len(pattern)})"
         )
 
-    redos_reason = _detect_nested_quantifier_redos(pattern, flags=flags)
+    eff_flags = flags
+    lead_m = _LEADING_INLINE_FLAGS_RE.match(pattern)
+    if lead_m is not None:
+        for ch in lead_m.group(1):
+            eff_flags |= _INLINE_FLAG_MAP[ch]
+
+    redos_reason = _detect_nested_quantifier_redos(pattern, flags=eff_flags)
     if redos_reason is not None:
         raise ConfigurationError(f"{redos_reason}: {pattern!r}")
 

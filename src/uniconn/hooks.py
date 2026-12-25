@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shlex
 from collections.abc import Callable, Sequence
@@ -110,7 +111,9 @@ def audit_log_hook(
                 else _mask_text(result.stderr)
             )
 
-        with log_path.open("a", encoding="utf-8") as f:
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     return _on_after_run

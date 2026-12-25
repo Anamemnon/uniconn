@@ -807,4 +807,50 @@ class TestPolicyFailClosedAndPathGuards:
         assert tier_attr == "DESTRUCTIVE"
 
 
+@pytest.mark.asyncio
+async def test_policy_gate_covers_oversized_script_sync_dir_and_sensitive_expect(tmp_path: Path) -> None:
+    """Policy gate fails closed on scripts > 1 MiB, gates sync_dir, preserves shell risk, redacts sensitive expect."""
+    big_script = tmp_path / "huge.sh"
+    big_script.write_bytes(b"echo ok\n" * (140 * 1024))  # > 1 MiB
+
+    conn = Connection.local()
+    PolicyGuardrailMiddleware(
+        conn,
+        config=PolicyGuardrailConfig(enabled=True, preset="strict", default_role="operator"),
+    ).attach()
+    async with conn:
+        with pytest.raises(PolicyViolationError, match="limit"):
+            await conn.run_script(big_script)
+
+        local_dir = tmp_path / "src_dir"
+        local_dir.mkdir()
+        (local_dir / "a.txt").write_text("hi", encoding="utf-8")
+        with pytest.raises(PolicyViolationError):
+            await conn.files.sync_dir(str(local_dir), "/etc/blocked_sync_target", delete=True)
+
+        secret_cmd = "cat /etc/shadow # super_secret_token_999"
+        with pytest.raises(PolicyViolationError) as exc_info:
+            await conn.expect(secret_cmd, {"ok": "y"}, sensitive=True)
+        assert "super_secret_token_999" not in str(exc_info.value)
+
+    engine = EmbeddedPolicyEngine(
+        declarative_rules=[
+            DeclarativePolicyRule.from_dict(
+                {"id": "req-appr-shell", "decision": "REQUIRE_APPROVAL", "when": {"action.type": "command_execution"}}
+            )
+        ]
+    )
+    shell_ctx = build_auth_context(
+        role="operator",
+        host="h1",
+        action_type="command_execution",
+        tool_name="conn.open_shell",
+        command="open_shell",
+        risk_tier="DESTRUCTIVE",
+    )
+    res = await engine.evaluate(shell_ctx)
+    assert res.risk_tier == "DESTRUCTIVE"
+
+
+
 

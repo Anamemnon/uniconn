@@ -85,6 +85,7 @@ class MCPAuthenticator:
         if mode == "mtls":
             if self.mtls_validator is None:
                 raise MCPAuthError("mTLS validator is not configured", status_code=401)
+            await self.mtls_validator.preload_ca_async()
             return self.mtls_validator.validate_scope(scope, headers)
 
         if mode == "either":
@@ -94,6 +95,7 @@ class MCPAuthenticator:
                     raise MCPAuthError("OAuth2 authentication is not enabled", status_code=401)
                 return await self.oauth2_validator.validate_token(token)
             if self.mtls_validator is not None:
+                await self.mtls_validator.preload_ca_async()
                 return self.mtls_validator.validate_scope(scope, headers)
             raise MCPAuthError("Missing Bearer token or client mTLS certificate", status_code=401)
 
@@ -104,6 +106,7 @@ class MCPAuthenticator:
         if self.oauth2_validator is None or self.mtls_validator is None:
             raise MCPAuthError("Both OAuth2 and mTLS validators must be configured", status_code=401)
 
+        await self.mtls_validator.preload_ca_async()
         cert_identity = self.mtls_validator.validate_scope(
             scope,
             headers,
@@ -124,12 +127,18 @@ class MCPAuthenticator:
             if cnf_thumb is not None:
                 if not isinstance(cnf_thumb, str) or not cert_identity.cert_thumbprint_sha256:
                     raise MCPAuthError("Invalid RFC 8705 cnf.x5t#S256 claim", status_code=401)
-                if not hmac.compare_digest(cnf_thumb, cert_identity.cert_thumbprint_sha256):
+                if not hmac.compare_digest(
+                    cnf_thumb.encode("utf-8"),
+                    cert_identity.cert_thumbprint_sha256.encode("utf-8"),
+                ):
                     raise MCPAuthError(
                         "JWT cnf.x5t#S256 thumbprint does not match client mTLS certificate",
                         status_code=401,
                     )
-            elif mtls_cfg.require_jwt_cert_binding:
+            elif (
+                mtls_cfg.require_jwt_cert_binding is True
+                or (self.config.mode == "both" and mtls_cfg.require_jwt_cert_binding is None)
+            ):
                 raise MCPAuthError(
                     "JWT is missing required RFC 8705 cnf.x5t#S256 certificate binding claim",
                     status_code=401,

@@ -542,6 +542,7 @@ class CommandASTParser:
         wrappers: list[str],
         env_assignments: dict[str, str],
         var_table: dict[str, str],
+        _split_depth: int = 0,
     ) -> tuple[int, tuple[str, tuple[str, ...], bool] | None, bool]:
         n = len(tokens)
         wrappers.append("env")
@@ -549,6 +550,17 @@ class CommandASTParser:
         while idx < n:
             cur = tokens[idx]
             if cur in ("-S", "--split-string") and idx + 1 < n:
+                if _split_depth < 3:
+                    try:
+                        expanded = shlex.split(tokens[idx + 1], posix=True)
+                    except ValueError:
+                        expanded = tokens[idx + 1].split()
+                    if expanded:
+                        wrappers.append("env -S")
+                        tokens[idx : idx + 2] = expanded
+                        n = len(tokens)
+                        _split_depth += 1
+                        continue
                 return idx, (tokens[idx + 1], (*wrappers, "env -S"), False), True
             if cur in cls._ENV_OPTS_WITH_ARG and idx + 1 < n:
                 if cur in ("-C", "--chdir"):
@@ -596,7 +608,27 @@ class CommandASTParser:
                 k, v = tok.split("=", 1)
                 env_assignments[k] = v
                 var_table[k] = v
-                if k in ("LD_PRELOAD", "LD_LIBRARY_PATH") or (
+                if k in (
+                    "LD_PRELOAD",
+                    "LD_LIBRARY_PATH",
+                    "LD_AUDIT",
+                    "DYLD_INSERT_LIBRARIES",
+                    "DYLD_LIBRARY_PATH",
+                    "BASH_ENV",
+                    "ENV",
+                    "PROMPT_COMMAND",
+                    "SHELLOPTS",
+                    "BASHOPTS",
+                    "PS4",
+                    "PERL5OPT",
+                    "PERL5LIB",
+                    "PYTHONINSPECT",
+                    "PYTHONPATH",
+                    "PYTHONSTARTUP",
+                    "RUBYOPT",
+                    "RUBYLIB",
+                    "NODE_OPTIONS",
+                ) or (
                     k == "PATH" and any(p.startswith(("/tmp", "/var/tmp", "/dev/shm", ".")) for p in v.split(":"))
                 ):
                     segment_obf = True

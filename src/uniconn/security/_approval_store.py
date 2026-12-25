@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 if TYPE_CHECKING:
     from .models import ApprovalRequest, HITLPolicy
 
-from .._logging import SecretMaskingFilter
+from .._logging import SecretMaskingFilter, sanitize_nested_value
 from ..core.resilience import LoopBoundResource
 from ..exceptions import (
     ApprovalAlreadyConsumedError,
@@ -182,10 +182,35 @@ ApprovalStoreProtocol = StateStore
 class InMemoryStateStore:
     """Zero-disk асинхронное хранилище в памяти (режим по умолчанию для SDK и тестов)."""
 
-    def __init__(self) -> None:
-        """Инициализировать пустое in-memory хранилище."""
+    def __init__(self, *, max_entries: int = 10_000) -> None:
+        """Инициализировать пустое in-memory хранилище с лимитом ``max_entries``."""
         self._lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
         self._entries: dict[tuple[str, str], StateRecord] = {}
+        self.max_entries = max(1, int(max_entries))
+
+    def _evict_if_needed_locked(self, now: float) -> None:
+        expired_keys = [
+            key
+            for key, rec in self._entries.items()
+            if key[0] != _META_STATE_NAMESPACE and rec.expires_at is not None and rec.expires_at <= now
+        ]
+        for key in expired_keys:
+            self._entries.pop(key, None)
+        if len(self._entries) < self.max_entries:
+            return
+        terminal_statuses = {"CONSUMED", "REJECTED", "EXPIRED", "completed"}
+        for key in [
+            k
+            for k, rec in self._entries.items()
+            if k[0] != _META_STATE_NAMESPACE and rec.status in terminal_statuses
+        ]:
+            self._entries.pop(key, None)
+            if len(self._entries) < self.max_entries:
+                return
+        for key in [k for k in self._entries if k[0] != _META_STATE_NAMESPACE]:
+            self._entries.pop(key, None)
+            if len(self._entries) < self.max_entries:
+                return
 
     @property
     def _lock(self) -> asyncio.Lock:
@@ -278,6 +303,8 @@ class InMemoryStateStore:
                 updated_at=now,
                 expires_at=expires_at,
             )
+            if existing is None:
+                self._evict_if_needed_locked(now)
             self._entries[(ns, k)] = stored
             return _clone_record(stored)
 
@@ -401,10 +428,8 @@ def _normalize_parameters_for_hmac(parameters: Mapping[str, Any] | None) -> dict
             continue
         if k == "content" and isinstance(v, str):
             cleaned["content_sha256"] = hashlib.sha256(v.encode("utf-8")).hexdigest()
-        elif isinstance(v, str):
-            cleaned[str(k)] = SecretMaskingFilter._mask_string(v)
         else:
-            cleaned[str(k)] = v
+            cleaned[str(k)] = sanitize_nested_value({str(k): v})[str(k)]
     return cleaned
 
 
@@ -511,8 +536,11 @@ def write_approval_audit_entry(
         else None,
         **extra,
     }
-    with contextlib.suppress(OSError), audit_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    with contextlib.suppress(OSError):
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(audit_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def raise_for_terminal_approval_status(

@@ -97,6 +97,7 @@ class _GrpcFrameBuffer:
                 )
             except ExecutionError:
                 self._buf.clear()
+                self._ready.clear()
                 raise
             if len(self._buf) < 5 + msg_len:
                 break
@@ -1010,7 +1011,12 @@ class _GrpcServerSession:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            await stream.finish(grpc_status=13, grpc_message=str(exc))
+            status_code = (
+                exc.exit_code
+                if isinstance(exc, ExecutionError) and exc.exit_code in (8, 12)
+                else 13
+            )
+            await stream.finish(grpc_status=status_code, grpc_message=str(exc))
         finally:
             if not stream.finished:
                 await stream.finish(grpc_status=0)

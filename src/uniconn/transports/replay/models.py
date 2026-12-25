@@ -288,6 +288,8 @@ class Cassette(BaseModel):
 
         replacements = 0
 
+        from ..._logging import SecretMaskingFilter
+
         def _sub(text: str | None) -> str | None:
             nonlocal replacements
             if not text:
@@ -296,6 +298,11 @@ class Cassette(BaseModel):
             for pat, repl in rules:
                 res, n = pat.subn(repl, res)
                 replacements += n
+            if redact_tokens:
+                masked = SecretMaskingFilter._mask_string(res)
+                if masked != res:
+                    replacements += 1
+                    res = masked
             return res
 
         if self.host and redact_ips:
@@ -325,7 +332,7 @@ class Cassette(BaseModel):
                 if it.cwd:
                     it.cwd = _sub(it.cwd)
                 if it.env:
-                    it.env = {k: (_sub(v) or "") for k, v in it.env.items()}
+                    it.env = _sub_nested(it.env)
                 if it.error_message:
                     it.error_message = _sub(it.error_message)
             elif isinstance(it, RecordedStreamInteraction):

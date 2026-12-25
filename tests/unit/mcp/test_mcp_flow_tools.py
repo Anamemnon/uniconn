@@ -948,3 +948,118 @@ async def test_dry_run_flow_still_enforces_policy_deny() -> None:
         await server.close()
 
 
+@pytest.mark.asyncio
+async def test_mixed_safe_and_untagged_flow_requires_approval(tmp_path: Path) -> None:
+    """Flow mixing a read-only tagged task with an untagged task still requires HITL approval."""
+    from uniconn.mcp._flow_checkpoints import FlowRiskEvaluator
+    from uniconn.security.models import HITLPolicy
+
+    @task(tags=["read_only"])
+    async def inspect(conn: Any) -> str:
+        _ = conn
+        return "ok"
+
+    @task
+    async def mutate(conn: Any) -> str:
+        _ = conn
+        return "ok"
+
+    entry = MCPHostEntry(
+        name="prod-01",
+        uri="local://",
+        masked_uri="local://",
+        transport="local",
+        host="localhost",
+        groups=("prod",),
+    )
+    flow = Flow(name="mixed_flow", tasks=[inspect, mutate])
+    assessment, _ = FlowRiskEvaluator.evaluate(
+        flow,
+        entries=[entry],
+        vars={},
+        tags=None,
+        mode="barrier",
+        dry_run=False,
+        policy=HITLPolicy(enabled=True, store_path=str(tmp_path / "approvals.json")),
+    )
+    assert assessment.requires_approval is True
+
+
+@pytest.mark.asyncio
+async def test_evicted_plan_hash_preserves_valid_approval(
+    tmp_path: Path,
+    mcp_server_factory: Any,
+) -> None:
+    """When a valid approved plan_hash is missing from cache, ValueError is raised without consuming approval_id."""
+    from uniconn.security.models import ApprovalStatus
+
+    cfg_file = tmp_path / "evict.cfg"
+    cfg_file.write_text("WORKERS=2\n", encoding="utf-8")
+
+    @task
+    async def tune(conn: Any, workers: int = 2) -> str:
+        res = await conn.state.ensure_file(str(cfg_file), content=f"WORKERS={workers}\n")
+        return res.status
+
+    flow = Flow(name="evict_tune", tasks=[tune], risk_tier="medium")
+    policy = MCPSecurityPolicy(
+        allow_write=True,
+        hitl=HITLPolicy(enabled=True, store_path=str(tmp_path / "approvals_evict.json")),
+    )
+    registry = MCPHostRegistry.from_sources(include_local=True, policy=policy)
+    server = mcp_server_factory(
+        registry=registry,
+        flows=[flow],
+    )
+    prop_resp = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "uniconn_propose_action",
+                "arguments": {
+                    "tool_name": "uniconn_run_flow",
+                    "flow_name": "evict_tune",
+                    "targets": ["local"],
+                    "vars": {"workers": 6},
+                },
+            },
+        }
+    )
+    assert isinstance(prop_resp, dict)
+    prop_data = json.loads(prop_resp["result"]["content"][0]["text"])
+    approval_id = prop_data["approval"]["approval_id"]
+    plan_hash = prop_data["plan_hash"]
+    assert server.approval_manager is not None
+    await server.approval_manager.approve(approval_id, decided_by="sre")
+
+    # Simulate cache eviction
+    server._fleet_plan_cache.clear()
+
+    resp_evicted = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "uniconn_run_flow",
+                "arguments": {
+                    "flow_name": "evict_tune",
+                    "targets": ["local"],
+                    "vars": {"workers": 6},
+                    "approval_id": approval_id,
+                    "plan_hash": plan_hash,
+                },
+            },
+        }
+    )
+    assert isinstance(resp_evicted, dict)
+    assert resp_evicted["result"].get("isError") is True
+    assert "missing or expired" in resp_evicted["result"]["content"][0]["text"].lower()
+
+    req = await server.approval_manager.get_request(approval_id)
+    assert req.status == ApprovalStatus.APPROVED
+
+
+

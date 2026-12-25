@@ -11,13 +11,25 @@ from typing import TYPE_CHECKING
 
 from pydantic import SecretStr
 
+from ..exceptions import PolicyViolationError
 from ..result import Result
+from ._shell_quoting import ps_quote
 from .pipeline import check_connection_policy_gate, has_connection_policy_gate
 
 _MAX_SCRIPT_INSPECT_BYTES = 1024 * 1024  # 1 MiB
 
 
 def _read_script_for_policy(path: Path) -> str:
+    size = path.stat().st_size
+    if size > _MAX_SCRIPT_INSPECT_BYTES:
+        raise PolicyViolationError(
+            f"Script {str(path)!r} ({size} bytes) exceeds maximum static policy inspection limit "
+            f"({_MAX_SCRIPT_INSPECT_BYTES} bytes); denied fail-closed",
+            decision="DENY",
+            violations=[],
+            rule_names=["script_size_limit_guard"],
+            command=f"script:{path.name} ({size} bytes)",
+        )
     with path.open("rb") as fh:
         return fh.read(_MAX_SCRIPT_INSPECT_BYTES).decode("utf-8", errors="replace")
 
@@ -45,7 +57,7 @@ async def run_script(
     if not script_path.is_file():
         raise FileNotFoundError(f"Local script not found: {local_path}")
 
-    effective_dry_run = conn.dry_run if dry_run is None else dry_run
+    effective_dry_run = conn._effective_dry_run(dry_run)
     is_winrm = conn.transport_name in ("winrm", "wsman")
     if has_connection_policy_gate(conn):
         script_text = await asyncio.to_thread(_read_script_for_policy, script_path)
@@ -71,17 +83,14 @@ async def run_script(
             await conn.files.chmod(remote_script, 0o700)
 
         if is_winrm:
-            def _ps_q(val: str) -> str:
-                return "'" + val.replace("'", "''") + "'"
-
-            arg_tokens = [_ps_q(str(a)) for a in (args or ())]
+            arg_tokens = [ps_quote(str(a)) for a in (args or ())]
             if interpreter:
-                interp_parts = [_ps_q(p) for p in shlex.split(interpreter)]
+                interp_parts = [ps_quote(p) for p in shlex.split(interpreter)]
                 exec_target: str | list[str] = " ".join(
-                    ["&", *interp_parts, _ps_q(remote_script), *arg_tokens]
+                    ["&", *interp_parts, ps_quote(remote_script), *arg_tokens]
                 )
             else:
-                exec_target = " ".join(["&", _ps_q(remote_script), *arg_tokens])
+                exec_target = " ".join(["&", ps_quote(remote_script), *arg_tokens])
         else:
             if interpreter:
                 cmd_parts: list[str] = [*shlex.split(interpreter), remote_script]

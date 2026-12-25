@@ -770,6 +770,46 @@ def test_session_manager_min_heap_pruning_and_expiry_edge_cases(
     assert ulp_sess.session_id not in ulp_mgr._sessions
 
 
+@pytest.mark.asyncio
+async def test_session_sse_quotas_keepalive_idle_and_batch_size_limit() -> None:
+    """SSE limits, keepalive update_idle=False, auth_method binding, and JSON-RPC batch cap are enforced."""
+    from uniconn.mcp.auth import CallerIdentity
+    from uniconn.mcp.sessions import MCPSessionLimitError, MCPSessionManager
+
+    def _id(method: str = "oauth2") -> CallerIdentity:
+        return CallerIdentity(
+            agent_id="a1",
+            role="operator",
+            tenant_id="t1",
+            auth_method=method,
+            verified=True,
+        )
+
+    mgr = MCPSessionManager(ttl_seconds=60.0, max_sse_per_session=1, max_sse_per_tenant=2)
+    sess = mgr.create_session(_id("oauth2"), protocol_version="2025-03-26")
+    assert sess.matches_identity(_id("oauth2")) is True
+    assert sess.matches_identity(_id("mtls")) is False
+
+    old_seen = sess.last_seen - 10.0
+    sess.last_seen = old_seen
+    assert mgr.touch_session(sess.session_id, update_idle=False) is True
+    assert sess.last_seen == old_seen
+
+    mgr.subscribe_sse(sess)
+    with pytest.raises(MCPSessionLimitError, match="session"):
+        mgr.subscribe_sse(sess)
+
+    server = MCPServer(registry=MCPHostRegistry.from_sources(include_local=True))
+    try:
+        big_batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(40)]
+        resp = await server.handle_message(big_batch)
+        assert isinstance(resp, dict)
+        assert "max_batch_size" in resp["error"]["message"]
+    finally:
+        await server.close()
+
+
+
 
 
 

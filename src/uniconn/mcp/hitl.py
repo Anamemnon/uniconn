@@ -10,7 +10,9 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -159,18 +161,106 @@ class TerminalApprovalChannel:
         return None
 
 
-def _compute_webhook_signature(secret: str, body: bytes) -> str:
+_WEBHOOK_MAX_SKEW_SECONDS = 60.0
+
+
+def _compute_webhook_signature(
+    secret: str,
+    body: bytes,
+    *,
+    timestamp: str | None = None,
+    nonce: str | None = None,
+) -> str:
     """Вычислить заголовок подписи HMAC-SHA256 в формате ``sha256=<hex>``."""
-    digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    if (timestamp is None) != (nonce is None):
+        raise ValueError("Both timestamp and nonce must be provided together (or both omitted)")
+    signed_payload = (
+        f"{timestamp}.{nonce}.".encode() + body
+        if timestamp is not None and nonce is not None
+        else body
+    )
+    digest = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
 
 
-def _verify_webhook_signature(secret: str, body: bytes, signature_header: str | None) -> bool:
+def _verify_webhook_signature(
+    secret: str,
+    body: bytes,
+    signature_header: str | None,
+    *,
+    timestamp: str | None = None,
+    nonce: str | None = None,
+) -> bool:
     """Проверить подпись ``X-Uniconn-Response-Signature`` за константное время."""
     if not secret or not signature_header:
         return False
-    expected = _compute_webhook_signature(secret, body)
+    expected = _compute_webhook_signature(secret, body, timestamp=timestamp, nonce=nonce)
     return hmac.compare_digest(expected, signature_header.strip())
+
+
+def _validate_webhook_timestamp(ts_raw: Any, *, max_skew: float = _WEBHOOK_MAX_SKEW_SECONDS) -> str | None:
+    """Проверить, что timestamp ответа вебхука находится внутри допустимого окна ``max_skew``."""
+    if ts_raw is None:
+        return None
+    try:
+        ts_val = int(str(ts_raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if abs(time.time() - ts_val) > max_skew:
+        return None
+    return str(ts_val)
+
+
+def _verify_signed_decision_dict(
+    data: dict[str, Any],
+    *,
+    raw_body: bytes,
+    secret: str,
+    signature_header: str | None,
+    timestamp_header: str | None,
+    expected_approval_id: str | None,
+    expected_nonce: str | None,
+    require_signed_response: bool,
+    url: str,
+) -> dict[str, Any] | None:
+    """Проверить подпись, timestamp, nonce и ``approval_id`` синхронного ответа вебхука."""
+    if "decision" not in data:
+        return data
+    if expected_approval_id is not None and data.get("approval_id") != expected_approval_id:
+        _LOGGER.warning(
+            "Rejected synchronous webhook decision with missing/mismatched approval_id from %r",
+            url,
+        )
+        return None
+    if expected_nonce is not None and data.get("nonce") != expected_nonce:
+        _LOGGER.warning(
+            "Rejected synchronous webhook decision with missing/mismatched nonce from %r",
+            url,
+        )
+        return None
+    if not require_signed_response:
+        return data
+
+    validated_ts = _validate_webhook_timestamp(timestamp_header)
+    if validated_ts is None:
+        _LOGGER.warning(
+            "Rejected synchronous webhook decision with missing/stale timestamp from %r",
+            url,
+        )
+        return None
+    if not _verify_webhook_signature(
+        secret,
+        raw_body,
+        signature_header,
+        timestamp=validated_ts,
+        nonce=expected_nonce,
+    ):
+        _LOGGER.warning(
+            "Rejected synchronous webhook decision with missing/invalid HMAC from %r",
+            url,
+        )
+        return None
+    return data
 
 
 class WebhookApprovalChannel:
@@ -198,28 +288,75 @@ class WebhookApprovalChannel:
         self.timeout = timeout
         self._sender = sender
 
-    def sign_payload(self, body: bytes) -> str:
+    def sign_payload(
+        self,
+        body: bytes,
+        *,
+        timestamp: str | None = None,
+        nonce: str | None = None,
+    ) -> str:
         """Вычислить заголовок подписи X-Uniconn-Signature (sha256=<hex>)."""
-        return _compute_webhook_signature(self.secret, body)
+        return _compute_webhook_signature(self.secret, body, timestamp=timestamp, nonce=nonce)
 
-    def verify_response_signature(self, body: bytes, signature_header: str | None) -> bool:
+    def verify_response_signature(
+        self,
+        body: bytes,
+        signature_header: str | None,
+        *,
+        timestamp: str | None = None,
+        nonce: str | None = None,
+    ) -> bool:
         """Проверить HMAC-SHA256 подпись синхронного ответа вебхука (X-Uniconn-Response-Signature)."""
-        return _verify_webhook_signature(self.secret, body, signature_header)
+        return _verify_webhook_signature(
+            self.secret,
+            body,
+            signature_header,
+            timestamp=timestamp,
+            nonce=nonce,
+        )
 
     async def notify(self, request: ApprovalRequest) -> dict[str, Any] | None:
-        """Отправить подписанный JSON-запрос на корпоративный вебхук."""
+        """Отправить подписанный JSON-запрос на корпоративный вебхук с защитой от replay."""
+        req_ts = str(int(time.time()))
+        req_nonce = secrets.token_hex(16)
         payload = {
             "event": "approval_requested",
+            "nonce": req_nonce,
             "approval": request.to_public_dict(),
         }
         raw_body = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         headers = {
             "Content-Type": "application/json; charset=utf-8",
             "X-Uniconn-Event": "approval_requested",
-            "X-Uniconn-Signature": self.sign_payload(raw_body),
+            "X-Uniconn-Timestamp": req_ts,
+            "X-Uniconn-Nonce": req_nonce,
+            "X-Uniconn-Signature": self.sign_payload(raw_body, timestamp=req_ts, nonce=req_nonce),
         }
         if self._sender is not None:
-            return await asyncio.to_thread(self._sender, self.url, raw_body, headers, self.timeout)
+            sender_resp = await asyncio.to_thread(self._sender, self.url, raw_body, headers, self.timeout)
+            if not isinstance(sender_resp, dict):
+                return None
+            if "decision" not in sender_resp:
+                return sender_resp
+            raw_sig = sender_resp["_signature"] if "_signature" in sender_resp else sender_resp.get("signature")
+            raw_ts = sender_resp["_timestamp"] if "_timestamp" in sender_resp else sender_resp.get("timestamp")
+            signed_body_obj = {
+                k: v
+                for k, v in sender_resp.items()
+                if k not in ("_signature", "signature", "_timestamp", "timestamp")
+            }
+            signed_body = json.dumps(signed_body_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            return _verify_signed_decision_dict(
+                signed_body_obj,
+                raw_body=signed_body,
+                secret=self.secret,
+                signature_header=str(raw_sig) if raw_sig is not None else None,
+                timestamp_header=str(raw_ts) if raw_ts is not None else None,
+                expected_approval_id=request.approval_id,
+                expected_nonce=req_nonce,
+                require_signed_response=self.require_signed_response,
+                url=self.url,
+            )
         return await asyncio.to_thread(
             self._default_send,
             self.url,
@@ -229,6 +366,8 @@ class WebhookApprovalChannel:
             allow_private_network=self.allow_private_network,
             secret=self.secret,
             require_signed_response=self.require_signed_response,
+            expected_approval_id=request.approval_id,
+            expected_nonce=req_nonce,
         )
 
     @staticmethod
@@ -241,8 +380,11 @@ class WebhookApprovalChannel:
         allow_private_network: bool = False,
         secret: str = "",
         require_signed_response: bool = True,
+        expected_approval_id: str | None = None,
+        expected_nonce: str | None = None,
     ) -> dict[str, Any] | None:
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        eff_nonce = expected_nonce if expected_nonce is not None else headers.get("X-Uniconn-Nonce")
         try:
             with open_ssrf_safe_url(
                 req,
@@ -254,15 +396,19 @@ class WebhookApprovalChannel:
                 if resp_bytes:
                     data = json.loads(resp_bytes.decode("utf-8", errors="replace"))
                     if isinstance(data, dict):
-                        if "decision" in data and require_signed_response:
-                            sig_hdr = resp.headers.get("X-Uniconn-Response-Signature") if resp.headers else None
-                            if not _verify_webhook_signature(secret, resp_bytes, sig_hdr):
-                                _LOGGER.warning(
-                                    "Rejected synchronous webhook decision with missing/invalid HMAC from %r",
-                                    url,
-                                )
-                                return None
-                        return data
+                        sig_hdr = resp.headers.get("X-Uniconn-Response-Signature") if resp.headers else None
+                        ts_hdr = resp.headers.get("X-Uniconn-Timestamp") if resp.headers else None
+                        return _verify_signed_decision_dict(
+                            data,
+                            raw_body=resp_bytes,
+                            secret=secret,
+                            signature_header=sig_hdr,
+                            timestamp_header=ts_hdr,
+                            expected_approval_id=expected_approval_id,
+                            expected_nonce=eff_nonce,
+                            require_signed_response=require_signed_response,
+                            url=url,
+                        )
         except ConfigurationError as exc:
             _LOGGER.warning("Blocked webhook delivery to unsafe URL %r: %s", url, exc)
         except (OSError, urllib.error.URLError, ValueError) as exc:

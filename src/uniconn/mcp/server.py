@@ -288,12 +288,26 @@ class MCPServer(MCPServerToolsMixin):
             jwks_fetcher=jwks_fetcher,
         )
 
+    _MAX_BATCH_SIZE: int = 32
+
     async def handle_message(self, message: Any) -> dict[str, Any] | list[dict[str, Any]] | None:
         """Обработать сообщение или батч JSON-RPC 2.0 и вернуть ответ (или ``None`` для уведомлений)."""
         if isinstance(message, list):
             if not message:
                 return self._error_response(None, JSONRPC_INVALID_REQUEST, "Empty JSON-RPC batch")
-            responses = await asyncio.gather(*(self._handle_single_message(item) for item in message))
+            if len(message) > self._MAX_BATCH_SIZE:
+                return self._error_response(
+                    None,
+                    JSONRPC_INVALID_REQUEST,
+                    f"JSON-RPC batch size {len(message)} exceeds max_batch_size={self._MAX_BATCH_SIZE}",
+                )
+            sem = asyncio.Semaphore(8)
+
+            async def _run_item(item: Any) -> dict[str, Any] | None:
+                async with sem:
+                    return await self._handle_single_message(item)
+
+            responses = await asyncio.gather(*(_run_item(item) for item in message))
             valid_responses = [r for r in responses if r is not None]
             return valid_responses if valid_responses else None
 

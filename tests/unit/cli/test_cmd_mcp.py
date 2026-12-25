@@ -309,14 +309,15 @@ class TestCLIStatelessAndStateDBFlags:
             "agent_role": "operator",
         }
 
+        long_secret = "my-secret-at-least-32-bytes-long"
         srv_stateless = _build_mcp_server_from_args(
             **common_kwargs,
             hitl_store=None,
             stateless=True,
-            checkpoint_secret="my-secret",
+            checkpoint_secret=long_secret,
         )
         assert isinstance(srv_stateless.state_store, InMemoryStateStore)
-        assert srv_stateless.checkpoint_store._signing_key == b"my-secret"
+        assert srv_stateless.checkpoint_store._signing_key == long_secret.encode("utf-8")
 
         srv_mem = _build_mcp_server_from_args(
             **common_kwargs,

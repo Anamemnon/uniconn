@@ -104,10 +104,18 @@ def validate_cli_operand(value: str, *, label: str = "argument") -> str:
 def short_host_name(host_key: str) -> str:
     """Извлечь короткое имя хоста из URI или ключа пула с поддержкой IPv6 (``[::1]:port`` и голого IPv6)."""
     without_scheme = host_key.split("://", 1)[-1]
-    authority = without_scheme
-    for sep in ("/", "?", "#"):
-        authority = authority.split(sep, 1)[0]
-    authority = authority.rsplit("@", 1)[-1]
+    sep_pos = next((i for i, ch in enumerate(without_scheme) if ch in ("/", "?", "#")), len(without_scheme))
+    head = without_scheme[:sep_pos]
+    tail = without_scheme[sep_pos:]
+    # Stop before '=' in tail so query params like '?a=b@c' are not mistaken for userinfo
+    tail_before_eq = tail.split("=", 1)[0]
+    last_at_in_tail = tail_before_eq.rfind("@")
+    if last_at_in_tail != -1:
+        authority = tail[last_at_in_tail + 1 :]
+        for sep in ("/", "?", "#"):
+            authority = authority.split(sep, 1)[0]
+    else:
+        authority = head.rsplit("@", 1)[-1]
     if authority.startswith("[") and "]" in authority:
         return authority.split("]", 1)[0] + "]"
     if authority.count(":") > 1:

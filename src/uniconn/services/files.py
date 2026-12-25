@@ -610,6 +610,7 @@ class FileOperationsService:
         algorithm: ChecksumAlgorithm = "sha256",
         *,
         sudo: bool = False,
+        dry_run: bool | None = None,
     ) -> str:
         """Вычислить контрольную сумму файла на хосте (``sha256``, ``sha1`` или ``md5``)."""
         if algorithm not in _SUPPORTED_CHECKSUMS:
@@ -618,6 +619,11 @@ class FileOperationsService:
                 f"Expected one of {sorted(_SUPPORTED_CHECKSUMS)}"
             )
         effective_path = self._conn.context.resolve_path(remote_path)
+        effective_dry_run = bool(getattr(self._conn, "_force_dry_run", False)) or (
+            self._conn.dry_run if dry_run is None else dry_run
+        )
+        if effective_dry_run:
+            return ""
         if self._conn.transport_name == "local" and not sudo:
             return _local_file_digest(effective_path, algorithm)
 
@@ -834,13 +840,21 @@ class FileOperationsService:
         archive: ArchiveMode = "auto",
         archive_threshold: int = DEFAULT_ARCHIVE_THRESHOLD,
     ) -> SyncResult:
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
+        await self._check_policy_gate(
+            action_type="file_write",
+            op="sync_dir",
+            remote_path=remote_dir,
+            risk_tier="DESTRUCTIVE" if delete else "MUTATING",
+            dry_run=effective_dry_run,
+        )
         return await self._synchronizer.sync(
             local_dir=local_dir,
             remote_dir=remote_dir,
             delete=delete,
             exclude=exclude,
             mtime_tolerance=mtime_tolerance,
-            dry_run=dry_run,
+            dry_run=effective_dry_run,
             checksum_check=checksum_check,
             preserve_permissions=preserve_permissions,
             archive=archive,

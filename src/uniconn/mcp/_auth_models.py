@@ -148,6 +148,7 @@ class OAuth2OIDCConfig(BaseModel):
     authorization_servers: tuple[str, ...] = ()
     scopes_supported: tuple[str, ...] = ()
     allow_private_network: bool = False
+    allow_insecure_http: bool = False
     http_timeout_seconds: float = Field(default=5.0, gt=0.1)
     verify_exp: bool = True
     verify_nbf: bool = True
@@ -176,6 +177,13 @@ class OAuth2OIDCConfig(BaseModel):
                 "OAuth2OIDCConfig requires at least one key source: "
                 "issuer, jwks_url, static_jwks, or static_public_key_pem"
             )
+        if not self.allow_insecure_http:
+            for field_name, url_val in (("issuer", self.issuer), ("jwks_url", self.jwks_url)):
+                if url_val and not url_val.strip().lower().startswith("https://"):
+                    raise ValueError(
+                        f"OAuth2OIDCConfig.{field_name} must use 'https://' "
+                        "(set allow_insecure_http=True only for local development)"
+                    )
         return self
 
     def effective_authorization_servers(self) -> list[str]:
@@ -209,7 +217,16 @@ class MTLSConfig(BaseModel):
     verify_proxy_cert_chain: bool = True
     verify_direct_cert_chain: bool = True
     verify_jwt_cert_thumbprint: bool = True
-    require_jwt_cert_binding: bool = False
+    require_jwt_cert_binding: bool | None = None
+    allowed_spiffe_trust_domains: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_static_mappings(self) -> MTLSConfig:
+        if self.role_source == "static_map" and not self.role_mapping:
+            raise ValueError("MTLSConfig.role_mapping must not be empty when role_source='static_map'")
+        if self.tenant_source == "static_map" and not self.tenant_mapping:
+            raise ValueError("MTLSConfig.tenant_mapping must not be empty when tenant_source='static_map'")
+        return self
 
     @field_validator("trusted_proxy_cidrs")
     @classmethod

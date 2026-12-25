@@ -125,7 +125,7 @@ class Connection:
 
     @property
     def dry_run(self) -> bool:
-        return self._dry_run
+        return self._effective_dry_run(None)
 
     @property
     def auto_diagnostics(self) -> bool:
@@ -227,6 +227,11 @@ class Connection:
 
     # ─── Выполнение команд (через CommandPipeline) ─────────────────
 
+    def _effective_dry_run(self, dry_run: bool | None) -> bool:
+        return bool(getattr(self, "_force_dry_run", False)) or (
+            self._dry_run if dry_run is None else dry_run
+        )
+
     async def run(
         self, command: str | Sequence[str], timeout: float | None = None,
         raise_on_error: bool = False, input: str | bytes | None = None, sudo: bool = False,
@@ -241,7 +246,7 @@ class Connection:
             raw_command=command, command=cmd_str, exec_command=cmd_str, timeout=timeout,
             raise_on_error=raise_on_error, input_data=input, sudo=sudo, sudo_user=sudo_user,
             sudo_password=sudo_password, sensitive=sensitive,
-            dry_run=self._dry_run if dry_run is None else dry_run,
+            dry_run=self._effective_dry_run(dry_run),
             output_format="text", parse=parse, eager_parse=eager_parse,
             diagnose=diagnose, approval_id=approval_id, transport_kwargs=dict(kwargs),
         )
@@ -255,7 +260,7 @@ class Connection:
         approval_id: str | None = None, **kwargs: Any,
     ) -> bytes:
         """Выполнить команду через конвейер ``CommandPipeline`` и вернуть сырой байтовый вывод (``bytes``)."""
-        effective_dry_run = self._dry_run if dry_run is None else dry_run
+        effective_dry_run = self._effective_dry_run(dry_run)
         cmd_str = format_command(command)
         req = CommandRequest(
             raw_command=command, command=cmd_str, exec_command=cmd_str, timeout=timeout,

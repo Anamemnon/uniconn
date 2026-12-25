@@ -100,6 +100,20 @@ def _scan_backtick_inner(text: str, start: int) -> tuple[str, int]:
 def _detect_builtin_syntax_errors(command: str) -> list[str]:
     """Проверить баланс кавычек, обратных кавычек и скобок в POSIX-строке (fail-closed fallback)."""
     errors: list[str] = []
+    # Strip heredoc bodies so apostrophes/braces inside heredoc text don't cause false positives
+    cleaned_lines: list[str] = []
+    pending_delim: str | None = None
+    for line in command.splitlines():
+        if pending_delim is not None:
+            if line.strip() == pending_delim:
+                pending_delim = None
+            continue
+        cleaned_lines.append(line)
+        hd_m = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line)
+        if hd_m is not None:
+            pending_delim = hd_m.group(2)
+    scan_text = "\n".join(cleaned_lines) if pending_delim is None else command
+
     in_single = False
     in_double = False
     in_backtick = False
@@ -107,20 +121,23 @@ def _detect_builtin_syntax_errors(command: str) -> list[str]:
     paren_depth = 0
     brace_depth = 0
     case_depth = 0
+    at_cmd_pos = True
     word_buf: list[str] = []
 
     def _flush_word() -> None:
-        nonlocal case_depth
+        nonlocal case_depth, at_cmd_pos
         if not word_buf:
             return
         word = "".join(word_buf)
         word_buf.clear()
-        if word == "case":
-            case_depth += 1
-        elif word == "esac" and case_depth > 0:
-            case_depth -= 1
+        if at_cmd_pos:
+            if word == "case":
+                case_depth += 1
+            elif word == "esac" and case_depth > 0:
+                case_depth -= 1
+            at_cmd_pos = False
 
-    for ch in command:
+    for ch in scan_text:
         if escape:
             escape = False
             continue
@@ -139,20 +156,27 @@ def _detect_builtin_syntax_errors(command: str) -> list[str]:
         if not in_single and not in_double:
             if ch.isalnum() or ch == "_":
                 word_buf.append(ch)
-            else:
-                _flush_word()
+                continue
+            was_standalone_brace = not word_buf and at_cmd_pos
+            _flush_word()
+            if ch in (";", "|", "&", "\n"):
+                at_cmd_pos = True
+                continue
+            if ch.isspace():
+                continue
             if ch == "(":
                 paren_depth += 1
             elif ch == ")":
                 if paren_depth == 0 and case_depth > 0:
+                    at_cmd_pos = True
                     continue
                 paren_depth -= 1
                 if paren_depth < 0:
                     errors.append("Unmatched closing parenthesis ')' in POSIX shell command")
                     paren_depth = 0
-            elif ch == "{":
+            elif ch == "{" and was_standalone_brace:
                 brace_depth += 1
-            elif ch == "}":
+            elif ch == "}" and was_standalone_brace:
                 brace_depth -= 1
                 if brace_depth < 0:
                     errors.append("Unmatched closing brace '}' in POSIX shell command")

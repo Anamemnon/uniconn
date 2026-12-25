@@ -746,3 +746,34 @@ def test_mask_uri_secrets_and_sanitize_nested_value() -> None:
     assert "eyJub25l" not in SecretMaskingFilter._mask_string(alg_none_jwt)
     assert SecretMaskingFilter._mask_string("eyjlowercase12.eyjlowercase12.sig") == "eyjlowercase12.eyjlowercase12.sig"
 
+
+def test_masking_edge_cases_and_short_host_name() -> None:
+    """Маскируются URI-пароли с '/', '?', '@', db_pass=, JSON Authorization и MappingProxyType."""
+    from types import MappingProxyType
+
+    from uniconn._logging import mask_uri_secrets, sanitize_nested_value
+    from uniconn._utils import short_host_name
+
+    for uri, leaked in (
+        ("ssh://user:my/pass@host:22/x", "my/pass"),
+        ("ssh://user:my?pass@host:22", "my?pass"),
+        ("ssh://user:env://FOO@bar@host:22", "FOO@bar"),
+    ):
+        assert leaked not in mask_uri_secrets(uri)
+        assert short_host_name(uri) == "host"
+
+    assert short_host_name("ssh://user:p/w@host:22?email=a@b") == "host"
+    assert short_host_name("ssh://host?a=b@c") == "host"
+
+    masked_kv = SecretMaskingFilter._mask_string("db_pass=supersecret bypass=true")
+    assert "supersecret" not in masked_kv
+    assert "bypass=true" in masked_kv
+
+    masked_json = SecretMaskingFilter._mask_string('{"Authorization": "Basic dXNlcjpwYXNz"}')
+    assert "dXNlcjpwYXNz" not in masked_json
+
+    cleaned_ro = sanitize_nested_value(MappingProxyType({"password": "ro-secret", "ok": 1}))
+    assert cleaned_ro["password"] == "***REDACTED***"
+    assert cleaned_ro["ok"] == 1
+
+

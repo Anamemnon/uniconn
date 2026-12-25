@@ -11,3 +11,5 @@ public/
 logs/
 docs/_build/
 temp_*.md
+.coverage
+.coverage.*

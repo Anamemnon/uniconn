@@ -286,7 +286,7 @@ class CommandPipeline:
         """Подготовить и запустить потоковое чтение ``stream()`` через ``CommandPipeline``."""
         if self._conn is None:
             raise RuntimeError("CommandPipeline is not bound to a Connection")
-        effective_dry = self._conn.dry_run if dry_run is None else dry_run
+        effective_dry = self._conn._effective_dry_run(dry_run)
         if command is None:
             if effective_dry:
                 return

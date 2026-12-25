@@ -1618,3 +1618,13 @@ async def test_gnmi_read_grpc_frame_rejects_compressed_and_oversized() -> None:
     with pytest.raises(ExecutionError, match="exceeds maximum"):
         await read_grpc_frame(reader_big, max_message_bytes=16)
 
+
+def test_gnmi_encode_typed_value_rejects_nan_and_infinity() -> None:
+    """GnmiWireCodec.encode_typed_value rejects non-finite floats and NaN JSON bytes."""
+    from uniconn.transports.network.gnmi_proto import GnmiWireCodec
+
+    for bad_val in (float("nan"), float("inf"), float("-inf"), b"NaN", b'{"x": Infinity}'):
+        with pytest.raises((ValueError, TypeError)):
+            GnmiWireCodec.encode_typed_value(bad_val, encoding="json_ietf")
+
+

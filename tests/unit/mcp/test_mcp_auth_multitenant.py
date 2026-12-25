@@ -59,6 +59,14 @@ def _make_ca_and_client_cert(
             .not_valid_before(now - timedelta(days=1))
             .not_valid_after(now + timedelta(days=30))
             .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                critical=False,
+            )
         )
         if include_ca_key_usage:
             ca_builder = ca_builder.add_extension(
@@ -98,6 +106,10 @@ def _make_ca_and_client_cert(
         .not_valid_after(not_after)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_cert.public_key()),
+            critical=False,
+        )
+        .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
                 content_commitment=False,
@@ -120,6 +132,11 @@ def _make_ca_and_client_cert(
     if spiffe_uri:
         builder = builder.add_extension(
             x509.SubjectAlternativeName([x509.UniformResourceIdentifier(spiffe_uri)]),
+            critical=False,
+        )
+    else:
+        builder = builder.add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(f"{cn}.local")]),
             critical=False,
         )
     client_cert = builder.sign(ca_key, hashes.SHA256())
@@ -339,7 +356,11 @@ async def test_oauth2_oidc_jwks_rotation_scopes_and_rejection_cases() -> None:
     from uniconn.mcp import MCPAuthError, OAuth2JWTValidator
 
     validator = OAuth2JWTValidator(
-        OAuth2OIDCConfig(jwks_url="http://127.0.0.1:9999/jwks.json", allow_private_network=False)
+        OAuth2OIDCConfig(
+            jwks_url="http://127.0.0.1:9999/jwks.json",
+            allow_private_network=False,
+            allow_insecure_http=True,
+        )
     )
     with pytest.raises(MCPAuthError, match=r"Blocked JWKS URL.*(private|loopback)"):
         await validator.validate_token(tok_k1, allow_missing_tenant=True)
@@ -696,7 +717,7 @@ async def test_multitenant_full_isolation_hosts_sessions_hitl_and_checkpoints(tm
         policy=globex_policy,
     )
 
-    @task(name="fail_step")
+    @task(name="fail_step", tags=["safe"])
     async def fail_step(conn: Any) -> Any:
         raise RuntimeError("intentional failure to create resumable checkpoint")
 
@@ -938,7 +959,10 @@ async def test_oidc_discovery_ssrf_jwks_returns_401_and_untagged_caller_cannot_s
     # 1. OIDC discovery pointing to AWS metadata IP (SSRF) -> clean HTTP 401 (not 500)
     def _evil_oidc_fetcher(url: str, timeout: float) -> dict[str, Any]:
         assert url.endswith("/.well-known/openid-configuration")
-        return {"jwks_uri": "http://169.254.169.254/latest/meta-data/"}
+        return {
+            "issuer": "https://idp.public.example",
+            "jwks_uri": "https://169.254.169.254/latest/meta-data/",
+        }
 
     ssrf_server = MCPServer(
         registry=MCPHostRegistry.from_sources(include_local=True),
@@ -1189,6 +1213,14 @@ async def test_mtls_intermediate_chain_and_strict_x509_extensions() -> None:
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - timedelta(days=1))
             .not_valid_after(now + timedelta(days=30))
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(sign_key.public_key()),
+                critical=False,
+            )
         )
         if add_bc:
             b = b.add_extension(
@@ -1242,6 +1274,10 @@ async def test_mtls_intermediate_chain_and_strict_x509_extensions() -> None:
                 x509.SubjectAlternativeName(
                     [x509.UniformResourceIdentifier("spiffe://corp.local/ns/acme/sa/bot")]
                 ),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_cert.public_key()),
                 critical=False,
             )
         )
@@ -1414,6 +1450,88 @@ async def test_mtls_direct_without_ca_fails_closed_and_agent_id_source_strict() 
     )
     with pytest.raises(MCPAuthError, match="agent_id_source='spiffe_sa'"):
         strict_spiffe.validate_scope({"client_cert_der": der_bytes}, {})
+
+
+def test_oauth2_mtls_config_hardening_and_spiffe_domain_enforcement() -> None:
+    """OAuth2 enforces https://, MTLS rejects empty static_map & invalid SPIFFE domain & conflicting headers."""
+    from uniconn.mcp._auth_mtls import MCPAuthError, MTLSClientCertValidator, _parse_spiffe_uri
+
+    with pytest.raises(ValueError, match="https://"):
+        OAuth2OIDCConfig(issuer="http://idp.example.com")
+
+    with pytest.raises(ValueError, match="role_mapping"):
+        MTLSConfig(role_source="static_map")
+
+    with pytest.raises(ValueError, match="tenant_mapping"):
+        MTLSConfig(tenant_source="static_map")
+
+    assert _parse_spiffe_uri("spiffe://corp.local/custom/two/segs") == ("corp.local", None, None)
+    assert _parse_spiffe_uri("spiffe://corp.local/ns/acme/sa/bot") == ("corp.local", "acme", "bot")
+
+    _, _, ca_pem, der_bytes, pem_str, _ = _make_ca_and_client_cert(
+        cn="bot-1",
+        ou="operator",
+        org="acme",
+        spiffe_uri="spiffe://evil.example/ns/acme/sa/bot",
+    )
+    domain_validator = MTLSClientCertValidator(
+        MTLSConfig(
+            ca_cert_pem=ca_pem,
+            allowed_spiffe_trust_domains=("corp.local",),
+        )
+    )
+    with pytest.raises(MCPAuthError, match="trust domain"):
+        domain_validator.validate_scope({"client_cert_der": der_bytes}, {})
+
+    _, _, _, _, other_pem, _ = _make_ca_and_client_cert(
+        cn="bot-2",
+        ou="operator",
+        org="acme",
+        spiffe_uri="spiffe://corp.local/ns/acme/sa/bot",
+    )
+    proxy_validator = MTLSClientCertValidator(
+        MTLSConfig(ca_cert_pem=ca_pem, trusted_proxy_cidrs=("10.0.0.0/8",))
+    )
+    with pytest.raises(MCPAuthError, match="Conflicting"):
+        proxy_validator.validate_scope(
+            {"client": ("::ffff:10.1.2.3", 443)},
+            {"X-SSL-Client-Cert": quote(pem_str), "X-Client-Cert": quote(other_pem)},
+        )
+
+
+@pytest.mark.asyncio
+async def test_state_store_never_evicts_meta_and_session_max_lifetime() -> None:
+    """InMemoryStateStore preserves _uniconn_meta on eviction and MCPSessionManager enforces max lifetime."""
+    import time
+
+    from uniconn.mcp.auth import CallerIdentity
+    from uniconn.mcp.sessions import MCPSessionManager
+    from uniconn.security._approval_store import InMemoryStateStore
+
+    store = InMemoryStateStore(max_entries=3)
+    await store.put("_uniconn_meta", "hmac_secret", {"secret": "keep-me"})
+    for idx in range(5):
+        await store.put("hitl_approvals", f"req-{idx}", {"idx": idx}, status="CONSUMED")
+    meta = await store.get("_uniconn_meta", "hmac_secret")
+    assert meta is not None
+    assert meta.value["secret"] == "keep-me"
+
+    mgr = MCPSessionManager(ttl_seconds=60.0, max_session_lifetime_seconds=1.0)
+    ident = CallerIdentity(
+        agent_id="bot-1",
+        role="operator",
+        tenant_id="acme",
+        auth_method="oauth2",
+        verified=True,
+    )
+    sess = mgr.create_session(ident, protocol_version="2025-03-26")
+    sess.created_at = time.monotonic() - 5.0
+    sess.last_seen = time.monotonic()
+    mgr._idle_heap = [(mgr._idle_deadline(sess), 1, sess.session_id)]
+    assert mgr.prune_expired() == 1
+    assert sess.session_id not in mgr._sessions
+
+
 
 
 

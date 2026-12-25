@@ -66,14 +66,25 @@ _DANGEROUS_ENV_VARS: frozenset[str] = frozenset(
     {
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
         "PATH",
         "BASH_ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
         "IFS",
         "ENV",
         "PROMPT_COMMAND",
         "PERL5OPT",
+        "PERL5LIB",
         "PYTHONINSPECT",
         "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "RUBYOPT",
+        "RUBYLIB",
+        "NODE_OPTIONS",
     }
 )
 
@@ -414,6 +425,20 @@ class PolicyGuardrailMiddleware:
                 _preparsed_ast=ast,
             )
             risk_tier_enum = assessment.risk_tier
+            meta_tier_raw = request.metadata.get("risk_tier")
+            if meta_tier_raw:
+                try:
+                    meta_tier = ActionRiskTier(str(meta_tier_raw))
+                    _tier_order = {
+                        ActionRiskTier.TIER_0_SAFE: 0,
+                        ActionRiskTier.TIER_1_MUTATING: 1,
+                        ActionRiskTier.TIER_2_DESTRUCTIVE: 2,
+                        ActionRiskTier.TIER_3_FORBIDDEN: 3,
+                    }
+                    if _tier_order.get(meta_tier, 0) > _tier_order.get(risk_tier_enum, 0):
+                        risk_tier_enum = meta_tier
+                except ValueError:
+                    pass
             risk_tier_val = risk_tier_enum.value
             extra_reasons = tuple(request.metadata.get("risk_reasons") or ())
             risk_reasons = tuple(dict.fromkeys([*assessment.reasons, *extra_reasons]))
@@ -445,8 +470,16 @@ class PolicyGuardrailMiddleware:
         raw_req_env = request.transport_kwargs.get("env")
         if isinstance(raw_req_env, Mapping):
             req_env.update(raw_req_env)
+        conn_dangerous = {
+            str(k).upper()
+            for k, v in (conn_env.items() if isinstance(conn_env, Mapping) else ())
+            if v is not None and str(k).upper() in _DANGEROUS_ENV_VARS
+        }
         dangerous_env = sorted(
-            str(k) for k, v in req_env.items() if v is not None and str(k).upper() in _DANGEROUS_ENV_VARS
+            str(k)
+            for k, v in req_env.items()
+            if (v is not None or str(k).upper() in conn_dangerous)
+            and str(k).upper() in _DANGEROUS_ENV_VARS
         )
         if dangerous_env:
             shown_cmd = "***REDACTED***" if request.sensitive else request.command

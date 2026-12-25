@@ -512,7 +512,7 @@ class RemotePythonWorker:
             return None
         json_part = stripped.split(prefix, 1)[1]
         try:
-            return json.loads(json_part)
+            parsed = json.loads(json_part)
         except json.JSONDecodeError as exc:
             if reset_on_error:
                 await self._reset_worker()
@@ -523,6 +523,17 @@ class RemotePythonWorker:
                 stderr=stderr,
                 host=self._conn.config.host,
             ) from exc
+        if not isinstance(parsed, dict):
+            if reset_on_error:
+                await self._reset_worker()
+            raise ExecutionError(
+                f"Malformed JSON-RPC frame from {source_label}: expected JSON object, got {type(parsed).__name__}",
+                command=cmd,
+                stdout=stdout,
+                stderr=stderr,
+                host=self._conn.config.host,
+            )
+        return parsed
 
     async def _send_over_pipe(
         self,

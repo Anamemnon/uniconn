@@ -9,7 +9,7 @@ import inspect
 import logging
 import shlex
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .._logging import SecretMaskingFilter
 from ..exceptions import (
@@ -338,6 +338,13 @@ class MCPFileToolsMixin(MCPServerGatesMixin):
 
         async def _hash_one(entry: MCPHostEntry) -> tuple[str, str | None]:
             async with sem, reg.create_connection(entry) as conn:
+                if getattr(conn, "dry_run", False):
+                    return entry.name, None
+                await self._inspect_regular_file_stat(
+                    conn,
+                    path,
+                    forbid_msg=f"Hashing non-regular file, symlink, or device {path!r} is forbidden",
+                )
                 return entry.name, await conn.files.checksum(path, algorithm=algo)
 
         pairs = await asyncio.gather(*(_hash_one(e) for e in entries))
@@ -358,10 +365,16 @@ class MCPFileToolsMixin(MCPServerGatesMixin):
         *,
         forbid_msg: str,
     ) -> int | None:
-        """Безопасно проверить ``stat(path)`` на обычный файл и вернуть его размер (или ``None``)."""
+        """Fail-closed проверка через ``lstat``/``stat``: только обычный файл (не symlink/FIFO/device)."""
         st: Any = None
         try:
-            st = await conn.files.stat(path)
+            lstat_fn: Any = (
+                getattr(conn.files, "lstat", None) if hasattr(type(conn.files), "lstat") else None
+            )
+            if callable(lstat_fn):
+                st = await cast(Any, lstat_fn)(path)
+            else:
+                st = await conn.files.stat(path)
         except (IsADirectoryError, PermissionError, FileNotFoundError):
             raise
         except (
@@ -373,19 +386,21 @@ class MCPFileToolsMixin(MCPServerGatesMixin):
             ConnectionError,
             RuntimeError,
             ValueError,
-        ):
-            return None
+        ) as exc:
+            raise PermissionError(f"{forbid_msg} (stat check failed: {exc})") from exc
 
         if not isinstance(st, Mapping):
-            return None
+            raise PermissionError(f"{forbid_msg} (stat returned invalid metadata)")
         if st.get("is_dir"):
             raise IsADirectoryError(f"Path {path!r} is a directory, not a regular file")
-        if st.get("is_symlink", False) or not st.get("is_file", True):
+        if st.get("is_symlink") is not False or st.get("is_file") is not True:
             raise PermissionError(forbid_msg)
         raw_sz = st.get("size")
+        if raw_sz is None:
+            return None
         if isinstance(raw_sz, int) and not isinstance(raw_sz, bool) and raw_sz >= 0:
             return raw_sz
-        return None
+        raise PermissionError(f"{forbid_msg} (stat missing valid file size)")
 
     async def _inspect_remote_file_for_diff(
         self,

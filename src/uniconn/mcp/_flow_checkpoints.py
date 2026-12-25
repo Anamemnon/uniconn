@@ -7,7 +7,6 @@ import asyncio
 import base64
 import dataclasses
 import hashlib
-import hmac
 import json
 import logging
 import math
@@ -22,8 +21,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
-from .._logging import SecretMaskingFilter
+from .._logging import SecretMaskingFilter, sanitize_nested_value
 from ..core.resilience import LoopBoundResource
+from ..exceptions import ConfigurationError
 from ..orchestration.flow import Flow
 from ..orchestration.models import FlowReport
 from ..orchestration.scheduler import compute_active_tasks_by_tags
@@ -42,7 +42,8 @@ from .storage import (
 
 _LOGGER = logging.getLogger("uniconn.mcp.checkpoints")
 
-CHECKPOINT_TOKEN_PREFIX: str = "ucp1."
+CHECKPOINT_TOKEN_PREFIX: str = "ucp2."
+_MIN_CHECKPOINT_SECRET_BYTES: int = 32
 MAX_CHECKPOINT_TOKEN_BYTES: int = 65_536
 MAX_CHECKPOINT_DECOMPRESSED_BYTES: int = 524_288
 
@@ -73,26 +74,22 @@ def _b64url_decode(data: str) -> bytes:
 
 
 def _mask_nested_value(val: Any) -> Any:
-    """Рекурсивно замаскировать секреты в строках, словарях и списках."""
-    if isinstance(val, str):
-        return SecretMaskingFilter._mask_string(val)
-    if isinstance(val, Mapping):
-        return {str(k): _mask_nested_value(v) for k, v in val.items()}
-    if isinstance(val, list | tuple):
-        return [_mask_nested_value(item) for item in val]
-    return val
+    """Рекурсивно замаскировать секреты в строках, словарях и списках (key-aware)."""
+    return sanitize_nested_value(val)
 
 
-def _to_checkpoint_json_safe(val: Any) -> Any:
+def _to_checkpoint_json_safe(val: Any, *, _sanitized: bool = False) -> Any:
     """Преобразовать возвращаемое значение задачи в JSON-безопасное представление с маскированием секретов."""
+    if not _sanitized:
+        val = sanitize_nested_value(val)
     if val is None or isinstance(val, bool | int | float):
         return val
     if isinstance(val, str):
         return SecretMaskingFilter._mask_string(val)
     if isinstance(val, Mapping):
-        return {str(k): _to_checkpoint_json_safe(v) for k, v in val.items()}
+        return {str(k): _to_checkpoint_json_safe(v, _sanitized=True) for k, v in val.items()}
     if isinstance(val, list | tuple | set | frozenset):
-        return [_to_checkpoint_json_safe(item) for item in val]
+        return [_to_checkpoint_json_safe(item, _sanitized=True) for item in val]
     if hasattr(val, "to_dict"):
         to_dict_fn = getattr(val, "to_dict", None)
         if callable(to_dict_fn):
@@ -192,6 +189,10 @@ class FlowRiskEvaluator:
         medium_matched = sorted(active_tags & _MEDIUM_RISK_TAGS)
         has_post_hooks = any(bool(t.post) for t in active_tasks)
 
+        all_tasks_tagged_safe = bool(active_tasks) and all(
+            bool(t.tags) and {tg.lower() for tg in t.tags} <= _SAFE_TAGS
+            for t in active_tasks
+        )
         if high_matched:
             if tier not in (ActionRiskTier.TIER_3_FORBIDDEN, ActionRiskTier.TIER_2_DESTRUCTIVE):
                 tier = ActionRiskTier.TIER_2_DESTRUCTIVE
@@ -203,7 +204,7 @@ class FlowRiskEvaluator:
                 reasons.append(f"Flow contains mutating task tags: {', '.join(medium_matched)}")
             if has_post_hooks:
                 reasons.append("Flow tasks trigger post-execution handlers")
-        elif active_tags and active_tags <= _SAFE_TAGS and tier is None:
+        elif all_tasks_tagged_safe and tier is None:
             tier = ActionRiskTier.TIER_0_SAFE
             reasons.append(f"All active tasks are marked read-only/safe ({', '.join(sorted(active_tags))})")
         if tier is None:
@@ -218,7 +219,10 @@ class FlowRiskEvaluator:
 
         requires_appr = eff_policy.requires_approval(tier, is_production=any_prod) or (
             eff_policy.enabled
-            and tier in (ActionRiskTier.TIER_1_MUTATING, ActionRiskTier.TIER_2_DESTRUCTIVE)
+            and (
+                tier in (ActionRiskTier.TIER_1_MUTATING, ActionRiskTier.TIER_2_DESTRUCTIVE)
+                or not all_tasks_tagged_safe
+            )
         )
         return (
             RiskAssessment(
@@ -357,9 +361,14 @@ class FlowCheckpointStore:
             (isinstance(raw_secret, bytes) and len(raw_secret) > 0)
             or (isinstance(raw_secret, str) and raw_secret.strip())
         ):
-            self._signing_key: bytes = (
+            secret_bytes = (
                 raw_secret if isinstance(raw_secret, bytes) else raw_secret.strip().encode("utf-8")
             )
+            if len(secret_bytes) < _MIN_CHECKPOINT_SECRET_BYTES:
+                raise ConfigurationError(
+                    f"Checkpoint signing_secret must be at least {_MIN_CHECKPOINT_SECRET_BYTES} bytes"
+                )
+            self._signing_key: bytes = secret_bytes
             self._secret_synced = True
         elif isinstance(self._store, SQLiteStateStore):
             meta = self._store.get_or_create_meta_sync(
@@ -410,13 +419,23 @@ class FlowCheckpointStore:
 
     _normalize_tenant_id = staticmethod(_normalize_tenant_id)
 
+    def _derive_aead_key(self) -> bytes:
+        return hashlib.sha256(b"uniconn-ucp2-key:" + self._signing_key).digest()
+
     def encode_token(
         self,
         record: FlowCheckpointRecord,
         *,
         ttl_seconds: float | None = None,
     ) -> str:
-        """Закодировать чекпоинт в подписанный HMAC-SHA256 сжатый opaque-токен ``ucp1.<data>.<sig>``."""
+        """Закодировать чекпоинт в зашифрованный AEAD (AES-256-GCM) opaque-токен ``ucp2.<nonce>.<ct>``."""
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        except ImportError as exc:
+            raise ConfigurationError(
+                "Encrypted checkpoint tokens (ucp2) require the 'cryptography' package "
+                "(install with 'pip install uniconn[security]')."
+            ) from exc
         if ttl_seconds is not None:
             raw_ttl = float(ttl_seconds)
             if not math.isfinite(raw_ttl):
@@ -425,17 +444,16 @@ class FlowCheckpointStore:
         else:
             eff_ttl = self.ttl_seconds
         envelope = {
-            "v": 1,
+            "v": 2,
             "exp": round(time.time() + eff_ttl, 3),
             "rec": record.to_dict(),
         }
         canonical = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         compressed = zlib.compress(canonical, level=6)
-        payload_b64 = _b64url_encode(compressed)
-        signing_input = f"{CHECKPOINT_TOKEN_PREFIX}{payload_b64}".encode("ascii")
-        sig = hmac.new(self._signing_key, signing_input, hashlib.sha256).digest()
-        sig_b64 = _b64url_encode(sig)
-        token = f"{CHECKPOINT_TOKEN_PREFIX}{payload_b64}.{sig_b64}"
+        nonce = secrets.token_bytes(12)
+        aesgcm = AESGCM(self._derive_aead_key())
+        ciphertext = aesgcm.encrypt(nonce, compressed, CHECKPOINT_TOKEN_PREFIX.encode("ascii"))
+        token = f"{CHECKPOINT_TOKEN_PREFIX}{_b64url_encode(nonce)}.{_b64url_encode(ciphertext)}"
         if len(token.encode("ascii")) > self.max_token_bytes:
             raise ValueError(
                 f"Signed checkpoint token size ({len(token)} bytes) exceeds max_token_bytes={self.max_token_bytes}"
@@ -463,31 +481,41 @@ class FlowCheckpointStore:
         strict_tenant: bool = False,
         now: float | None = None,
     ) -> FlowCheckpointRecord:
-        """Проверить подпись, TTL, защиту от zip-bomb и ``tenant_id`` и декодировать ``checkpoint_token``."""
+        """Расшифровать и проверить AEAD-токен ``ucp2.<nonce>.<ciphertext>``, TTL, zip-bomb и ``tenant_id``."""
         raw_token = token.strip() if isinstance(token, str) else ""
         if not raw_token or not raw_token.startswith(CHECKPOINT_TOKEN_PREFIX):
-            raise ValueError("Invalid checkpoint_token format (expected 'ucp1.<payload>.<signature>')")
+            raise ValueError("Invalid checkpoint_token format (expected 'ucp2.<nonce>.<ciphertext>')")
         if len(raw_token.encode("utf-8")) > max(self.max_token_bytes * 2, 131_072):
             raise ValueError("Checkpoint token exceeds maximum allowed encoded length")
 
         parts = raw_token.split(".")
-        if len(parts) != 3 or parts[0] != "ucp1" or not parts[1] or not parts[2]:
+        if len(parts) != 3 or parts[0] != "ucp2" or not parts[1] or not parts[2]:
             raise ValueError("Invalid checkpoint_token structure")
 
-        _, payload_b64, sig_b64 = parts
+        _, nonce_b64, ct_b64 = parts
         try:
-            signing_input = f"{CHECKPOINT_TOKEN_PREFIX}{payload_b64}".encode("ascii")
-            sig_b64.encode("ascii")
-        except UnicodeEncodeError as exc:
-            raise ValueError("Invalid checkpoint_token format (non-ASCII characters)") from exc
-        expected_sig = _b64url_encode(hmac.new(self._signing_key, signing_input, hashlib.sha256).digest())
-        if not hmac.compare_digest(expected_sig, sig_b64):
-            raise ValueError("Invalid checkpoint_token HMAC signature")
-
-        try:
-            compressed = _b64url_decode(payload_b64)
+            nonce_b64.encode("ascii")
+            ct_b64.encode("ascii")
+            nonce = _b64url_decode(nonce_b64)
+            ciphertext = _b64url_decode(ct_b64)
         except Exception as exc:
             raise ValueError("Malformed checkpoint_token base64 payload") from exc
+        if len(nonce) != 12:
+            raise ValueError("Invalid checkpoint_token nonce length")
+
+        try:
+            from cryptography.exceptions import InvalidTag
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        except ImportError as exc:
+            raise ConfigurationError(
+                "Encrypted checkpoint tokens (ucp2) require the 'cryptography' package."
+            ) from exc
+
+        try:
+            aesgcm = AESGCM(self._derive_aead_key())
+            compressed = aesgcm.decrypt(nonce, ciphertext, CHECKPOINT_TOKEN_PREFIX.encode("ascii"))
+        except InvalidTag as exc:
+            raise ValueError("Invalid checkpoint_token AEAD authentication tag") from exc
 
         try:
             decompressor = zlib.decompressobj()
@@ -504,7 +532,7 @@ class FlowCheckpointStore:
         except Exception as exc:
             raise ValueError("Malformed checkpoint_token compressed payload") from exc
 
-        if not isinstance(envelope, Mapping) or envelope.get("v") != 1:
+        if not isinstance(envelope, Mapping) or envelope.get("v") != 2:
             raise ValueError("Unsupported checkpoint_token schema version")
 
         exp = envelope.get("exp")
@@ -576,7 +604,7 @@ class FlowCheckpointStore:
                     }
                     r_dict = r.to_dict()
                     if "diagnostic" in r_dict:
-                        fail_entry["diagnostic"] = r_dict["diagnostic"]
+                        fail_entry["diagnostic"] = sanitize_nested_value(r_dict["diagnostic"])
                     failed_tasks.append(fail_entry)
 
         now_iso = datetime.now(UTC).isoformat()
@@ -616,6 +644,7 @@ class FlowCheckpointStore:
             tenant_id=norm_tenant,
             status="completed" if record.ok else "resumable",
             ttl_seconds=self.ttl_seconds,
+            expected_version=existing.version if existing is not None else 0,
         )
         await self._store.prune_expired(FLOW_CHECKPOINT_NAMESPACE)
         return record

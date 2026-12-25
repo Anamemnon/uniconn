@@ -105,9 +105,17 @@ class OAuth2JWTValidator:
             raise MCPAuthError(f"Blocked OIDC discovery URL: {exc}", status_code=401) from exc
         except Exception as exc:
             raise MCPAuthError(f"Failed to fetch OIDC discovery metadata: {exc}", status_code=401) from exc
+        doc_issuer = doc.get("issuer")
+        if not isinstance(doc_issuer, str) or doc_issuer.rstrip("/") != self.config.issuer.rstrip("/"):
+            raise MCPAuthError(
+                f"OIDC discovery issuer mismatch: expected {self.config.issuer!r}, got {doc_issuer!r}",
+                status_code=401,
+            )
         jwks_uri = doc.get("jwks_uri")
         if not isinstance(jwks_uri, str) or not jwks_uri.strip():
             raise MCPAuthError("OIDC discovery document missing 'jwks_uri'", status_code=401)
+        if not self.config.allow_insecure_http and not jwks_uri.strip().lower().startswith("https://"):
+            raise MCPAuthError("OIDC discovery 'jwks_uri' must use https://", status_code=401)
         try:
             validate_outbound_url(
                 jwks_uri,
@@ -139,31 +147,41 @@ class OAuth2JWTValidator:
             ):
                 return self._jwks_keys
 
-            jwks_url = await self._resolve_jwks_url()
+            neg_until = getattr(self, "_jwks_neg_until", 0.0)
+            if now < neg_until:
+                raise MCPAuthError("JWKS fetch is in negative-cache backoff window", status_code=401)
+
             try:
+                jwks_url = await self._resolve_jwks_url()
                 doc = await self._fetch_json(jwks_url)
+            except MCPAuthError:
+                self._jwks_neg_until = time.monotonic() + max(1.0, self.config.jwks_refresh_min_interval_seconds)
+                raise
             except ConfigurationError as exc:
+                self._jwks_neg_until = time.monotonic() + max(1.0, self.config.jwks_refresh_min_interval_seconds)
                 raise MCPAuthError(f"Blocked JWKS URL: {exc}", status_code=401) from exc
             except Exception as exc:
+                self._jwks_neg_until = time.monotonic() + max(1.0, self.config.jwks_refresh_min_interval_seconds)
                 raise MCPAuthError(f"Failed to fetch JWKS keys: {exc}", status_code=401) from exc
 
             raw_keys = doc.get("keys")
             if not isinstance(raw_keys, list) or not raw_keys:
+                self._jwks_neg_until = time.monotonic() + max(1.0, self.config.jwks_refresh_min_interval_seconds)
                 raise MCPAuthError("JWKS document contains no keys", status_code=401)
             self._jwks_keys = [dict(k) for k in raw_keys if isinstance(k, Mapping)]
             self._jwks_fetched_at = time.monotonic()
             self._jwks_expires_at = self._jwks_fetched_at + self.config.jwks_cache_ttl_seconds
             return self._jwks_keys
 
-    async def _resolve_signing_key(self, pyjwt: Any, kid: str | None) -> Any:
+    async def _resolve_signing_key(self, pyjwt: Any, kid: str | None, *, token_alg: str) -> Any:
         if self.config.static_public_key_pem:
             return self.config.static_public_key_pem
 
         keys = await self._load_jwks(force_refresh=False)
-        matched = self._select_jwk(keys, kid)
+        matched = self._select_jwk(keys, kid, token_alg=token_alg)
         if matched is None and self.config.static_jwks is None:
             keys = await self._load_jwks(force_refresh=True)
-            matched = self._select_jwk(keys, kid)
+            matched = self._select_jwk(keys, kid, token_alg=token_alg)
 
         if matched is None:
             raise MCPAuthError(f"No matching JWKS signing key found for kid={kid!r}", status_code=401)
@@ -173,8 +191,25 @@ class OAuth2JWTValidator:
             raise MCPAuthError(f"Invalid JWK key material: {exc}", status_code=401) from exc
 
     @staticmethod
-    def _select_jwk(keys: Sequence[dict[str, Any]], kid: str | None) -> dict[str, Any] | None:
-        sig_keys = [k for k in keys if k.get("use", "sig") == "sig"]
+    def _select_jwk(
+        keys: Sequence[dict[str, Any]],
+        kid: str | None,
+        *,
+        token_alg: str | None = None,
+    ) -> dict[str, Any] | None:
+        sig_keys: list[dict[str, Any]] = []
+        for k in keys:
+            if k.get("use", "sig") != "sig":
+                continue
+            key_ops = k.get("key_ops")
+            if key_ops is not None and (not isinstance(key_ops, list) or "verify" not in key_ops):
+                continue
+            jwk_alg = k.get("alg")
+            if jwk_alg is not None and (
+                not isinstance(jwk_alg, str) or (token_alg is not None and jwk_alg != token_alg)
+            ):
+                continue
+            sig_keys.append(k)
         if kid:
             for item in sig_keys:
                 if item.get("kid") == kid:
@@ -207,14 +242,20 @@ class OAuth2JWTValidator:
             raise MCPAuthError(f"Rejected JWT algorithm {alg!r}", status_code=401)
 
         kid = header.get("kid")
-        key = await self._resolve_signing_key(pyjwt, str(kid) if kid is not None else None)
+        key = await self._resolve_signing_key(
+            pyjwt,
+            str(kid) if kid is not None else None,
+            token_alg=alg,
+        )
 
         audience = (
             list(self.config.audience)
             if isinstance(self.config.audience, tuple)
             else self.config.audience
         )
-        required_claims = ["sub"]
+        required_claims: list[str] = []
+        if "." not in self.config.agent_id_claim:
+            required_claims.append(self.config.agent_id_claim)
         if self.config.verify_exp:
             required_claims.append("exp")
 

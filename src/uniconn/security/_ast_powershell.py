@@ -841,14 +841,23 @@ class PowerShellASTParser:
         while p_idx < len(clean_rest):
             raw_tok = clean_rest[p_idx]
             deobf_tok, flag_had_backtick = _strip_ps_backticks(raw_tok)
-            if deobf_tok.startswith("-") and len(deobf_tok) > 1 and not deobf_tok[1:].isdigit():
+            deobf_lower = deobf_tok.lower()
+            is_ps_slash_flag = (
+                canonical_exec in _PS_SHELL_BINARIES
+                and deobf_tok.startswith("/")
+                and deobf_lower in (_PS_ENCODED_FLAGS | _PS_COMMAND_FLAGS)
+            )
+            if (
+                (deobf_tok.startswith("-") and len(deobf_tok) > 1 and not deobf_tok[1:].isdigit())
+                or is_ps_slash_flag
+            ):
                 if flag_had_backtick:
                     seg_obf = True
                     msg = f"PowerShell backtick obfuscation inside flag ({raw_tok!r})"
                     if msg not in obfuscation_reasons:
                         obfuscation_reasons.append(msg)
                 tok = deobf_tok
-                tok_lower = tok.lower()
+                tok_lower = deobf_lower
                 if ":" in tok:
                     fk, fv = tok.split(":", 1)
                     flags[fk.lower()] = fv
@@ -862,10 +871,12 @@ class PowerShellASTParser:
                     flags[tok_lower] = True
                     p_idx += 1
                     continue
-                if p_idx + 1 < len(clean_rest) and not clean_rest[p_idx + 1].startswith("-"):
-                    flags[tok_lower] = clean_rest[p_idx + 1]
-                    p_idx += 2
-                    continue
+                if p_idx + 1 < len(clean_rest):
+                    nxt_deobf, _ = _strip_ps_backticks(clean_rest[p_idx + 1])
+                    if not nxt_deobf.startswith("-"):
+                        flags[tok_lower] = clean_rest[p_idx + 1]
+                        p_idx += 2
+                        continue
                 flags[tok_lower] = True
                 p_idx += 1
                 continue

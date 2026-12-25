@@ -42,11 +42,6 @@ def _parse_spiffe_uri(uri: str) -> tuple[str | None, str | None, str | None]:
     ns_m = _SPIFFE_NS_SA_RE.match(path)
     if ns_m:
         return domain, ns_m.group(1), ns_m.group(2)
-    segments = [seg for seg in path.split("/") if seg]
-    if len(segments) >= 2:
-        return domain, segments[-2], segments[-1]
-    if len(segments) == 1:
-        return domain, None, segments[0]
     return domain, None, None
 
 
@@ -163,6 +158,15 @@ class MTLSClientCertValidator:
         self._ca_loaded = True
         return self._ca_certs
 
+    async def preload_ca_async(self) -> None:
+        """Асинхронно предзагрузить файл CA в ``asyncio.to_thread`` без блокировки event loop."""
+        if self._ca_loaded or not self.config.ca_cert_path or self.config.ca_cert_pem:
+            return
+        import asyncio
+
+        _, x509_mod, _ = _require_jwt_crypto()
+        await asyncio.to_thread(self._ensure_ca_loaded, x509_mod)
+
     def _is_trusted_proxy(self, client_ip: str | None) -> bool:
         if not self._trusted_networks or not client_ip:
             return False
@@ -170,7 +174,10 @@ class MTLSClientCertValidator:
             ip_obj = ipaddress.ip_address(client_ip.strip())
         except ValueError:
             return False
-        return any(ip_obj in net for net in self._trusted_networks)
+        candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            candidates.append(ip_obj.ipv4_mapped)
+        return any(cand in net for cand in candidates for net in self._trusted_networks)
 
     @staticmethod
     def _cert_validity_window(cert: Any) -> tuple[datetime, datetime]:
@@ -256,6 +263,23 @@ class MTLSClientCertValidator:
         hashes_mod: Any,
     ) -> bool:
         """Проверить полную цепочку X.509 ``Leaf -> Intermediate(s) -> Trusted Root CA``."""
+        try:
+            from cryptography.x509.verification import PolicyBuilder, Store
+
+            verifier = (
+                PolicyBuilder()
+                .store(Store(list(ca_certs)))
+                .time(now)
+                .max_chain_depth(8)
+                .build_client_verifier()
+            )
+            verifier.verify(leaf, list(intermediates))
+            return True
+        except ImportError:
+            pass
+        except Exception:
+            return False
+
         root_fps = {ca.fingerprint(hashes_mod.SHA256()) for ca in ca_certs}
         unique_intermediates: list[Any] = []
         seen_inter_fps: set[bytes] = set()
@@ -402,12 +426,34 @@ class MTLSClientCertValidator:
             return None, [], False
 
         lower_headers = {k.lower(): v for k, v in headers.items()}
+        cert_hdr_names = {h.lower() for h in self.config.client_cert_pem_headers}
+        raw_asgi_hdrs = scope.get("headers")
+        if isinstance(raw_asgi_hdrs, (list, tuple)):
+            seen_raw: dict[str, set[str]] = {}
+            for rk, rv in raw_asgi_hdrs:
+                rk_s = bytes(rk).decode("latin-1").lower()
+                if rk_s in cert_hdr_names:
+                    rv_s = bytes(rv).decode("latin-1").strip()
+                    if rv_s:
+                        seen_raw.setdefault(rk_s, set()).add(rv_s)
+            for rk_s, vals in seen_raw.items():
+                if len(vals) > 1:
+                    raise ValueError(f"Conflicting duplicate client certificate header: {rk_s}")
+        present_cert_headers: list[tuple[str, str]] = []
         for hdr_name in self.config.client_cert_pem_headers:
             hdr_val = lower_headers.get(hdr_name.lower())
-            if not hdr_val:
-                continue
+            if hdr_val and hdr_val.strip():
+                present_cert_headers.append((hdr_name.lower(), hdr_val))
+        if len(present_cert_headers) > 1:
+            unique_vals = {val.strip() for _, val in present_cert_headers}
+            if len(unique_vals) > 1:
+                raise ValueError(
+                    "Conflicting client certificate proxy headers present: "
+                    + ", ".join(name for name, _ in present_cert_headers)
+                )
+        for hdr_name, hdr_val in present_cert_headers:
             pem_blocks: list[str] = []
-            if hdr_name.lower() == "x-forwarded-client-cert":
+            if hdr_name == "x-forwarded-client-cert":
                 xfcc = _parse_xfcc_header(hdr_val)
                 leaf_blocks = _extract_pem_blocks_from_header(xfcc.get("Cert", ""))
                 if leaf_blocks:
@@ -474,7 +520,17 @@ class MTLSClientCertValidator:
             san_emails = [str(e) for e in san_ext.get_values_for_type(x509_mod.RFC822Name)]
 
         spiffe_uri = next((u for u in san_uris if u.lower().startswith("spiffe://")), None)
-        _, spiffe_ns, spiffe_sa = _parse_spiffe_uri(spiffe_uri) if spiffe_uri else (None, None, None)
+        spiffe_domain, spiffe_ns, spiffe_sa = (
+            _parse_spiffe_uri(spiffe_uri) if spiffe_uri else (None, None, None)
+        )
+        if spiffe_uri and self.config.allowed_spiffe_trust_domains:
+            allowed_domains = {d.strip().lower() for d in self.config.allowed_spiffe_trust_domains if d.strip()}
+            if not spiffe_domain or spiffe_domain.lower() not in allowed_domains:
+                raise MCPAuthError(
+                    f"SPIFFE trust domain {spiffe_domain!r} is not permitted",
+                    status_code=403,
+                    error_code="invalid_spiffe_domain",
+                )
 
         agent_candidates = {
             "cn": cn,

@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from .._logging import SecretMaskingFilter
+from .._logging import sanitize_nested_value
 from ..exceptions import ApprovalRejectedError, PolicyViolationError
 from ..result import _serialize_parsed_value
 from ..security.ast_parser import CommandASTParser, ParsedCommandAST, has_privilege_escalation
@@ -32,16 +33,19 @@ if TYPE_CHECKING:
     from .registry import MCPHostRegistry
 
 
+_UCP2_TOKEN_RE = re.compile(r"^ucp2\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+
+
 def _sanitize_json_value(val: Any) -> Any:
-    """Преобразовать значение в JSON-совместимый тип и замаскировать секреты в строках."""
+    """Преобразовать значение в JSON-совместимый тип и замаскировать секреты (key-aware)."""
     serialized = _serialize_parsed_value(val)
-    if isinstance(serialized, str):
-        return SecretMaskingFilter._mask_string(serialized)
-    if isinstance(serialized, list):
-        return [_sanitize_json_value(item) for item in serialized]
-    if isinstance(serialized, dict):
-        return {str(k): _sanitize_json_value(v) for k, v in serialized.items()}
-    return serialized
+    if isinstance(serialized, dict) and isinstance(serialized.get("checkpoint_token"), str):
+        tok = serialized["checkpoint_token"]
+        cleaned = sanitize_nested_value(serialized)
+        if _UCP2_TOKEN_RE.fullmatch(tok):
+            cleaned["checkpoint_token"] = tok
+        return cleaned
+    return sanitize_nested_value(serialized)
 
 
 def _build_pending_approval_payload(

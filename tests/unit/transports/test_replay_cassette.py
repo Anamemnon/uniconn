@@ -495,3 +495,48 @@ def test_cassette_sanitize_redacts_nested_py_rpc_and_errors() -> None:
     ):
         assert leaked not in dumped
 
+
+def test_scrub_known_secrets_short_boundary_and_py_rpc_match() -> None:
+    """scrub_known_secrets respects word boundaries for short secrets and _match_py_rpc normalizes secrets."""
+    from uniconn.config.models import ConnectionConfig, scrub_known_secrets
+    from uniconn.transports.replay._proxy_matching import _CassetteMatchingMixin
+    from uniconn.transports.replay.models import Cassette, RecordedPyRpcInteraction, RecordMode
+
+    assert scrub_known_secrets("available and a token", ["a"]) == "available and ***REDACTED*** token"
+    assert scrub_known_secrets("prefix_longsecret_suffix", ["longsecret"]) == "prefix_***REDACTED***_suffix"
+
+    class _DummyMatcher(_CassetteMatchingMixin):
+        def __init__(self, cassette: Cassette) -> None:
+            self.config = ConnectionConfig(transport="ssh", host="host", username="user", password="live-password")
+            self._cassette = cassette
+            self._mode = RecordMode.NONE
+            self._cassette_exists = True
+            self._match_on = set()
+            self._normalize_temp = False
+            self._allow_playback_repeats = False
+            self._mask_secrets = True
+            self._consumed_indices = set()
+
+    cassette = Cassette(
+        transport="ssh",
+        interactions=[
+            RecordedPyRpcInteraction(
+                op="call",
+                func_name="login",
+                args=["token=***"],
+                kwargs={"password": "***REDACTED***"},
+                result="ok",
+            )
+        ],
+    )
+    matched = _DummyMatcher(cassette)._match_py_rpc(
+        "call",
+        "login",
+        "",
+        ["token=ghp_live_secret_123"],
+        {"password": "live-password"},
+    )
+    assert matched is not None
+    assert matched.result == "ok"
+
+

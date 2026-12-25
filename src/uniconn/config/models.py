@@ -63,7 +63,26 @@ def collect_config_secrets(
             continue
         if raw and raw not in secrets:
             secrets.append(raw)
+    secrets.sort(key=len, reverse=True)
     return secrets
+
+
+def scrub_known_secrets(text: str, secrets: list[str] | tuple[str, ...]) -> str:
+    """Заменить известные секреты (для длины <= 2 — по границам слов, чтобы не портить обычный текст)."""
+    if not text or not secrets:
+        return text
+    import re as _re
+
+    res = text
+    for secret in secrets:
+        if not secret or secret not in res:
+            continue
+        if len(secret) < 4:
+            pat = _re.compile(rf"(?<![A-Za-z0-9_]){_re.escape(secret)}(?![A-Za-z0-9_])")
+            res = pat.sub("***REDACTED***", res)
+        else:
+            res = res.replace(secret, "***REDACTED***")
+    return res
 
 
 class ConnectionConfig(BaseModel):

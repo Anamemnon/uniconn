@@ -54,13 +54,21 @@ def _require_http_transport_deps() -> tuple[Any, Any, Any, Any, Any, Any]:
 
 def _extract_host_without_port(raw_host: str) -> str:
     host = raw_host.strip().lower()
-    if not host:
+    if not host or "@" in host or any(ch.isspace() for ch in host):
         return ""
     if host.startswith("["):
         end = host.find("]")
-        return host[1:end] if end > 1 else host
+        if end <= 1:
+            return ""
+        tail = host[end + 1 :]
+        if tail and not (tail.startswith(":") and tail[1:].isdigit()):
+            return ""
+        return host[1:end]
     if ":" in host:
-        return host.split(":", 1)[0]
+        name, port_part = host.split(":", 1)
+        if not port_part.isdigit():
+            return ""
+        return name
     return host
 
 
@@ -80,7 +88,9 @@ def _validate_host_and_origin(
         allowed_set = {h.strip().lower() for h in http_config.allowed_hosts if h.strip()}
         if raw_host.lower() not in allowed_set and hostname not in allowed_set:
             return f"Host header {raw_host!r} is not in allowed_hosts"
-    elif http_config.host.strip().lower() in _LOOPBACK_BIND_ADDRS and hostname and hostname not in _LOOPBACK_HOSTS:
+    elif http_config.host.strip().lower() in _LOOPBACK_BIND_ADDRS and (
+        not hostname or hostname not in _LOOPBACK_HOSTS
+    ):
         return f"Host header {raw_host!r} rejected by loopback anti-DNS-rebinding policy"
 
     origin = lower_headers.get("origin")
@@ -213,6 +223,23 @@ def build_mcp_http_app(
         )
 
     async def _authenticate_request(request: Any) -> tuple[CallerIdentity | None, Any | None]:
+        raw_headers = getattr(request.headers, "raw", None)
+        if isinstance(raw_headers, (list, tuple)):
+            counts: dict[bytes, int] = {}
+            for k, _ in raw_headers:
+                kl = bytes(k).lower()
+                if kl in (b"authorization", b"host", b"origin"):
+                    counts[kl] = counts.get(kl, 0) + 1
+            if counts.get(b"authorization", 0) > 1:
+                return None, json_resp_cls(
+                    {"error": "invalid_request", "error_description": "Duplicate Authorization headers rejected"},
+                    status_code=401,
+                )
+            if counts.get(b"host", 0) > 1 or counts.get(b"origin", 0) > 1:
+                return None, json_resp_cls(
+                    {"error": "forbidden_origin", "error_description": "Duplicate Host or Origin headers rejected"},
+                    status_code=403,
+                )
         guard_err = _validate_host_and_origin(request.headers, cfg)
         if guard_err is not None:
             return None, json_resp_cls(
@@ -229,6 +256,13 @@ def build_mcp_http_app(
         if not cfg.enable_rfc9728_metadata:
             return json_resp_cls({"error": "not_found"}, status_code=404)
         oauth2_cfg = auth_config.oauth2
+        if not (oauth2_cfg and oauth2_cfg.resource_url):
+            guard_err = _validate_host_and_origin(request.headers, cfg)
+            if guard_err is not None:
+                return json_resp_cls(
+                    {"error": "forbidden_origin", "error_description": guard_err},
+                    status_code=403,
+                )
         resource_val = (
             oauth2_cfg.resource_url
             if (oauth2_cfg and oauth2_cfg.resource_url)
@@ -265,7 +299,13 @@ def build_mcp_http_app(
             except ValueError:
                 return json_resp_cls({"error": "invalid_request"}, status_code=400)
 
-        raw_body = await _read_bounded_body(request, cfg.max_request_bytes)
+        try:
+            raw_body = await asyncio.wait_for(_read_bounded_body(request, cfg.max_request_bytes), timeout=15.0)
+        except TimeoutError:
+            return json_resp_cls(
+                {"error": "request_timeout", "error_description": "Request body read timed out"},
+                status_code=408,
+            )
         if raw_body is None:
             return json_resp_cls(
                 {"error": "payload_too_large", "error_description": "Request body exceeds max_request_bytes"},
@@ -381,7 +421,13 @@ def build_mcp_http_app(
                 status_code=exc.status_code,
             )
 
-        queue = session_manager.subscribe_sse(session)
+        try:
+            queue = session_manager.subscribe_sse(session)
+        except MCPSessionError as exc:
+            return json_resp_cls(
+                {"error": "sse_limit_exceeded", "error_description": str(exc)},
+                status_code=exc.status_code,
+            )
 
         async def _sse_stream() -> AsyncIterator[bytes]:
             try:
@@ -393,19 +439,19 @@ def build_mcp_http_app(
                     if session.token_expires_at is not None:
                         remaining = session.token_expires_at - time.time()
                         if remaining <= 0:
-                            session_manager.touch_session(session.session_id)
+                            session_manager.touch_session(session.session_id, update_idle=False)
                             break
                         step_timeout = min(step_timeout, max(0.01, remaining))
                     try:
                         item = await asyncio.wait_for(queue.get(), timeout=step_timeout)
                     except TimeoutError:
-                        if not session_manager.touch_session(session.session_id):
+                        if not session_manager.touch_session(session.session_id, update_idle=False):
                             break
                         yield b": keepalive\n\n"
                         continue
                     if item is None:
                         break
-                    if not session_manager.touch_session(session.session_id):
+                    if not session_manager.touch_session(session.session_id, update_idle=False):
                         break
                     ev_id, ev_type, data_str = item
                     yield _format_sse_event(data_str, event_type=ev_type, event_id=ev_id)

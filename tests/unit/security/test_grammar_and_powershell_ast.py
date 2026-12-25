@@ -421,5 +421,18 @@ class TestInlineEvalAndHeredocParsing:
         assert "bash" in ast_env_sh.executables
         assert not any(a.startswith("/etc/echo") for cmd in ast_env_sh.atomic_commands for a in cmd.arguments)
 
+        ast_env_s = CommandASTParser.parse('env -S "-C /etc rm passwd"')
+        assert "rm" in ast_env_s.executables
+
+        ast_ps_slash = CommandASTParser.parse("powershell /`e ZQBjAGgAbwAgAGgAaQA=")
+        assert ast_ps_slash.is_obfuscated is True
+        assert "write-output" in ast_ps_slash.executables
+
+        assert CommandASTParser.parse("echo case; )", backend="builtin").has_syntax_errors is True
+        assert CommandASTParser.parse("echo a}b", backend="builtin").has_syntax_errors is False
+        ast_hd = CommandASTParser.parse("cat <<EOF\nunclosed 'quote {\nEOF\necho ok", backend="builtin")
+        assert ast_hd.has_syntax_errors is False
+
+
 
 

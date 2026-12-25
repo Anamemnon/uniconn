@@ -1142,7 +1142,9 @@ async def test_mcp_read_file_streams_bounded_chunks_and_skips_head_fallback(
     shell_conn.context = MagicMock()
     shell_conn.context.resolve_path = lambda p: str(p)
     shell_conn.files = MagicMock()
-    shell_conn.files.stat = AsyncMock(return_value={"is_file": True, "is_dir": False, "size": 50000})
+    shell_conn.files.stat = AsyncMock(
+        return_value={"is_file": True, "is_dir": False, "is_symlink": False, "size": 50000}
+    )
     shell_conn.run = AsyncMock(
         return_value=Result(exit_code=0, stdout="fallback_head_prefix", stderr="", duration=0.0, command="head")
     )
@@ -1229,7 +1231,7 @@ async def test_mcp_checksum_per_host_policy_and_streaming_diff_truncation(
             conn = await self._inner.__aenter__()
 
             async def _stat_no_size(_p: str) -> dict[str, Any]:
-                return {"is_file": True, "is_dir": False}
+                return {"is_file": True, "is_dir": False, "is_symlink": False}
 
             conn.files.stat = _stat_no_size
             return conn
@@ -1567,6 +1569,68 @@ async def test_mcp_run_ignores_client_supplied_role_override() -> None:
             )
     finally:
         await server.close()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_uri_ssrf_stream_url_checksum_dry_run_and_timeout_bounds(tmp_path: Path) -> None:
+    """Dynamic URIs block stream_url/localhost/metadata, checksum respects dry_run, timeout validates bounds."""
+    from uniconn.mcp._tools_hosts import _validate_tool_timeout
+    from uniconn.security.models import HITLPolicy, PolicyGuardrailConfig
+
+    reg = MCPHostRegistry.from_sources(
+        policy=MCPSecurityPolicy(allow_dynamic_uri=True),
+        default_to_local=False,
+    )
+    for bad_uri in (
+        "ssh://admin@127.0.0.1",
+        "ssh://admin@localhost",
+        "ssh://admin@localhost.",
+        "ssh://admin@2130706433",
+        "ssh://admin@0x7f000001",
+        "ssh://admin@127.1",
+        "ssh://admin@[::ffff:127.0.0.1]",
+        "ssh://admin@[64:ff9b::127.0.0.1]",
+        "ssh://admin@169.254.169.254",
+        "ssh://admin@10.0.0.5?stream_url=http://169.254.169.254/",
+    ):
+        with pytest.raises(PermissionError):
+            reg.get_entry(bad_uri)
+
+    # RFC1918 LAN target remains allowed for dynamic URIs
+    lan_entry = reg.get_entry("ssh://admin@10.0.0.5")
+    assert lan_entry.host == "10.0.0.5"
+
+    for bad_timeout in (0, -5, 9999, float("nan"), float("inf"), True, "abc"):
+        with pytest.raises(ValueError, match="timeout"):
+            _validate_tool_timeout(bad_timeout, 5.0)
+
+    sample = tmp_path / "f.txt"
+    sample.write_text("hello", encoding="utf-8")
+    dry_srv = MCPServer(
+        registry=MCPHostRegistry.from_sources(
+            include_local=True,
+            policy=MCPSecurityPolicy(dry_run=True),
+        )
+    )
+    try:
+        res = await dry_srv._tool_checksum({"targets": ["local"], "path": str(sample)})
+        assert res["checksums"]["local"] is None
+    finally:
+        await dry_srv.close()
+
+    g_sum = PolicyGuardrailConfig(
+        enabled=True,
+        opa_url="https://user:secret@opa.internal/v1/data",
+        rules_path="/secret/rules.yaml",
+    ).to_summary_dict()
+    assert "secret" not in str(g_sum.get("opa_url"))
+    assert "rules_path" not in g_sum
+    assert g_sum["rules_path_configured"] is True
+
+    h_sum = HITLPolicy(enabled=True, store_path="/var/lib/secret.db").to_summary_dict()
+    assert "store_path" not in h_sum
+    assert h_sum["store_configured"] is True
+
 
 
 

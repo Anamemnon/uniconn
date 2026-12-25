@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import uuid
 from typing import TYPE_CHECKING, Any, Literal
 
+from ..exceptions import ApprovalTamperingError
 from ..orchestration.flow import Flow
 from ..orchestration.scheduler import coerce_to_flow
 from ..security.approval import ApprovalManager
@@ -186,6 +189,7 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             "vars": validated_vars,
             "tags": list(tags_list or ()),
             "mode": eff_mode,
+            "resume_run_id": "",
         }
         if fleet_plan is not None:
             hmac_params["plan_hash"] = fleet_plan.plan_hash
@@ -499,7 +503,12 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
         approval_id = arguments.get("approval_id")
         if not isinstance(approval_id, str) or not approval_id.strip():
             raise ValueError("Parameter 'approval_id' is required")
-        timeout = float(arguments.get("timeout", self.policy.hitl.wait_timeout_seconds))
+        from ._tools_hosts import _validate_tool_timeout
+
+        timeout = _validate_tool_timeout(
+            arguments.get("timeout"),
+            self.policy.hitl.wait_timeout_seconds,
+        )
         req = await self.approval_manager.wait_for_decision(
             approval_id.strip(),
             timeout=timeout,
@@ -765,12 +774,60 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             "vars": validated_vars,
             "tags": list(tags_list or ()),
             "mode": eff_mode,
+            "resume_run_id": resume_run_id or "",
         }
+        if resume_run_id:
+            prior_blob = json.dumps(
+                {"completed": prior_completed, "outputs": prior_outputs},
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+            hmac_params["prior_state_sha256"] = hashlib.sha256(prior_blob).hexdigest()
         raw_plan_hash = arguments.get("plan_hash")
         if isinstance(raw_plan_hash, str) and raw_plan_hash.strip():
             hmac_params["plan_hash"] = raw_plan_hash.strip()
         canonical_flow_tool = self.flow_registry.get_tool_name(flow_obj.name)
         allowed_tools = (tool_name, canonical_flow_tool, "uniconn_run_flow")
+
+        expected_plan: FleetChangePlan | None = None
+        if not eff_dry_run and "plan_hash" in hmac_params:
+            expected_plan = self._get_cached_fleet_plan(str(hmac_params["plan_hash"]))
+            if expected_plan is None:
+                appr_str = str(approval_id).strip() if approval_id is not None else ""
+                if appr_str:
+                    # Check HMAC non-destructively first so tampered plan_hash still reports
+                    # ApprovalTamperingError, while an evicted valid plan never consumes approval_id.
+                    existing_req = await self.approval_manager.get_request(
+                        appr_str,
+                        tenant_id=tenant_id,
+                        strict_tenant=strict_tenant,
+                    )
+                    effective_tool = (
+                        existing_req.tool_name
+                        if existing_req.tool_name in allowed_tools
+                        else tool_name
+                    )
+                    if not self.approval_manager.verify_request_hmac(
+                        existing_req,
+                        target_host=host_label,
+                        tool_name=effective_tool,
+                        command=f"flow:{flow_obj.name}",
+                        parameters=hmac_params,
+                        diff=None,
+                        tenant_id=tenant_id,
+                    ):
+                        raise ApprovalTamperingError(
+                            f"Approval {appr_str!r} parameters do not match signed HMAC "
+                            "(tampered plan_hash or args)",
+                            approval_id=appr_str,
+                            command=f"flow:{flow_obj.name}",
+                            host=host_label,
+                        )
+                raise ValueError(
+                    "Approved plan_hash is missing or expired from tenant plan cache; "
+                    "re-run propose/plan before executing"
+                )
 
         gate_diff = None if (approval_id is not None and "plan_hash" in hmac_params) else plan_preview
         consumed_req, pending_payload = await self._resolve_hitl_gate(
@@ -796,10 +853,7 @@ class MCPGovernanceToolsMixin(MCPServerGatesMixin):
             return pending_payload
 
         active_flow = coerce_to_flow(flow_obj, mode=eff_mode)
-        run_id = resume_run_id or f"run_{uuid.uuid4().hex[:12]}"
-        expected_plan: FleetChangePlan | None = None
-        if not eff_dry_run and "plan_hash" in hmac_params:
-            expected_plan = self._get_cached_fleet_plan(str(hmac_params["plan_hash"]))
+        run_id = resume_run_id or f"run_{uuid.uuid4().hex}"
 
         reg = self._active_registry()
         if len(entries) == 1:

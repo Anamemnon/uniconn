@@ -729,7 +729,7 @@ class DirectorySynchronizer:
             raise ValueError(f"archive_threshold must be >= 1, got {archive_threshold}")
 
         start_time = time.monotonic()
-        is_dry = self._conn.dry_run if dry_run is None else dry_run
+        is_dry = self._conn._effective_dry_run(dry_run)
         patterns = list(exclude or [])
         compiled_exclude = _compile_exclude_regex(patterns)
 

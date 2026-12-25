@@ -34,6 +34,7 @@ class TestMCPServerHITL:
                 timeout_seconds=60.0,
                 store_path=str(tmp_path / "approvals.json"),
                 audit_log_path=str(tmp_path / "audit.jsonl"),
+                allow_operator_override=True,
             ),
         )
         entry = MCPHostEntry(

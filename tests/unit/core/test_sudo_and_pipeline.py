@@ -944,3 +944,78 @@ async def test_hitl_hmac_binds_sudo_user_and_tool_name(tmp_path: Path) -> None:
     finally:
         await mgr.close()
 
+
+@pytest.mark.asyncio
+async def test_wait_for_approval_binds_custom_tool_name(tmp_path: Path) -> None:
+    """wait_for_approval=True creates the HITL request with the caller's tool_name, not hardcoded conn.run."""
+    from uniconn.core._middlewares import enforce_pipeline_hitl
+    from uniconn.core.pipeline import CommandRequest
+    from uniconn.exceptions import ApprovalRequiredError
+    from uniconn.security.approval import ApprovalManager
+    from uniconn.security.models import HITLPolicy
+
+    store_path = tmp_path / "approvals_wait.json"
+    mgr = ApprovalManager(
+        policy=HITLPolicy(enabled=True, store_path=str(store_path), wait_for_approval=True, wait_timeout_seconds=0.05),
+        store_path=store_path,
+    )
+    try:
+        cmd_req = CommandRequest(raw_command="write", command="write", exec_command="write")
+
+        async def _next(_r: CommandRequest) -> Result:
+            return Result(exit_code=0, stdout="", stderr="", duration=0.0, command="write")
+
+        with pytest.raises(ApprovalRequiredError):
+            await enforce_pipeline_hitl(
+                cmd_req,
+                _next,
+                manager=mgr,
+                host="host1",
+                cwd=None,
+                requires_approval=True,
+                risk_tier="MUTATING",
+                risk_reasons=(),
+                policy=mgr.policy,
+                tool_name="conn.files.write_file",
+            )
+        reqs = await mgr.list_requests()
+        assert len(reqs) == 1
+        assert reqs[0].tool_name == "conn.files.write_file"
+    finally:
+        await mgr.close()
+
+
+def test_sudo_password_fallback_requires_sudo_line_prefix() -> None:
+    """Command output mentioning 'a password is required' without a 'sudo:' prefix does not trigger fallback."""
+    from uniconn.core._middlewares import SudoMiddleware
+
+    conn = Connection.local()
+    mw = SudoMiddleware(conn)
+    assert mw._needs_password_fallback(None, "sudo: a password is required\n") is True
+    assert mw._needs_password_fallback(None, "app error: a password is required\n") is False
+    assert mw._needs_password_fallback(None, "info: sudo: a password is required") is False
+
+
+@pytest.mark.asyncio
+async def test_observability_clears_exception_cause_for_sensitive_command() -> None:
+    """ObservabilityMiddleware strips chained __cause__/__context__ when sensitive=True."""
+    from uniconn.core._middlewares import HookMiddleware, ObservabilityMiddleware
+    from uniconn.core.pipeline import CommandRequest
+
+    conn = Connection.local()
+    mw = ObservabilityMiddleware(conn, HookMiddleware(conn))
+    req = CommandRequest(raw_command="login", command="login", exec_command="login", sensitive=True)
+
+    async def _fail(_r: CommandRequest) -> Result:
+        root = ValueError("secret-token-leak")
+        outer = RuntimeError("outer failure")
+        outer.__cause__ = root
+        raise outer
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await mw(req, _fail)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert exc_info.value.__suppress_context__ is True
+
+

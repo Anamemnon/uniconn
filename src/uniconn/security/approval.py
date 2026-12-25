@@ -409,6 +409,15 @@ class ApprovalManager:
             try:
                 chan_resp = await channel.notify(req)
                 if isinstance(chan_resp, dict):
+                    resp_id = chan_resp.get("approval_id")
+                    if resp_id is not None and str(resp_id) != req.approval_id:
+                        _LOGGER.warning(
+                            "Ignored HITL channel %s decision for mismatched approval_id %r (expected %r)",
+                            type(channel).__name__,
+                            resp_id,
+                            req.approval_id,
+                        )
+                        continue
                     decision = str(chan_resp.get("decision") or "").upper()
                     by_user = str(chan_resp.get("decided_by") or "channel_operator")
                     reason = chan_resp.get("reason")

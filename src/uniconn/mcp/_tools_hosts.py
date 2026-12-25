@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
 from .._logging import SecretMaskingFilter
@@ -20,6 +21,21 @@ if TYPE_CHECKING:
     from .registry import MCPHostRegistry
 
 _logger = logging.getLogger("uniconn.mcp.server")
+_MAX_TOOL_TIMEOUT_SECONDS = 300.0
+
+
+def _validate_tool_timeout(raw: Any, default: float, *, max_timeout: float = _MAX_TOOL_TIMEOUT_SECONDS) -> float:
+    """Проверить, что timeout конечен и находится в диапазоне ``(0, max_timeout]``."""
+    candidate = default if raw is None else raw
+    if isinstance(candidate, bool):
+        raise ValueError(f"Parameter 'timeout' must be a finite number in (0, {max_timeout}]")
+    try:
+        val = float(candidate)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Parameter 'timeout' must be a finite number in (0, {max_timeout}]") from exc
+    if not math.isfinite(val) or val <= 0 or val > max_timeout:
+        raise ValueError(f"Parameter 'timeout' must be a finite number in (0, {max_timeout}]")
+    return val
 
 
 class MCPHostToolsMixin(MCPServerGatesMixin):
@@ -45,7 +61,7 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
         raw_targets = arguments.get("targets")
         if not raw_targets:
             raise ValueError("Parameter 'targets' is required")
-        timeout = float(arguments.get("timeout", 5.0))
+        timeout = _validate_tool_timeout(arguments.get("timeout"), 5.0)
         reg = self._active_registry()
         entries = reg.resolve_targets(raw_targets)
 
@@ -113,7 +129,7 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
             policy=self.policy.hitl,
             ast=parsed_ast,
         )
-        timeout = float(arguments.get("timeout", 30.0))
+        timeout = _validate_tool_timeout(arguments.get("timeout"), 30.0)
         cwd = arguments.get("cwd")
         cwd_str = cwd.strip() if isinstance(cwd, str) and cwd.strip() else None
         raw_agent_id = arguments.get("agent_id")
@@ -217,7 +233,7 @@ class MCPHostToolsMixin(MCPServerGatesMixin):
         target = arguments.get("target")
         if not isinstance(target, str) or not target.strip():
             raise ValueError("Parameter 'target' is required")
-        timeout = float(arguments.get("timeout", 15.0))
+        timeout = _validate_tool_timeout(arguments.get("timeout"), 15.0)
 
         reg = self._active_registry()
         entry = reg.get_entry(target)

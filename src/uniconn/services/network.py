@@ -64,6 +64,7 @@ class NetworkOperationsService:
         *,
         is_mutation: bool = False,
         datastore: str | None = None,
+        path: str | None = None,
     ) -> NetResult:
         """Выполнить сетевую операцию с поддержкой режима ``dry_run`` и записи/воспроизведения кассет."""
         await check_connection_policy_gate(
@@ -71,6 +72,7 @@ class NetworkOperationsService:
             action_type="network_operation",
             tool_name=f"conn.net.{op_key}",
             command=f"net:{op_key}",
+            path=path,
             risk_tier="MUTATING" if is_mutation else "SAFE",
             dry_run=self._conn.dry_run,
         )
@@ -337,6 +339,7 @@ class NetworkOperationsService:
             f"rpc:{path}",
             lambda tr: tr.net_rpc(payload, path=path, timeout=timeout),
             is_mutation=True,
+            path=path,
         )
 
     async def subscribe(
@@ -353,6 +356,14 @@ class NetworkOperationsService:
     ) -> AsyncIterator[TelemetrySample]:
         """Подписаться на потоковую телеметрию в реальном времени и получать ``TelemetrySample``."""
         path_list = [paths] if isinstance(paths, str) else list(paths)
+        await check_connection_policy_gate(
+            self._conn,
+            action_type="network_operation",
+            tool_name="conn.net.subscribe",
+            command=f"net:subscribe:{mode}:{','.join(path_list)}",
+            risk_tier="SAFE",
+            dry_run=self._conn.dry_run,
+        )
         real_tr, cassette_proxy = self._resolve_transport()
         stream_key = f"net:subscribe:{mode}:{','.join(path_list)}"
 
@@ -458,7 +469,7 @@ class NetworkOperationsService:
             lock_res.raise_for_status()
         try:
             yield self
-            if validate:
+            if validate and not self._conn.dry_run:
                 val_res = await self.validate(source=datastore, timeout=timeout)
                 val_res.raise_for_status()
             commit_res = await self.commit(

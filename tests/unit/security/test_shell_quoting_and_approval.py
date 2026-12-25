@@ -281,7 +281,9 @@ class TestApprovalManager:
             if sys.platform != "win32":
                 assert stat.S_IMODE(store_file.stat().st_mode) == 0o600
 
-            with sqlite3.connect(str(store_file)) as conn:
+            import contextlib
+
+            with contextlib.closing(sqlite3.connect(str(store_file))) as conn:
                 rows = conn.execute(
                     "SELECT value_json FROM state_entries WHERE namespace = 'hitl_approvals'"
                 ).fetchall()
@@ -480,9 +482,37 @@ class TestApprovalChannels:
             assert str(headers["X-Uniconn-Signature"]).startswith("sha256=")
 
     def test_webhook_rejects_unsigned_and_accepts_signed_sync_decision(self) -> None:
+        import time
+
         secret = "top-secret-webhook-key"
-        payload_bytes = json.dumps({"decision": "APPROVED", "decided_by": "secops"}).encode("utf-8")
-        good_sig = "sha256=" + hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+        now_ts = str(int(time.time()))
+        stale_ts = str(int(time.time()) - 120)
+        nonce = "nonce-1234"
+        appr_id = "appr_test_1"
+        payload_bytes = json.dumps(
+            {
+                "decision": "APPROVED",
+                "decided_by": "secops",
+                "approval_id": appr_id,
+                "nonce": nonce,
+            }
+        ).encode("utf-8")
+        good_sig = (
+            "sha256="
+            + hmac.new(
+                secret.encode("utf-8"),
+                f"{now_ts}.{nonce}.".encode() + payload_bytes,
+                hashlib.sha256,
+            ).hexdigest()
+        )
+        stale_sig = (
+            "sha256="
+            + hmac.new(
+                secret.encode("utf-8"),
+                f"{stale_ts}.{nonce}.".encode() + payload_bytes,
+                hashlib.sha256,
+            ).hexdigest()
+        )
 
         class _FakeResp:
             def __init__(self, body: bytes, hdrs: dict[str, str]) -> None:
@@ -498,37 +528,111 @@ class TestApprovalChannels:
             def __exit__(self, *_a: Any) -> None:
                 return None
 
+        # Missing signature -> rejected
         with patch(
             "uniconn.mcp.hitl.open_ssrf_safe_url",
-            return_value=_FakeResp(payload_bytes, {}),
+            return_value=_FakeResp(payload_bytes, {"X-Uniconn-Timestamp": now_ts}),
         ):
-            res = WebhookApprovalChannel._default_send(
-                "https://hooks.example.com/hitl",
-                b"{}",
-                {},
-                5.0,
-                secret=secret,
-                require_signed_response=True,
+            assert (
+                WebhookApprovalChannel._default_send(
+                    "https://hooks.example.com/hitl",
+                    b"{}",
+                    {},
+                    5.0,
+                    secret=secret,
+                    require_signed_response=True,
+                    expected_approval_id=appr_id,
+                    expected_nonce=nonce,
+                )
+                is None
             )
-            assert res is None
 
+        # Invalid signature -> rejected
         with patch(
             "uniconn.mcp.hitl.open_ssrf_safe_url",
-            return_value=_FakeResp(payload_bytes, {"X-Uniconn-Response-Signature": "sha256=deadbeef"}),
+            return_value=_FakeResp(
+                payload_bytes,
+                {"X-Uniconn-Timestamp": now_ts, "X-Uniconn-Response-Signature": "sha256=deadbeef"},
+            ),
         ):
-            res = WebhookApprovalChannel._default_send(
-                "https://hooks.example.com/hitl",
-                b"{}",
-                {},
-                5.0,
-                secret=secret,
-                require_signed_response=True,
+            assert (
+                WebhookApprovalChannel._default_send(
+                    "https://hooks.example.com/hitl",
+                    b"{}",
+                    {},
+                    5.0,
+                    secret=secret,
+                    require_signed_response=True,
+                    expected_approval_id=appr_id,
+                    expected_nonce=nonce,
+                )
+                is None
             )
-            assert res is None
 
+        # Stale timestamp (> 60s skew) -> rejected
         with patch(
             "uniconn.mcp.hitl.open_ssrf_safe_url",
-            return_value=_FakeResp(payload_bytes, {"X-Uniconn-Response-Signature": good_sig}),
+            return_value=_FakeResp(
+                payload_bytes,
+                {"X-Uniconn-Timestamp": stale_ts, "X-Uniconn-Response-Signature": stale_sig},
+            ),
+        ):
+            assert (
+                WebhookApprovalChannel._default_send(
+                    "https://hooks.example.com/hitl",
+                    b"{}",
+                    {},
+                    5.0,
+                    secret=secret,
+                    require_signed_response=True,
+                    expected_approval_id=appr_id,
+                    expected_nonce=nonce,
+                )
+                is None
+            )
+
+        # Wrong approval_id or nonce -> rejected
+        with patch(
+            "uniconn.mcp.hitl.open_ssrf_safe_url",
+            return_value=_FakeResp(
+                payload_bytes,
+                {"X-Uniconn-Timestamp": now_ts, "X-Uniconn-Response-Signature": good_sig},
+            ),
+        ):
+            assert (
+                WebhookApprovalChannel._default_send(
+                    "https://hooks.example.com/hitl",
+                    b"{}",
+                    {},
+                    5.0,
+                    secret=secret,
+                    require_signed_response=True,
+                    expected_approval_id="appr_other",
+                    expected_nonce=nonce,
+                )
+                is None
+            )
+            assert (
+                WebhookApprovalChannel._default_send(
+                    "https://hooks.example.com/hitl",
+                    b"{}",
+                    {},
+                    5.0,
+                    secret=secret,
+                    require_signed_response=True,
+                    expected_approval_id=appr_id,
+                    expected_nonce="wrong-nonce",
+                )
+                is None
+            )
+
+        # Valid fresh signed decision matching approval_id & nonce -> accepted
+        with patch(
+            "uniconn.mcp.hitl.open_ssrf_safe_url",
+            return_value=_FakeResp(
+                payload_bytes,
+                {"X-Uniconn-Timestamp": now_ts, "X-Uniconn-Response-Signature": good_sig},
+            ),
         ):
             res = WebhookApprovalChannel._default_send(
                 "https://hooks.example.com/hitl",
@@ -537,6 +641,8 @@ class TestApprovalChannels:
                 5.0,
                 secret=secret,
                 require_signed_response=True,
+                expected_approval_id=appr_id,
+                expected_nonce=nonce,
             )
             assert res is not None
             assert res["decision"] == "APPROVED"
@@ -554,3 +660,46 @@ class TestApprovalChannels:
         ch = mgr._channels[0]
         assert isinstance(ch, WebhookApprovalChannel)
         assert ch.secret == "shared-external-webhook-token"
+
+    @pytest.mark.asyncio
+    async def test_webhook_custom_sender_verifies_signature_and_timestamp_keys(self) -> None:
+        import time
+
+        secret = "sender-hmac-secret-key"
+        ts = str(int(time.time()))
+
+        async with ApprovalManager(policy=HITLPolicy(enabled=True, channels=())) as mgr:
+            req = await mgr.create_request(
+                target_host="app-02",
+                tool_name="uniconn_run",
+                risk_tier=ActionRiskTier.TIER_1_MUTATING,
+                command="systemctl reload nginx",
+            )
+
+            def _good_sender(_url: str, _body: bytes, hdrs: dict[str, str], _timeout: float) -> dict[str, Any]:
+                signed_obj = {
+                    "decision": "APPROVED",
+                    "decided_by": "secops",
+                    "approval_id": req.approval_id,
+                    "nonce": hdrs["X-Uniconn-Nonce"],
+                }
+                raw = json.dumps(signed_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                sig = (
+                    "sha256="
+                    + hmac.new(
+                        secret.encode("utf-8"),
+                        f"{ts}.{hdrs['X-Uniconn-Nonce']}.".encode() + raw,
+                        hashlib.sha256,
+                    ).hexdigest()
+                )
+                return {**signed_obj, "timestamp": ts, "signature": sig}
+
+            ch = WebhookApprovalChannel(
+                "https://hooks.example.internal/hitl",
+                secret=secret,
+                sender=_good_sender,
+            )
+            res = await ch.notify(req)
+            assert res is not None
+            assert res["decision"] == "APPROVED"
+

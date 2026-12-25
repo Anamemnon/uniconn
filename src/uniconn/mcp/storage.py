@@ -100,6 +100,13 @@ class SQLiteStateStore:
         self._finalizer = weakref.finalize(self, _close_sqlite_conn, self._conn)
 
     def _validate_and_prepare_path_sync(self) -> str:
+        """Подготовить путь к БД с ``0o600`` при создании (POSIX).
+
+        Note:
+            На Windows права доступа задаются через NTFS ACL каталога пользователя,
+            так как ``os.open``/``os.chmod`` не ограничивают чтение другими ACL-субъектами.
+
+        """
         if self._is_memory or self.db_path is None:
             return ":memory:"
         target = self.db_path
@@ -116,6 +123,18 @@ class SQLiteStateStore:
         if not parent_existed:
             with contextlib.suppress(OSError):
                 os.chmod(target.parent, 0o700)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_RDWR | nofollow, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            import stat as _stat
+
+            st = os.lstat(str(target))
+            if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+                raise PermissionError(
+                    f"Refusing to open symlink or non-regular SQLite state database: {target}"
+                ) from None
         return str(target)
 
     def _harden_file_permissions_sync(self, *, force: bool = False) -> None:

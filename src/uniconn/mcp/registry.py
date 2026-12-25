@@ -63,6 +63,7 @@ _FORBIDDEN_DYNAMIC_URI_OPTIONS: frozenset[str] = frozenset(
         "proxy",
         "agent_forwarding",
         "forward_agent",
+        "stream_url",
     }
 )
 _DYNAMIC_URI_BOOL_VALUES: frozenset[str] = frozenset({"true", "false", "1", "0", "yes", "no", "on", "off"})
@@ -295,22 +296,31 @@ class MCPHostRegistry:
         if self._provider is None:
             return len(self._entries)
 
-        if force and isinstance(self._provider, CachedInventoryProvider):
-            loaded = await self._provider.load(force_refresh=True)
-        else:
-            loaded = await self._provider.load()
-        raw_entries = validate_inventory_entries(loaded)
+        lock_holder = getattr(self, "_refresh_lock_holder", None)
+        if lock_holder is None:
+            import asyncio as _asyncio
 
-        new_entries = self._build_entries_from_raw(
-            raw_entries,
-            host=self._provider_host,
-            group=self._provider_group,
-            base_dir=self._provider_base_dir,
-            include_local=self._provider_include_local,
-            default_to_local=self._provider_default_to_local,
-            resolve_secrets=not provider_resolves_secrets(self._provider),
-        )
-        self._entries = {entry.name: entry for entry in new_entries}
+            from ..core.resilience import LoopBoundResource
+
+            lock_holder = LoopBoundResource(_asyncio.Lock)
+            self._refresh_lock_holder = lock_holder
+        async with lock_holder.get():
+            if force and isinstance(self._provider, CachedInventoryProvider):
+                loaded = await self._provider.load(force_refresh=True)
+            else:
+                loaded = await self._provider.load()
+            raw_entries = validate_inventory_entries(loaded)
+
+            new_entries = self._build_entries_from_raw(
+                raw_entries,
+                host=self._provider_host,
+                group=self._provider_group,
+                base_dir=self._provider_base_dir,
+                include_local=self._provider_include_local,
+                default_to_local=self._provider_default_to_local,
+                resolve_secrets=not provider_resolves_secrets(self._provider),
+            )
+            self._entries = {entry.name: entry for entry in new_entries}
         return len(self._entries)
 
     @staticmethod
@@ -472,6 +482,13 @@ class MCPHostRegistry:
                 raise PermissionError(
                     f"Dynamic MCP URI contains forbidden controller-side options: {', '.join(bad_opts)}"
                 )
+            if cfg.host:
+                from ..security.url_validation import validate_dynamic_target_host
+
+                try:
+                    validate_dynamic_target_host(cfg.host)
+                except ConfigurationError as exc:
+                    raise PermissionError(f"Dynamic MCP URI target host blocked by SSRF guard: {exc}") from exc
             return MCPHostEntry(
                 name=cfg.host or cfg.transport,
                 uri=key,
@@ -567,6 +584,8 @@ class MCPHostRegistry:
                 base_dir=self._provider_base_dir,
                 _resolve_uri_secrets=True,
             )
+        if eff_dry_run:
+            conn._force_dry_run = True  # type: ignore[attr-defined]
         self._attach_security_hooks(conn)
         return conn
 

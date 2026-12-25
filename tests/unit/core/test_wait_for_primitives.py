@@ -241,3 +241,18 @@ async def test_wait_for_path_rejects_redos_regex(tmp_path: Path) -> None:
     with pytest.raises(ConfigurationError):
         await conn.wait_for_path(tmp_path / "x", content_regex="(a+)+$", timeout=0.5, interval=0.1)
 
+
+@pytest.mark.asyncio
+async def test_wait_for_port_validates_inputs_even_in_dry_run() -> None:
+    """Валидация параметров и target_host выполняется даже при dry_run=True."""
+    from uniconn.exceptions import ConfigurationError
+
+    conn = Connection.local(dry_run=True)
+    with pytest.raises(ConfigurationError, match="delay"):
+        await conn.wait_for_port(80, delay=float("inf"))
+    with pytest.raises(ConfigurationError, match="interval"):
+        await conn.wait_for_port(80, interval=True)
+    with pytest.raises(ConfigurationError, match="Invalid target host"):
+        await conn.wait_for_port(80, host="-h")
+
+

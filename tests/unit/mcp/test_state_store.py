@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
-import hmac
 import json
 import os
 import sqlite3
@@ -179,7 +177,9 @@ class TestSQLiteStateStoreSecurityAndWAL:
             await store.put("ns", "k", {"ok": True}, expected_version=0)
             assert db_path.is_file()
 
-            with sqlite3.connect(str(db_path)) as conn:
+            import contextlib
+
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
                 mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
                 assert str(mode).lower() == "wal"
 
@@ -549,7 +549,7 @@ class TestSignedOpaqueCheckpointTokens:
             await server_a.close()
 
     def test_checkpoint_token_security_tamper_expiry_tenant_and_zipbomb(self) -> None:
-        secret = "top-secret-key"
+        secret = "top-secret-key-at-least-32-bytes!!"
         store = FlowCheckpointStore(signing_secret=secret, ttl_seconds=60.0)
         rec = FlowCheckpointRecord(
             run_id="run_tok_1",
@@ -559,18 +559,19 @@ class TestSignedOpaqueCheckpointTokens:
             tenant_id="acme",
         )
         token = store.encode_token(rec)
+        assert token.startswith("ucp2.")
         decoded = store.decode_token(token, tenant_id="acme", strict_tenant=True)
         assert decoded.run_id == "run_tok_1"
         assert decoded.completed_by_host == {"web-01": ["preflight"]}
 
-        # 1. Подмена подписи отклоняется
+        # 1. Подмена ciphertext/tag отклоняется (AEAD)
         bad_sig_token = token[:-4] + ("AAAA" if not token.endswith("AAAA") else "BBBB")
-        with pytest.raises(ValueError, match="signature"):
+        with pytest.raises(ValueError, match=r"AEAD|tag"):
             store.decode_token(bad_sig_token)
 
         # 2. Другой секрет отклоняется
-        other_store = FlowCheckpointStore(signing_secret="different-secret")
-        with pytest.raises(ValueError, match="signature"):
+        other_store = FlowCheckpointStore(signing_secret="different-secret-at-least-32-bytes")
+        with pytest.raises(ValueError, match=r"AEAD|tag"):
             other_store.decode_token(token)
 
         # 3. Чужой тенант при strict_tenant=True -> PermissionError
@@ -582,16 +583,15 @@ class TestSignedOpaqueCheckpointTokens:
             store.decode_token(token, now=time.time() + 120.0)
 
         # 5. Zip-bomb (сжатый payload распаковывается в > 512 КБ) отклоняется
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         huge_raw = b"A" * (600 * 1024)
         compressed = zlib.compress(huge_raw, level=9)
-        body_b64 = base64.urlsafe_b64encode(compressed).rstrip(b"=").decode("ascii")
-        sig = hmac.new(
-            secret.encode("utf-8"),
-            f"{CHECKPOINT_TOKEN_PREFIX}{body_b64}".encode("ascii"),
-            hashlib.sha256,
-        ).digest()
-        sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
-        bomb_token = f"{CHECKPOINT_TOKEN_PREFIX}{body_b64}.{sig_b64}"
+        nonce = os.urandom(12)
+        ct = AESGCM(store._derive_aead_key()).encrypt(nonce, compressed, CHECKPOINT_TOKEN_PREFIX.encode("ascii"))
+        nonce_b64 = base64.urlsafe_b64encode(nonce).rstrip(b"=").decode("ascii")
+        ct_b64 = base64.urlsafe_b64encode(ct).rstrip(b"=").decode("ascii")
+        bomb_token = f"{CHECKPOINT_TOKEN_PREFIX}{nonce_b64}.{ct_b64}"
         with pytest.raises(ValueError, match="decompressed"):
             store.decode_token(bomb_token)
 
@@ -641,7 +641,7 @@ class TestStateStoreRegressionFixes:
     async def test_non_finite_ttl_rejected(self, tmp_path: Path) -> None:
         mem = InMemoryStateStore()
         sql = SQLiteStateStore(tmp_path / "ttl.db")
-        cp_store = FlowCheckpointStore(signing_secret="s")
+        cp_store = FlowCheckpointStore(signing_secret="s" * 32)
         rec = FlowCheckpointRecord(run_id="r1", flow_name="f", targets=["local"])
         try:
             for bad_ttl in (float("nan"), float("inf"), float("-inf")):
@@ -759,24 +759,25 @@ class TestStateStoreRegressionFixes:
 
     @pytest.mark.asyncio
     async def test_decode_token_rejects_non_ascii_and_bool_exp_and_cross_tenant_overwrite(self) -> None:
-        secret = "tok-sec"
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        secret = "tok-sec-at-least-32-bytes-long!!"
         cp_store = FlowCheckpointStore(signing_secret=secret)
 
         # 1. Non-ASCII символы в токене -> чистый ValueError
-        with pytest.raises(ValueError, match="non-ASCII"):
-            cp_store.decode_token("ucp1.тест.подпись")
+        with pytest.raises(ValueError, match=r"non-ASCII|Malformed"):
+            cp_store.decode_token("ucp2.тест.подпись")
 
-        # 2. Подделанный конверт с булевым exp=True (подписанный тем же ключом) отклоняется
-        bad_env = json.dumps({"v": 1, "exp": True, "rec": {"run_id": "r", "flow_name": "f"}}).encode("utf-8")
-        body = base64.urlsafe_b64encode(zlib.compress(bad_env)).rstrip(b"=").decode("ascii")
-        sig = hmac.new(
-            secret.encode("utf-8"),
-            f"{CHECKPOINT_TOKEN_PREFIX}{body}".encode("ascii"),
-            hashlib.sha256,
-        ).digest()
-        sig_b64 = base64.urlsafe_b64encode(sig).rstrip(b"=").decode("ascii")
+        # 2. Подделанный конверт с булевым exp=True (зашифрованный тем же ключом) отклоняется
+        bad_env = json.dumps({"v": 2, "exp": True, "rec": {"run_id": "r", "flow_name": "f"}}).encode("utf-8")
+        nonce = os.urandom(12)
+        ct = AESGCM(cp_store._derive_aead_key()).encrypt(
+            nonce, zlib.compress(bad_env), CHECKPOINT_TOKEN_PREFIX.encode("ascii")
+        )
+        n_b64 = base64.urlsafe_b64encode(nonce).rstrip(b"=").decode("ascii")
+        c_b64 = base64.urlsafe_b64encode(ct).rstrip(b"=").decode("ascii")
         with pytest.raises(ValueError, match="expired"):
-            cp_store.decode_token(f"{CHECKPOINT_TOKEN_PREFIX}{body}.{sig_b64}")
+            cp_store.decode_token(f"{CHECKPOINT_TOKEN_PREFIX}{n_b64}.{c_b64}")
 
         # 3. Запрет перезаписи чужого run_id другим тенантом
         @task(name="ok_step")
@@ -831,4 +832,50 @@ class TestStateStoreRegressionFixes:
         assert "secret_jwt_token_123" not in dumped
         assert "prior_secret_token_999" not in dumped
         assert "***" in dumped
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_ucp2_aead_secret_len_and_inmemory_caps(self) -> None:
+        """ucp2 tokens are encrypted (not plaintext), short secrets rejected, and stores/tracer are bounded."""
+        from uniconn.exceptions import ConfigurationError
+        from uniconn.security.models import HITLPolicy
+        from uniconn.telemetry import InMemoryTracer
+
+        assert HITLPolicy().allow_operator_override is False
+
+        with pytest.raises(ConfigurationError, match="32 bytes"):
+            FlowCheckpointStore(signing_secret="too-short")
+
+        cp_store = FlowCheckpointStore(signing_secret="x" * 32)
+        rec = FlowCheckpointRecord(
+            run_id="run_enc_1",
+            flow_name="deploy",
+            targets=["web-01"],
+            vars={"db_note": "UNIQUE_PLAIN_MARKER_987"},
+            tenant_id="acme",
+        )
+        token = cp_store.encode_token(rec)
+        assert token.startswith("ucp2.")
+        assert "UNIQUE_PLAIN_MARKER_987" not in token
+        decoded = cp_store.decode_token(token, tenant_id="acme", strict_tenant=True)
+        assert decoded.vars["db_note"] == "UNIQUE_PLAIN_MARKER_987"
+
+        bounded_store = InMemoryStateStore(max_entries=3)
+        for i in range(5):
+            await bounded_store.put("ns", f"k{i}", {"i": i})
+        assert len(bounded_store._entries) == 3
+
+        tracer = InMemoryTracer(max_spans=2)
+        for i in range(4):
+            with tracer.start_as_current_span(f"s{i}"):
+                pass
+        assert len(tracer.spans) == 2
+        assert [s.name for s in tracer.spans] == ["s2", "s3"]
+
+        from uniconn.mcp._server_gates import _sanitize_json_value
+
+        spoofed = _sanitize_json_value({"checkpoint_token": "ucp2.password=LEAKED_VAL"})
+        assert spoofed["checkpoint_token"] == "***REDACTED***"
+        kept = _sanitize_json_value({"checkpoint_token": token})
+        assert kept["checkpoint_token"] == token
+
 

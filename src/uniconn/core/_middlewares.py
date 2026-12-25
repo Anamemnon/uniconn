@@ -27,7 +27,7 @@ from tenacity import (
 
 from .._logging import SecretMaskingFilter, log_context, log_event
 from .._utils import parse_bool
-from ..config.models import collect_config_secrets
+from ..config.models import collect_config_secrets, scrub_known_secrets
 from ..exceptions import AuthenticationError, ConnectionError, ExecutionError, TimeoutError, UniconnError
 from ..result import DiagnosticSummary, Result
 from .auto_diagnostics import (
@@ -255,7 +255,7 @@ class HITLApprovalMiddleware:
             call_next,
             manager=self.manager,
             host=host,
-            cwd=self._conn.current_cwd,
+            cwd=request.transport_kwargs.get("cwd") or self._conn.current_cwd,
             requires_approval=assessment.requires_approval,
             risk_tier=assessment.risk_tier,
             risk_reasons=assessment.reasons,
@@ -332,7 +332,7 @@ async def enforce_pipeline_hitl(
                 await manager.verify_and_consume(
                     req.approval_id,
                     target_host=host,
-                    tool_name="conn.run",
+                    tool_name=tool_name,
                     command=request.command,
                     sudo=request.sudo,
                     cwd=cwd,
@@ -438,10 +438,11 @@ class SudoMiddleware:
         """Определить по ``stderr``, нужен ли фоллбэк на ``sudo -S``, и обновить кэш."""
         err_lower = (stderr or "").lower()
         cache = _get_sudo_nopasswd_cache(self._conn)
-        if "sudo:" in err_lower and any(hint in err_lower for hint in _SUDO_PWD_REQUIRED_HINTS):
+        has_sudo_prefix = any(line.lstrip().startswith("sudo:") for line in err_lower.splitlines())
+        if has_sudo_prefix and any(hint in err_lower for hint in _SUDO_PWD_REQUIRED_HINTS):
             cache[sudo_user] = False
             return True
-        if "sudo:" not in err_lower:
+        if not has_sudo_prefix:
             cache[sudo_user] = True
         return False
 
@@ -673,6 +674,9 @@ class ObservabilityMiddleware:
                             exc.args = ("***REDACTED***",)
                         if hasattr(exc, "command") and getattr(exc, "command", None):
                             exc.command = "***REDACTED***"  # type: ignore[attr-defined]
+                        exc.__cause__ = None
+                        exc.__context__ = None
+                        exc.__suppress_context__ = True
                 log_event(
                     self._conn.logger,
                     logging.DEBUG,
@@ -754,22 +758,8 @@ class AutoDiagnosticMiddleware:
         if not secrets:
             return summary
 
-        import re as _re
-
         def _scrub(text: str) -> str:
-            res = text
-            for secret in secrets:
-                if not secret or secret not in res:
-                    continue
-                if len(secret) >= 4:
-                    res = res.replace(secret, "***REDACTED***")
-                else:
-                    res = _re.sub(
-                        rf"(?<=[=:\s'\"]){_re.escape(secret)}(?=$|[\s'\"&;])",
-                        "***REDACTED***",
-                        res,
-                    )
-            return res
+            return scrub_known_secrets(text, secrets)
 
         return dataclasses.replace(
             summary,

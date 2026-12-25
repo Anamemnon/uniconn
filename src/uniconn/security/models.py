@@ -336,14 +336,16 @@ class PolicyGuardrailConfig(BaseModel):
         return out
 
     def to_summary_dict(self) -> dict[str, Any]:
-        """Вернуть публичную сводку настроек Policy-as-Code Guardrails."""
+        """Вернуть публичную сводку настроек Policy-as-Code Guardrails без раскрытия секретов и путей."""
+        from .._logging import mask_uri_secrets
+
         return {
             "enabled": self.enabled,
             "engine": self.engine,
             "preset": self.preset,
-            "rules_path": self.rules_path,
-            "policy_file": self.policy_file,
-            "opa_url": self.opa_url,
+            "rules_path_configured": bool(self.rules_path),
+            "policy_file_configured": bool(self.policy_file),
+            "opa_url": mask_uri_secrets(self.opa_url) if self.opa_url else None,
             "fail_closed": self.fail_closed,
             "allow_safe_on_opa_failure": self.allow_safe_on_opa_failure,
             "cache_ttl_seconds": self.cache_ttl_seconds,
@@ -603,7 +605,7 @@ class HITLPolicy(BaseModel):
     webhook_url: str | None = None
     webhook_secret: str | None = None
     audit_log_path: str | None = None
-    allow_operator_override: bool = True
+    allow_operator_override: bool = False
 
     def is_production_groups(self, groups: Sequence[str]) -> bool:
         """Определить, относится ли хост со списком групп к production-контуру."""
@@ -620,7 +622,7 @@ class HITLPolicy(BaseModel):
         return tier in active_tiers
 
     def to_summary_dict(self) -> dict[str, Any]:
-        """Вернуть публичную сводку политики HITL без раскрытия секретов."""
+        """Вернуть публичную сводку политики HITL без раскрытия секретов и внутренних путей."""
         return {
             "enabled": self.enabled,
             "require_approval_for": [t.value for t in self.require_approval_for],
@@ -630,7 +632,7 @@ class HITLPolicy(BaseModel):
             "wait_for_approval": self.wait_for_approval,
             "wait_timeout_seconds": self.wait_timeout_seconds,
             "channels": list(self.channels),
-            "store_path": self.store_path,
+            "store_configured": bool(self.store_path),
             "webhook_configured": bool(self.webhook_url),
             "allow_operator_override": self.allow_operator_override,
         }

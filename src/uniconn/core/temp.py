@@ -41,7 +41,7 @@ async def create_temp_dir(
 
     is_win = is_windows_connection(conn)
     base_dir = dir or ("C:\\Windows\\Temp" if is_win else "/tmp")
-    effective_dry_run = conn.dry_run if dry_run is None else dry_run
+    effective_dry_run = conn._effective_dry_run(dry_run)
     if effective_dry_run:
         sep = "\\" if is_win else "/"
         trimmed = base_dir.rstrip("\\" if is_win else "/")
@@ -82,7 +82,7 @@ async def remove_temp_dir(conn: Connection, path: str, *, dry_run: bool | None =
     """Удалить временную директорию на хосте."""
     from ..services.provisioning.windows import is_windows_connection, ps_quote
 
-    effective_dry_run = conn.dry_run if dry_run is None else dry_run
+    effective_dry_run = conn._effective_dry_run(dry_run)
     if effective_dry_run or not path:
         return
     if conn.transport_name == "local":

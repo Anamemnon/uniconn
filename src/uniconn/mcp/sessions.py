@@ -75,6 +75,7 @@ class MCPSession:
             self.tenant_id != identity.tenant_id
             or self.agent_id != identity.agent_id
             or self.role != identity.role
+            or self.auth_method != identity.auth_method
         ):
             return False
         if self.cert_thumbprint_sha256 is not None:
@@ -96,13 +97,21 @@ class MCPSessionManager:
         self,
         *,
         ttl_seconds: float = 1800.0,
+        max_session_lifetime_seconds: float = 86_400.0,
         max_sessions_per_tenant: int = 100,
         max_total_sessions: int = 10_000,
+        max_sse_per_session: int = 16,
+        max_sse_per_tenant: int = 64,
+        max_sse_total: int = 1024,
     ) -> None:
         """Инициализировать менеджер сессий с idle-TTL, квотой на тенант и глобальным лимитом."""
         self.ttl_seconds = max(1.0, float(ttl_seconds))
+        self.max_session_lifetime_seconds = max(1.0, float(max_session_lifetime_seconds))
         self.max_sessions_per_tenant = max(1, int(max_sessions_per_tenant))
         self.max_total_sessions = max(1, int(max_total_sessions))
+        self.max_sse_per_session = max(1, int(max_sse_per_session))
+        self.max_sse_per_tenant = max(1, int(max_sse_per_tenant))
+        self.max_sse_total = max(1, int(max_sse_total))
         self._sessions: dict[str, MCPSession] = {}
         self._seq: int = 0
         self._idle_heap: list[tuple[float, int, str]] = []
@@ -113,6 +122,12 @@ class MCPSessionManager:
         if sess is not None:
             self._close_queues(sess)
         return sess
+
+    def _idle_deadline(self, sess: MCPSession) -> float:
+        return min(
+            sess.last_seen + self.ttl_seconds,
+            sess.created_at + self.max_session_lifetime_seconds,
+        )
 
     def _schedule_deadlines(
         self,
@@ -125,7 +140,7 @@ class MCPSessionManager:
             self._seq += 1
             heapq.heappush(
                 self._idle_heap,
-                (sess.last_seen + self.ttl_seconds, self._seq, sess.session_id),
+                (self._idle_deadline(sess), self._seq, sess.session_id),
             )
         if schedule_jwt and sess.token_expires_at is not None:
             self._seq += 1
@@ -143,7 +158,7 @@ class MCPSessionManager:
         threshold = 2 * max(32, len(self._sessions))
         if len(self._idle_heap) > threshold:
             idle_entries = [
-                (sess.last_seen + self.ttl_seconds, idx, sid)
+                (self._idle_deadline(sess), idx, sid)
                 for idx, (sid, sess) in enumerate(self._sessions.items(), start=self._seq + 1)
             ]
             self._idle_heap = self._rebuild_heap(idle_entries)
@@ -156,7 +171,9 @@ class MCPSessionManager:
             self._jwt_heap = self._rebuild_heap(jwt_entries)
 
     def _is_idle_expired(self, sess: MCPSession, ref_mono: float) -> bool:
-        return (sess.last_seen + self.ttl_seconds) <= ref_mono
+        return (sess.last_seen + self.ttl_seconds) <= ref_mono or (
+            sess.created_at + self.max_session_lifetime_seconds
+        ) <= ref_mono
 
     def _is_session_expired(
         self,
@@ -290,7 +307,17 @@ class MCPSessionManager:
         *,
         max_queue_size: int = 256,
     ) -> asyncio.Queue[tuple[str, str, str] | None]:
-        """Подписать клиентский ``GET /mcp`` поток на SSE-уведомления сессии."""
+        """Подписать клиентский ``GET /mcp`` поток на SSE-уведомления сессии с проверкой квот."""
+        if len(session.sse_queues) >= self.max_sse_per_session:
+            raise MCPSessionLimitError(f"SSE stream limit ({self.max_sse_per_session}) reached for session")
+        tenant_sse = sum(
+            len(s.sse_queues) for s in self._sessions.values() if s.tenant_id == session.tenant_id
+        )
+        if tenant_sse >= self.max_sse_per_tenant:
+            raise MCPSessionLimitError(f"SSE stream limit ({self.max_sse_per_tenant}) reached for tenant")
+        total_sse = sum(len(s.sse_queues) for s in self._sessions.values())
+        if total_sse >= self.max_sse_total:
+            raise MCPSessionLimitError(f"Global SSE stream limit ({self.max_sse_total}) reached")
         queue: asyncio.Queue[tuple[str, str, str] | None] = asyncio.Queue(maxsize=max_queue_size)
         session.sse_queues.append(queue)
         return queue
@@ -336,7 +363,13 @@ class MCPSessionManager:
             return len(self._sessions)
         return sum(1 for sess in self._sessions.values() if sess.tenant_id == tenant_id)
 
-    def touch_session(self, session_id: str, *, now_epoch: float | None = None) -> bool:
+    def touch_session(
+        self,
+        session_id: str,
+        *,
+        now_epoch: float | None = None,
+        update_idle: bool = True,
+    ) -> bool:
         """Продлить ``last_seen`` активной сессии, если она ещё жива и JWT не истёк."""
         sess = self._sessions.get(session_id)
         if sess is None:
@@ -345,8 +378,9 @@ class MCPSessionManager:
         if self._is_session_expired(sess, now_mono=now_mono, now_epoch=now_epoch):
             self._evict_session(session_id)
             return False
-        sess.last_seen = now_mono
-        self._schedule_deadlines(sess, schedule_jwt=False)
+        if update_idle:
+            sess.last_seen = now_mono
+            self._schedule_deadlines(sess, schedule_jwt=False)
         return True
 
     @staticmethod
