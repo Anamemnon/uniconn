@@ -173,38 +173,43 @@ def mask_uri_secrets(uri: str) -> str:
 
         scheme_prefix = uri[: scheme_sep + 3]
         rest = uri[scheme_sep + 3 :]
-        if "@" in rest:
-            # Scan '@' across full userinfo+authority so '/', '?', '#' inside a password never evade masking
-            at_idx = rest.rfind("@")
-            before_at = rest[:at_idx]
-            after_at = rest[at_idx + 1 :]
-            tail_idx = len(after_at)
-            for sep in ("/", "?", "#"):
-                pos = after_at.find(sep)
-                if pos != -1 and pos < tail_idx:
-                    tail_idx = pos
-            hostinfo = after_at[:tail_idx]
-            tail = after_at[tail_idx:]
+        auth_end = len(rest)
+        for sep in ("/", "?", "#"):
+            pos = rest.find(sep)
+            if pos != -1 and pos < auth_end:
+                auth_end = pos
+        raw_authority = rest[:auth_end]
+        tail = rest[auth_end:]
+        if "@" in raw_authority:
+            at_idx = raw_authority.rfind("@")
+            before_at = raw_authority[:at_idx]
+            hostinfo = raw_authority[at_idx + 1 :]
             if hostinfo and not any(ch.isspace() for ch in hostinfo):
                 masked_head = f"{_mask_userinfo(before_at)}@{hostinfo}"
                 return f"{scheme_prefix}{masked_head}{_mask_uri_tail(tail)}"
 
-        path_idx = len(rest)
-        for sep in ("/", "?"):
-            pos = rest.find(sep)
-            if pos != -1 and pos < path_idx:
-                path_idx = pos
+        # Handle raw '/', '?', '#' or '://' inside user:password before '@host',
+        # without misclassifying path '/@user' or query '?email=a@b' on host:port URIs.
+        from ._utils import has_non_port_colon
 
-        raw_head = rest[:path_idx]
-        tail = rest[path_idx:]
-        if "#" in raw_head:
-            host_only, frag = raw_head.split("#", 1)
-            masked_head = host_only
-            tail = f"#{frag}{tail}"
-        else:
-            masked_head = raw_head
+        if has_non_port_colon(raw_authority):
+            rest_before_eq = rest.split("=", 1)[0]
+            at_idx = rest_before_eq.rfind("@")
+            if at_idx != -1:
+                before_at = rest[:at_idx]
+                after_at = rest[at_idx + 1 :]
+                tail_idx = len(after_at)
+                for sep in ("/", "?", "#"):
+                    pos = after_at.find(sep)
+                    if pos != -1 and pos < tail_idx:
+                        tail_idx = pos
+                hostinfo = after_at[:tail_idx]
+                after_tail = after_at[tail_idx:]
+                if hostinfo and not any(ch.isspace() for ch in hostinfo):
+                    masked_head = f"{_mask_userinfo(before_at)}@{hostinfo}"
+                    return f"{scheme_prefix}{masked_head}{_mask_uri_tail(after_tail)}"
 
-        return f"{scheme_prefix}{masked_head}{_mask_uri_tail(tail)}"
+        return f"{scheme_prefix}{raw_authority}{_mask_uri_tail(tail)}"
     except (ValueError, TypeError, AttributeError):
         return SecretMaskingFilter._mask_string(uri)
 
@@ -254,7 +259,7 @@ class SecretMaskingFilter(logging.Filter):
         ("pass_short", rf'(?:(?<=_)|(?<=-)|\b)pass{_KV_SEP}{_KV_VAL}', "pass=***"),
         ("secret", rf'["\']?secret{_KV_SEP}{_KV_VAL}', "secret=***"),
         ("token", rf'["\']?token{_KV_SEP}{_KV_VAL}', "token=***"),
-        ("uri", r"://[^:\s/@]+:[^\s@]+@", "://***:***@"),
+        ("uri", r"://[^:\s/?#]+:[^\s/?#]+@", "://***:***@"),
     )
 
     PATTERNS: list[tuple[re.Pattern[str], str]] = [

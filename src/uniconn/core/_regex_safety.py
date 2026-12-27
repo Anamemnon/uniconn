@@ -84,7 +84,9 @@ def _split_top_level_alternatives(group_body: str) -> list[str]:
     return alts
 
 
-_INLINE_FLAG_PREFIX_RE = re.compile(r"^\?(?:(?P<pos>[aiLmsux]+)(?:-(?P<neg>[imsx]+))?):|^\?(?::|P<[^>]+>)")
+_INLINE_FLAG_PREFIX_RE = re.compile(
+    r"^\?(?:(?P<pos>[aiLmsux]+)(?:-(?P<neg>[imsx]+))?|-(?P<neg_only>[imsx]+)):|^\?(?::|P<[^>]+>)"
+)
 _INLINE_FLAG_MAP: dict[str, int] = {
     "a": re.ASCII,
     "i": re.IGNORECASE,
@@ -113,7 +115,7 @@ def _extract_group_flags(group_body: str, base_flags: int) -> tuple[str, int]:
         return group_body, base_flags
     eff_flags = base_flags
     pos = match.group("pos")
-    neg = match.group("neg")
+    neg = match.group("neg") or match.group("neg_only")
     if pos:
         for ch in pos:
             eff_flags |= _INLINE_FLAG_MAP[ch]
@@ -147,11 +149,58 @@ def _has_overlapping_char_classes(alts: list[str], *, flags: int = 0) -> bool:
     return False
 
 
+def _unwrap_single_group(expr: str) -> str | None:
+    """Если ``expr`` целиком обёрнут в одну пару скобок ``(...)``, вернуть её содержимое."""
+    if len(expr) < 2 or expr[0] != "(" or expr[-1] != ")":
+        return None
+    depth = 0
+    in_cc = False
+    cc_first = False
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_cc:
+            if ch == "]" and not cc_first:
+                in_cc = False
+            cc_first = False
+            i += 1
+            continue
+        if ch == "[":
+            in_cc = True
+            cc_first = True
+            if i + 1 < n and expr[i + 1] == "^":
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and i < n - 1:
+                return None
+        i += 1
+    return expr[1:-1] if depth == 0 else None
+
+
 def _has_overlapping_alternatives(group_body: str, *, flags: int = 0) -> bool:
     """Проверить наличие дублирующихся или явно пересекающихся альтернатив в повторяемой группе."""
-    # Убрать префикс non-capturing/named/inline-flag группы вроде ?:, ?P<name>, ?i: с сохранением флагов
-    cleaned, eff_flags = _extract_group_flags(group_body, flags)
-    alts = _split_top_level_alternatives(cleaned)
+    # Убрать префикс non-capturing/named/inline-flag группы вроде ?:, ?P<name>, ?i:, ?-i: и обёрточные ()
+    cleaned = group_body
+    eff_flags = flags
+    while True:
+        cleaned, eff_flags = _extract_group_flags(cleaned, eff_flags)
+        alts = _split_top_level_alternatives(cleaned)
+        if len(alts) == 1:
+            inner = _unwrap_single_group(cleaned)
+            if inner is not None:
+                cleaned = inner
+                continue
+        break
     if len(alts) < 2:
         return False
     ignore_case = bool(eff_flags & re.IGNORECASE)

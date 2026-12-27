@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import sys
 from pathlib import Path
 from typing import Annotated, Any
@@ -355,7 +356,7 @@ async def _exec_template(
                 f"on {len(rendered_map)} host(s)"
             )
     except Exception as e:
-        renderer.print_error_and_exit(e, title="Template Error")
+        renderer.print_error_and_exit(e, title="Template Error", output_format=output_format)
 
 
 async def _exec_checksum(
@@ -402,7 +403,7 @@ async def _exec_checksum(
             table.add_row(host_key, alg_val, digest)
         console.print(table)
     except Exception as e:
-        renderer.print_error_and_exit(e, title="Checksum Error")
+        renderer.print_error_and_exit(e, title="Checksum Error", output_format=output_format)
 
 
 def register_file_commands(app: Any, console: Any, renderer: CLIOutputRenderer) -> None:
@@ -823,6 +824,28 @@ def register_file_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
             k, v = item.split("=", 1)
             ctx[k.strip()] = v
 
+        if engine not in ("auto", "string", "jinja2"):
+            renderer.print_error_and_exit(
+                ValueError(f"Invalid --engine {engine!r}; expected one of: auto, string, jinja2"),
+                title="Invalid Option",
+                output_format=output_format,
+            )
+            return
+        clean_mode = mode.strip()
+        try:
+            if not re.fullmatch(r"(?:0[oO])?[0-7]+", clean_mode):
+                raise ValueError("must be an unsigned octal mode")
+            mode_int = int(clean_mode, 8)
+            if not (0 <= mode_int <= 0o7777):
+                raise ValueError("must be in range 0000..7777")
+        except ValueError:
+            renderer.print_error_and_exit(
+                ValueError(f"Invalid octal --mode {mode!r} (expected e.g. '0644')"),
+                title="Invalid Option",
+                output_format=output_format,
+            )
+            return
+
         asyncio.run(
             _exec_template(
                 cli_pkg,
@@ -832,8 +855,8 @@ def register_file_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
                 remote_path=remote_path,
                 host_uris=host_uris,
                 ctx=ctx,
-                eng_val=engine if engine in ("auto", "string", "jinja2") else "auto",
-                mode_int=int(mode, 8),
+                eng_val=engine,
+                mode_int=mode_int,
                 atomic=atomic,
                 inventory=inventory,
                 group=group,
@@ -885,6 +908,14 @@ def register_file_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
         if not host_uris and not inventory:
             host_uris = ["local://"]
 
+        if algorithm not in ("sha256", "sha1", "md5"):
+            renderer.print_error_and_exit(
+                ValueError(f"Invalid --algorithm {algorithm!r}; expected one of: sha256, sha1, md5"),
+                title="Invalid Option",
+                output_format=output_format,
+            )
+            return
+
         asyncio.run(
             _exec_checksum(
                 cli_pkg,
@@ -892,7 +923,7 @@ def register_file_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
                 renderer,
                 remote_path=remote_path,
                 host_uris=host_uris,
-                alg_val=algorithm if algorithm in ("sha256", "sha1", "md5") else "sha256",
+                alg_val=algorithm,
                 sudo=sudo,
                 inventory=inventory,
                 group=group,

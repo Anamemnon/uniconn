@@ -257,15 +257,15 @@ class RemotePath(os.PathLike[str]):
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, RemotePath):
-            return self._pure == other._pure and self._conn is other._conn
+            return self._pure == other._pure
         if isinstance(other, SyncRemotePath):
-            return self._pure == other._async_path._pure and self._conn is other._async_path._conn
+            return self._pure == other._async_path._pure
         if isinstance(other, PurePath):
-            return self._pure.as_posix() == other.as_posix()
+            return self._pure == other
         return NotImplemented
 
     def __hash__(self) -> int:
-        return hash((id(self._conn), self._pure))
+        return hash(self._pure)
 
     def __lt__(self, other: RemotePath | PurePath | str) -> bool:
         other_str = os.fspath(other) if isinstance(other, os.PathLike) else str(other)

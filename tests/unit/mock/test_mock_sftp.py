@@ -147,23 +147,124 @@ async def test_mock_sftp_file_ranges_without_fileno_on_windows() -> None:
     """Проверка получения диапазонов SFTP для MockSFTPFile без атрибута fileno (Windows / pywin32)."""
     import asyncssh.sftp as asyncssh_sftp
 
-    from uniconn.mock.sftp_server import MockSFTPFile
+    from uniconn.mock.sftp_server import MockSFTPFile, mock_sftp_request_ranges_patch
 
     mock_file = MockSFTPFile("/etc/nginx/nginx.conf", b"worker_processes auto;\n")
     assert not hasattr(mock_file, "fileno")
 
-    ranges = [
-        item
-        async for item in asyncssh_sftp._request_ranges(  # type: ignore[arg-type]
-            mock_file, 0, len(mock_file.content)
-        )
-    ]
-    assert ranges == [(0, len(mock_file.content))]
+    with mock_sftp_request_ranges_patch():
+        ranges = [
+            item
+            async for item in asyncssh_sftp._request_ranges(  # type: ignore[arg-type]
+                mock_file, 0, len(mock_file.content)
+            )
+        ]
+        assert ranges == [(0, len(mock_file.content))]
 
-    empty_ranges = [
-        item
-        async for item in asyncssh_sftp._request_ranges(  # type: ignore[arg-type]
-            mock_file, len(mock_file.content), 100
-        )
-    ]
-    assert empty_ranges == []
+        empty_ranges = [
+            item
+            async for item in asyncssh_sftp._request_ranges(  # type: ignore[arg-type]
+                mock_file, len(mock_file.content), 100
+            )
+        ]
+        assert empty_ranges == []
+
+
+def test_mock_servers_and_sftp_patch_lifecycle() -> None:
+    """Проверяет восстановление _request_ranges, SyncMockRestconfServer, Bearer auth, XML escape и max_history."""
+    import asyncssh.sftp as _asyncssh_sftp
+
+    from uniconn.config.models import ConnectionConfig
+    from uniconn.mock.config import CassetteInteractionMatcher, MockServerConfig
+    from uniconn.mock.netconf_server import MockNetconfServer
+    from uniconn.mock.restconf_server import MockRestconfServer
+    from uniconn.mock.sftp_server import mock_sftp_request_ranges_patch
+    from uniconn.transports.replay.models import Cassette
+
+    orig_fn = _asyncssh_sftp._request_ranges
+    with mock_sftp_request_ranges_patch():
+        assert _asyncssh_sftp._request_ranges is not orig_fn
+        with mock_sftp_request_ranges_patch():
+            assert _asyncssh_sftp._request_ranges is not orig_fn
+        assert _asyncssh_sftp._request_ranges is not orig_fn
+    assert _asyncssh_sftp._request_ranges is orig_fn
+
+    rc = MockRestconfServer(username="admin", password="pw", token="tok123", allow_any_auth=False)
+    assert rc._check_auth({"authorization": "Bearer tok123"}) is True
+    assert rc._check_auth({"authorization": "Bearer pw"}) is False
+    sync_rc = rc.to_sync()
+    status, _mime, _body = sync_rc.handle_request("GET", "/.well-known/host-meta")
+    assert status == 200
+
+    err_xml = MockNetconfServer._error_reply(
+        '1"x\'y', "invalid-value", "<script>&boom</script>", lock_session_id="2<b>"
+    )
+    assert "<script>" not in err_xml
+    assert "&lt;script&gt;" in err_xml
+    assert "&quot;" in err_xml
+    assert "2&lt;b&gt;" in err_xml
+
+    matcher = CassetteInteractionMatcher(
+        MockServerConfig(cassette=Cassette(transport="ssh", host="h"), max_history=3),
+        Cassette(transport="ssh", host="h"),
+    )
+    for i in range(5):
+        matcher.record_event("exec", f"cmd-{i}", matched=True, exit_code=0)
+    assert [ev.command for ev in matcher.history] == ["cmd-2", "cmd-3", "cmd-4"]
+
+    cfg_v6 = ConnectionConfig(transport="ssh", host="::1", port=22, username="root")
+    assert cfg_v6.uri_safe == "ssh://root@[::1]:22"
+    cfg_colon = ConnectionConfig(transport="ssh", host="host:8080", port=22)
+    assert cfg_colon.uri_safe == "ssh://host:8080:22"
+    assert rc._check_auth({"authorization": "Bearer \u00e9"}) is False
+
+
+def test_remote_path_equality_and_hash_are_transitive() -> None:
+    """RemotePath.__eq__/__hash__ транзитивны и согласованы с PurePath того же типа."""
+    from pathlib import PurePosixPath
+
+    from uniconn import Connection
+
+    c1 = Connection.local()
+    c2 = Connection.local()
+    rp1 = c1.path("/etc/hosts")
+    rp2 = c2.path("/etc/hosts")
+    pp = PurePosixPath("/etc/hosts")
+    assert rp1 == pp
+    assert pp == rp2
+    assert rp1 == rp2
+    assert hash(rp1) == hash(pp) == hash(rp2)
+    assert len({rp1, pp, rp2}) == 1
+
+
+@pytest.mark.asyncio
+async def test_mock_ssh_binary_roundtrip_and_telnet_single_event() -> None:
+    """MockSSHServer передаёт сырые bytes (stdout_base64) без U+FFFD, а MockTelnetServer пишет 1 событие."""
+    import base64
+
+    from uniconn import Connection
+    from uniconn.mock.config import CassetteInteractionMatcher, MockServerConfig
+    from uniconn.mock.facade import MockSSHServer
+    from uniconn.transports.replay.models import Cassette, RecordedExecInteraction
+
+    raw_bytes = b"\x80\xff\x00\xfe"
+    cass = Cassette(
+        transport="ssh",
+        host="mock",
+        interactions=[
+            RecordedExecInteraction(
+                command="cat bin",
+                stdout="",
+                stdout_base64=base64.b64encode(raw_bytes).decode("ascii"),
+                exit_code=0,
+            )
+        ],
+    )
+    async with MockSSHServer(cass) as srv, Connection.from_uri(f"{srv.uri}?known_hosts=none") as conn:
+        got = await conn.run_bytes("cat bin")
+    assert got == raw_bytes
+
+    matcher = CassetteInteractionMatcher(MockServerConfig(cassette=cass), cass)
+    out, code, matched = matcher.resolve_shell_input("cat bin", None, set(), record=False)
+    assert matched is True and code == 0 and out is not None
+    assert matcher.history == []

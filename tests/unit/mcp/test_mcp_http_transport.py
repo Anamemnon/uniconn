@@ -558,7 +558,6 @@ async def test_loopback_rejects_testserver_and_test_hosts_by_default() -> None:
 async def test_sse_stream_closes_when_jwt_expires_and_updates_on_refresh() -> None:
     """SSE-поток закрывается при истечении token_expires_at, а новый JWT в POST продлевает его."""
     priv, pub_pem = _generate_rsa_pair()
-    short_tok = _sign_token(priv, exp_delta_seconds=1)
     reg = MCPHostRegistry.from_dict(
         {"hosts": {"acme-web-01": {"transport": "local", "tenant": "acme"}}}
     )
@@ -587,6 +586,8 @@ async def test_sse_stream_closes_when_jwt_expires_and_updates_on_refresh() -> No
         transport=httpx.ASGITransport(app=app),
         base_url="http://testserver",
     ) as client:
+        # Sign right before the request with >=2s headroom so loaded CI runners don't hit 401 before initialize
+        short_tok = _sign_token(priv, exp_delta_seconds=3)
         init_resp = await client.post(
             "/mcp",
             headers={"Authorization": f"Bearer {short_tok}"},

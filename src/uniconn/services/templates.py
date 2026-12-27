@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import string
 from collections.abc import Mapping
 from pathlib import Path
@@ -25,7 +26,12 @@ class TemplateEngine:
         ctx = dict(context or {})
         chosen_engine = engine
         if chosen_engine == "auto":
-            has_jinja = is_jinja_ext or "{{" in raw_template or "{%" in raw_template
+            has_jinja = (
+                is_jinja_ext
+                or "{{" in raw_template
+                or "{%" in raw_template
+                or bool(re.search(r"(?<!\$)\{#.*?#\}", raw_template, re.DOTALL))
+            )
             chosen_engine = "jinja2" if has_jinja else "string"
 
         if chosen_engine == "jinja2":
@@ -37,6 +43,7 @@ class TemplateEngine:
                     "Jinja2 template engine required, but 'jinja2' is not installed. "
                     "Install it via 'pip install uniconn[templates]' or use engine='string'."
                 ) from exc
+            # autoescape=False is intentional: templates render infrastructure configs, not HTML.
             env = SandboxedEnvironment(
                 autoescape=False,
                 keep_trailing_newline=True,

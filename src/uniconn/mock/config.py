@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import posixpath
 import stat as stat_module
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -47,7 +50,40 @@ class MockRequestEvent:
         }
 
 
-@dataclass
+_DEFAULT_MAX_HISTORY = 10_000
+
+
+def append_capped(history: list[Any], item: Any, max_len: int = _DEFAULT_MAX_HISTORY) -> None:
+    """Добавить запись в журнал с ограничением размера (``max_len < 0`` отключает лимит)."""
+    if max_len < 0:
+        history.append(item)
+        return
+    if max_len == 0:
+        history.clear()
+        return
+    history.append(item)
+    if len(history) > max_len:
+        del history[: len(history) - max_len]
+
+
+async def close_active_writers(writers: set[Any] | list[Any], *, timeout: float = 2.0) -> None:
+    """Закрыть активные клиентские ``StreamWriter``/соединения параллельно с таймаутом на ``wait_closed()``."""
+    snapshot = list(writers)
+    if isinstance(writers, set):
+        writers.clear()
+    for writer in snapshot:
+        with contextlib.suppress(Exception):
+            writer.close()
+    waiters = [
+        asyncio.wait_for(writer.wait_closed(), timeout=timeout)
+        for writer in snapshot
+        if hasattr(writer, "wait_closed")
+    ]
+    if waiters:
+        await asyncio.gather(*waiters, return_exceptions=True)
+
+
+@dataclass(slots=True)
 class MockServerConfig:
     """Конфигурация сокетного Mock SSH / Telnet сервера."""
 
@@ -67,8 +103,9 @@ class MockServerConfig:
     allow_repeats: bool = True
     default_exit_code: int = 127
 
-    # Колбэк наблюдения за входящими запросами (для CLI и тестов)
+    # Колбэк наблюдения за входящими запросами и лимит журнала (для CLI и тестов; < 0 отключает лимит)
     on_request: Callable[[MockRequestEvent], Any] | None = None
+    max_history: int = _DEFAULT_MAX_HISTORY
 
     def load_cassette(self) -> Cassette:
         """Загрузить или вернуть объект ``Cassette``."""
@@ -85,6 +122,7 @@ class CassetteInteractionMatcher:
         self.config = config
         self.cassette = cassette
         self.history: list[MockRequestEvent] = []
+        self._history_lock = threading.Lock()
         self._consumed_exec: set[int] = set()
         self._consumed_fs: set[int] = set()
         self._consumed_shell: set[int] = set()
@@ -129,7 +167,8 @@ class CassetteInteractionMatcher:
             exit_code=exit_code,
             details=details,
         )
-        self.history.append(event)
+        with self._history_lock:
+            append_capped(self.history, event, self.config.max_history)
         if self.config.on_request is not None:
             self.config.on_request(event)
         return event
@@ -237,6 +276,8 @@ class CassetteInteractionMatcher:
         raw_line: str,
         shell_interaction: RecordedShellInteraction | None,
         consumed_steps: set[int],
+        *,
+        record: bool = True,
     ) -> tuple[str | None, int, bool]:
         """Сопоставить строку ввода в интерактивном шелле или Telnet-сессии.
 
@@ -261,19 +302,21 @@ class CassetteInteractionMatcher:
             )
             body = out_text if out_text.endswith("\n") or not out_text else f"{out_text}\n"
             payload = f"{body}{marker_prefix}{code}\n"
-            self.record_event(
-                "shell",
-                inner_cmd,
-                matched=matched,
-                exit_code=code,
-                details="posix-marker",
-            )
+            if record:
+                self.record_event(
+                    "shell",
+                    inner_cmd,
+                    matched=matched,
+                    exit_code=code,
+                    details="posix-marker",
+                )
             return payload, code, matched
 
         out_text, code, matched = self._find_dialog_or_exec(
             stripped, shell_interaction, consumed_steps
         )
-        self.record_event("shell", stripped, matched=matched, exit_code=code)
+        if record:
+            self.record_event("shell", stripped, matched=matched, exit_code=code)
         return out_text, code, matched
 
     def _find_dialog_or_exec(

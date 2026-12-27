@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import shlex
 import sys
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from .._logging import get_logger
 from ..core.connection import Connection
@@ -22,6 +22,7 @@ from .renderers import (
     box,
     cyclopts,
     print_json,
+    rich_escape,
 )
 
 
@@ -192,7 +193,7 @@ def register_cassette_commands(app: Any, console: Any, renderer: CLIOutputRender
                             )
                         )
             except Exception as e:
-                renderer.print_error_and_exit(e, title="Record Error")
+                renderer.print_error_and_exit(e, title="Record Error", output_format=output_format)
 
         asyncio.run(_execute())
 
@@ -223,7 +224,13 @@ def register_cassette_commands(app: Any, console: Any, renderer: CLIOutputRender
             console.print(f"[red]ERROR:[/red] Cassette file not found: {cassette_path}")
             sys.exit(1)
 
-        cassette_obj = Cassette.load(cassette_path)
+        try:
+            cassette_obj = Cassette.load(cassette_path)
+        except Exception as exc:
+            renderer.print_error_and_exit(
+                exc, title="Cassette Load Error", output_format=output_format
+            )
+            return
 
         if not cmd_str:
             _render_cassette_info(cassette_obj, cassette_path, console)
@@ -233,12 +240,15 @@ def register_cassette_commands(app: Any, console: Any, renderer: CLIOutputRender
             logger = get_logger("uniconn.cli", level="DEBUG" if verbose else "INFO")
             try:
                 host = cassette_obj.host or "replayed-host"
-                uri = f"replay://{host}?cassette={cassette_path}&mode=none"
+                if host.count(":") > 1 and not host.startswith("["):
+                    host = f"[{host}]"
+                encoded_path = quote(str(cassette_path), safe="")
+                uri = f"replay://{host}?cassette={encoded_path}&mode=none"
                 async with Connection.from_uri(uri, logger=logger) as conn:
                     result = await conn.run(cmd_str or "")
                     renderer.render_single_result(result, output_format=output_format)
             except Exception as e:
-                renderer.print_error_and_exit(e, title="Replay Error")
+                renderer.print_error_and_exit(e, title="Replay Error", output_format=output_format)
 
         asyncio.run(_execute())
 
@@ -261,7 +271,13 @@ def register_cassette_commands(app: Any, console: Any, renderer: CLIOutputRender
             console.print(f"[red]ERROR:[/red] Cassette file not found: {cass_path}")
             sys.exit(1)
 
-        cass_obj = Cassette.load(cass_path)
+        try:
+            cass_obj = Cassette.load(cass_path)
+        except Exception as exc:
+            renderer.print_error_and_exit(
+                exc, title="Cassette Load Error", output_format=output_format
+            )
+            return
         if output_format == "json":
             print_json(console, cass_obj.model_dump(mode="json"))
         else:
@@ -296,19 +312,27 @@ def register_cassette_commands(app: Any, console: Any, renderer: CLIOutputRender
         custom_pats: dict[str | re.Pattern[str], str] = {}
         if pattern:
             for item in pattern:
-                if "=" in item:
-                    pat_str, repl_str = item.split("=", 1)
-                    custom_pats[pat_str] = repl_str
+                if "=" not in item:
+                    renderer.print_error_and_exit(
+                        ValueError(f"Invalid --pattern {item!r}; expected 'regex=replacement'"),
+                        title="Invalid Option",
+                    )
+                    return
+                pat_str, repl_str = item.split("=", 1)
+                custom_pats[pat_str] = repl_str
 
-        cass_obj = Cassette.load(cass_path)
-        count = cass_obj.sanitize(
-            redact_ips=redact_ip,
-            redact_tokens=redact_tokens,
-            custom_patterns=custom_pats or None,
-        )
-
-        dest_path = Path(output) if output else cass_path
-        cass_obj.save(dest_path)
+        try:
+            cass_obj = Cassette.load(cass_path)
+            count = cass_obj.sanitize(
+                redact_ips=redact_ip,
+                redact_tokens=redact_tokens,
+                custom_patterns=custom_pats or None,
+            )
+            dest_path = Path(output) if output else cass_path
+            cass_obj.save(dest_path)
+        except Exception as exc:
+            renderer.print_error_and_exit(exc, title="Cassette Sanitize Error")
+            return
         console.print(
             Panel(
                 f"[bold green]OK Cassette sanitized:[/bold green] {dest_path}\n"
@@ -332,10 +356,12 @@ def register_cassette_commands(app: Any, console: Any, renderer: CLIOutputRender
             cass_obj = Cassette.load(cass_path)
             errors = cass_obj.verify()
             if errors:
+                esc_path = rich_escape(str(cass_path)) if rich_escape is not None else str(cass_path)
+                esc_errs = [rich_escape(str(err)) if rich_escape is not None else str(err) for err in errors]
                 console.print(
                     Panel(
-                        f"[bold red]FAILED Cassette verification failed:[/bold red] {cass_path}\n"
-                        + "\n".join(f" - {err}" for err in errors),
+                        f"[bold red]FAILED Cassette verification failed:[/bold red] {esc_path}\n"
+                        + "\n".join(f" - {err}" for err in esc_errs),
                         title="Cassette Verify",
                         border_style="red",
                     )
@@ -353,14 +379,7 @@ def register_cassette_commands(app: Any, console: Any, renderer: CLIOutputRender
                 )
             )
         except Exception as exc:
-            console.print(
-                Panel(
-                    f"[bold red]FAILED Cassette verification error:[/bold red] {exc}",
-                    title="Cassette Verify",
-                    border_style="red",
-                )
-            )
-            sys.exit(1)
+            renderer.print_error_and_exit(exc, title="Cassette Verify")
 
     @cassette_app.command(name="diff")
     def cassette_diff(
@@ -387,12 +406,18 @@ def register_cassette_commands(app: Any, console: Any, renderer: CLIOutputRender
                 console.print(f"[red]ERROR:[/red] Cassette file not found: {p}")
                 sys.exit(1)
 
-        left_cass = Cassette.load(left_path)
-        right_cass = Cassette.load(right_path)
-        report = left_cass.diff(right_cass)
+        try:
+            left_cass = Cassette.load(left_path)
+            right_cass = Cassette.load(right_path)
+            report = left_cass.diff(right_cass)
+        except Exception as exc:
+            renderer.print_error_and_exit(
+                exc, title="Cassette Diff Error", output_format=output_format
+            )
+            return
 
         if output_format == "json":
-            print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+            print_json(console, report.to_dict())
         else:
             border = "yellow" if report.has_changes else "green"
             status_label = (

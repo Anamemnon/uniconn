@@ -21,7 +21,7 @@ _LEGACY_PROMPTS = ("$ ", "# ", "> ")
 _BARE_PROMPTS = ("$", "#", ">", "%")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _CliProfile:
     """Встроенный профиль сетевой/OOB-консоли для CLI-режима Telnet."""
 
@@ -31,7 +31,7 @@ class _CliProfile:
     error_patterns: tuple[str, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _TelnetCliOptions:
     """Эффективные параметры разбора CLI/пагинации/ANSI для конкретного вызова ``run()`` или ``stream()``."""
 

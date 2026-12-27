@@ -355,10 +355,14 @@ async def test_static_logs_rolling_checkpoints_oob_clock_quota_and_triggers(tmp_
         return_value=PingResult(host="node-a", alive=True, latency_ms=0.8, transport="local")
     )
 
+    stream_started = asyncio.Event()
+    stream_release = asyncio.Event()
+
     async def ansi_stream(command: str, timeout: float | None = None, **kwargs: Any) -> AsyncIterator[str]:
         del command, timeout, kwargs
         yield "\x1b[31mCRITICAL FAULT on PCIe slot 2\x1b[0m\n"
-        await asyncio.sleep(0.2)
+        stream_started.set()
+        await stream_release.wait()
 
     target.stream = ansi_stream  # type: ignore[method-assign]
 
@@ -391,10 +395,15 @@ async def test_static_logs_rolling_checkpoints_oob_clock_quota_and_triggers(tmp_
 
     with patch.object(Connection, "from_uri", return_value=oob_mock):
         async with target.diagnostic_session(config=cfg, forward_to=backup) as diag:
+            await asyncio.wait_for(stream_started.wait(), timeout=2.0)
+            for _ in range(100):
+                if any(k.startswith("trigger/pcie_fault") for k in diag.static_artifacts):
+                    break
+                await asyncio.sleep(0.01)
             ckpt1 = await diag.archive_now("mid1")
             ckpt2 = await diag.archive_now("mid2")
             assert ckpt1 is not None and ckpt2 is not None
-            await asyncio.sleep(0.1)
+            stream_release.set()
 
     assert arch_out.exists()
     assert diag.result is not None

@@ -63,7 +63,7 @@ from .base import BaseTransport
 try:
     import telnetlib3
 except ImportError:
-    telnetlib3 = None  # type: ignore
+    telnetlib3 = None  # type: ignore[assignment]
 
 
 class _TelnetShellProcess:

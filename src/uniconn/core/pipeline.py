@@ -8,10 +8,11 @@ lifecycle-хуки, маскирование секретов, dry-run, логи
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import inspect
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 from pydantic import SecretStr
@@ -193,6 +194,7 @@ class CommandPipeline:
             RetryMiddleware,
         )
         handler: NextHandler = _stream_gate
+        cb_checked: tuple[CircuitBreaker, int | None] | None = None
         for mw in reversed(self._middlewares):
             if isinstance(mw, skip_types) or type(mw).__name__ == "TracingMiddleware":
                 continue
@@ -204,12 +206,14 @@ class CommandPipeline:
                     current_mw: CircuitBreakerMiddleware = mw,
                     nxt: NextHandler = prev_handler,
                 ) -> Result:
+                    nonlocal cb_checked
                     cb_inst = current_mw._conn.circuit_breaker
-                    if isinstance(cb_inst, CircuitBreaker):
-                        cb_inst.check_or_raise(
+                    if not req.dry_run and isinstance(cb_inst, CircuitBreaker):
+                        ep = cb_inst.check_or_raise_with_epoch(
                             host=current_mw._conn.config.host,
                             command="***REDACTED***" if req.sensitive else req.command,
                         )
+                        cb_checked = (cb_inst, ep)
                     return await nxt(req)
 
                 handler = _cb_check_step
@@ -229,7 +233,17 @@ class CommandPipeline:
         except CircuitOpenError as exc:
             await self._invoke_on_error(exc, "***REDACTED***" if request.sensitive else request.command)
             raise
-        return reached_terminal and not request.dry_run
+        except BaseException:
+            if cb_checked is not None and cb_checked[1] is not None:
+                cb_checked[0].release_half_open(cb_checked[1])
+            raise
+        proceed = reached_terminal and not request.dry_run
+        if cb_checked is not None and cb_checked[1] is not None:
+            if proceed:
+                request.metadata["_cb_half_open_epoch"] = cb_checked[1]
+            else:
+                cb_checked[0].release_half_open(cb_checked[1])
+        return proceed
 
     async def _stream_from_transport(
         self,
@@ -239,7 +253,8 @@ class CommandPipeline:
         sensitive: bool,
         cmd_label: str,
         transport_kwargs: dict[str, Any],
-    ) -> AsyncIterator[str]:
+        half_open_epoch: int | None = None,
+    ) -> AsyncGenerator[str, None]:
         """Открыть поток транспорта, маскируя секреты и корректно фиксируя успех/сбой в CircuitBreaker."""
         if self._conn is None:
             raise RuntimeError("CommandPipeline is not bound to a Connection")
@@ -248,27 +263,38 @@ class CommandPipeline:
         raw_cb = self._conn.circuit_breaker
         cb = raw_cb if isinstance(raw_cb, CircuitBreaker) else None
         completed_normally = False
+        recorded_failure = False
         try:
             if not self._conn.transport.is_connected:
                 await self._conn.transport.connect()
-            async for line in self._conn.transport.stream(
+            transport_gen = self._conn.transport.stream(
                 stream_cmd,
                 timeout=timeout,
                 **transport_kwargs,
-            ):
-                if sensitive:
-                    yield "***REDACTED***"
-                else:
-                    yield SecretMaskingFilter._mask_string(line)
+            )
+            try:
+                async for line in transport_gen:
+                    if sensitive:
+                        yield "***REDACTED***"
+                    else:
+                        yield SecretMaskingFilter._mask_string(line)
+            finally:
+                aclose = getattr(transport_gen, "aclose", None)
+                if aclose is not None:
+                    await aclose()
             completed_normally = True
         except Exception as exc:
             if cb is not None and is_transient_connection_error(exc):
-                cb.record_failure()
+                cb.record_failure(epoch=half_open_epoch)
+                recorded_failure = True
             await self._invoke_on_error(exc, "***REDACTED***" if sensitive else cmd_label)
             raise
         finally:
-            if completed_normally and cb is not None:
-                cb.record_success()
+            if cb is not None:
+                if completed_normally:
+                    cb.record_success(epoch=half_open_epoch)
+                elif not recorded_failure and half_open_epoch is not None:
+                    cb.release_half_open(half_open_epoch)
 
     async def execute_stream(
         self,
@@ -292,9 +318,10 @@ class CommandPipeline:
                 return
             self._conn.context.apply_to_kwargs(kwargs)
             raw_cb = self._conn.circuit_breaker
+            ho_epoch: int | None = None
             if isinstance(raw_cb, CircuitBreaker):
                 try:
-                    raw_cb.check_or_raise(
+                    ho_epoch = raw_cb.check_or_raise_with_epoch(
                         host=self._conn.config.host,
                         command="<stream>",
                     )
@@ -303,15 +330,24 @@ class CommandPipeline:
                     raise
             raw_rl = self._conn.rate_limiter
             if isinstance(raw_rl, RateLimiter):
-                await raw_rl.acquire()
-            async for line in self._stream_from_transport(
-                None,
-                timeout=timeout,
-                sensitive=sensitive,
-                cmd_label="<stream>",
-                transport_kwargs=kwargs,
-            ):
-                yield line
+                try:
+                    await raw_rl.acquire()
+                except BaseException:
+                    if isinstance(raw_cb, CircuitBreaker) and ho_epoch is not None:
+                        raw_cb.release_half_open(ho_epoch)
+                    raise
+            async with contextlib.aclosing(
+                self._stream_from_transport(
+                    None,
+                    timeout=timeout,
+                    sensitive=sensitive,
+                    cmd_label="<stream>",
+                    transport_kwargs=kwargs,
+                    half_open_epoch=ho_epoch,
+                )
+            ) as inner:
+                async for line in inner:
+                    yield line
             return
 
         cmd_str = format_command(command)
@@ -337,14 +373,18 @@ class CommandPipeline:
             if (not req.sudo and req.exec_command == req.command)
             else req.exec_command
         )
-        async for line in self._stream_from_transport(
-            stream_cmd,
-            timeout=req.timeout,
-            sensitive=req.sensitive,
-            cmd_label=req.command,
-            transport_kwargs=req.transport_kwargs,
-        ):
-            yield line
+        async with contextlib.aclosing(
+            self._stream_from_transport(
+                stream_cmd,
+                timeout=req.timeout,
+                sensitive=req.sensitive,
+                cmd_label=req.command,
+                transport_kwargs=req.transport_kwargs,
+                half_open_epoch=req.metadata.get("_cb_half_open_epoch"),
+            )
+        ) as inner:
+            async for line in inner:
+                yield line
 
 
 def has_connection_policy_gate(conn: Connection) -> bool:

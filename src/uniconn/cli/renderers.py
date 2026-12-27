@@ -18,6 +18,7 @@ try:
     from cyclopts import Parameter
     from rich import box
     from rich.console import Console
+    from rich.markup import escape as rich_escape
     from rich.panel import Panel
     from rich.table import Table
 
@@ -27,6 +28,7 @@ except ImportError:
     Parameter: Any = None
     box: Any = None
     Console: Any = None
+    rich_escape: Any = None
     Panel: Any = None
     Table: Any = None
     HAVE_CLI_DEPS = False
@@ -121,12 +123,38 @@ class CLIOutputRenderer:
         """Вывести JSON без переноса строк Rich."""
         print_json(self.console, data)
 
-    def print_error_and_exit(self, error: BaseException, title: str = "Exception") -> None:
-        """Вывести панель с ошибкой и завершить процесс с кодом 1."""
-        self.console.print(
+    def print_error_and_exit(
+        self,
+        error: BaseException,
+        title: str = "Exception",
+        *,
+        output_format: str | None = None,
+    ) -> None:
+        """Вывести панель с ошибкой (или JSON при ``output_format='json'``) и завершить процесс с кодом 1."""
+        if output_format == "json":
+            err_payload = {
+                "error": str(error),
+                "type": type(error).__name__,
+                "title": title,
+            }
+            print_json(self.console, err_payload)
+            sys.exit(1)
+        safe_err = rich_escape(str(error)) if rich_escape is not None else str(error)
+        safe_title = rich_escape(title) if rich_escape is not None else title
+        target_console = self.console
+        cur_file = getattr(self.console, "file", None)
+        if Console is not None and (cur_file is None or cur_file is sys.stdout):
+            target_console = Console(
+                stderr=True,
+                no_color=bool(getattr(self.console, "no_color", False)),
+                color_system=getattr(self.console, "color_system", "auto"),
+                width=getattr(self.console, "_width", None),
+                force_terminal=getattr(self.console, "_force_terminal", None),
+            )
+        target_console.print(
             Panel(
-                f"[red]ERROR:[/red] {error}",
-                title=title,
+                f"[red]ERROR:[/red] {safe_err}",
+                title=safe_title,
                 border_style="red",
             )
         )

@@ -12,10 +12,10 @@ We provide security updates and patches for the following versions:
 
 | Version | Supported          | Status |
 | :------ | :----------------: | :----- |
-| `0.21.x`| :white_check_mark: | Current active release branch |
-| `0.20.x`| :white_check_mark: | Security maintenance branch |
+| `0.26.x`| :white_check_mark: | Upcoming security & stability release branch |
+| `0.25.x`| :white_check_mark: | Current active release branch |
 | `main`  | :white_check_mark: | Development branch |
-| `< 0.20`| :x:                | End of life; please upgrade to `>= 0.21.0` |
+| `< 0.25`| :x:                | End of life; please upgrade to `>= 0.25.0` |
 
 ---
 

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from uniconn.cli import CliRunner
 from uniconn.cli.app import create_cli_app
 from uniconn.cli.cmd_mcp import _build_mcp_server_from_args, build_mcp_client_config
 from uniconn.mcp import (
@@ -440,6 +441,129 @@ def test_build_claude_config_masks_uri_and_joins_multiple_uris(capsys: pytest.Ca
     assert "wh_tok_123" not in joined_args
     captured = capsys.readouterr()
     assert "redacted" in captured.err.lower()
+
+
+def test_policy_cli_parse_and_eval_panel_and_json() -> None:
+    """uniconn policy parse/eval cover both panel and json rendering modes."""
+    app = create_cli_app()
+    runner = CliRunner()
+
+    res_parse_panel = runner.invoke(app, ["policy", "parse", "sudo find /tmp -exec rm -rf {} \\;"])
+    assert res_parse_panel.exit_code == 0
+    assert "Command AST Verification" in res_parse_panel.stdout
+
+    res_parse_json = runner.invoke(app, ["policy", "parse", "echo cm0gLXJmIC8= | base64 -d | sh", "-f", "json"])
+    assert res_parse_json.exit_code == 0
+    assert json.loads(res_parse_json.stdout)["is_obfuscated"] is True
+
+    res_eval_panel = runner.invoke(
+        app,
+        [
+            "policy",
+            "eval",
+            "systemctl restart postgresql",
+            "--host",
+            "prod-db-01",
+            "--env",
+            "prod",
+            "--role",
+            "operator",
+            "--sudo",
+            "--preset",
+            "prod-guard",
+        ],
+    )
+    assert res_eval_panel.exit_code == 0
+    assert "Policy-as-Code Evaluation Result" in res_eval_panel.stdout
+
+    res_eval_json = runner.invoke(
+        app,
+        ["policy", "eval", "ls -la /tmp", "--env", "staging", "-f", "json"],
+    )
+    assert res_eval_json.exit_code == 0
+    payload = json.loads(res_eval_json.stdout)
+    assert payload["decision"] == "ALLOW"
+    assert payload["allowed"] is True
+
+
+def test_approval_cli_lifecycle_list_show_approve_and_reject(tmp_path: Path) -> None:
+    """uniconn approval list/show/approve/reject work end-to-end against SQLite state DB."""
+    from uniconn.mcp import ApprovalManager
+    from uniconn.security.models import ActionRiskTier
+
+    store_path = tmp_path / "approvals.db"
+    app = create_cli_app()
+    runner = CliRunner()
+
+    async def _seed() -> tuple[str, str]:
+        async with ApprovalManager(store_path=store_path) as mgr:
+            r1 = await mgr.create_request(
+                target_host="prod-1",
+                tool_name="uniconn_run",
+                risk_tier=ActionRiskTier.TIER_2_DESTRUCTIVE,
+                command="systemctl restart nginx",
+                risk_reasons=("mutating service",),
+                sudo=True,
+                diff="--- a\n+++ b\n-old\n+new\n",
+            )
+            r2 = await mgr.create_request(
+                target_host="prod-2",
+                tool_name="uniconn_write_file",
+                risk_tier=ActionRiskTier.TIER_2_DESTRUCTIVE,
+                command="",
+                parameters={"path": "/etc/app.conf"},
+            )
+            return r1.approval_id, r2.approval_id
+
+    id1, id2 = asyncio.run(_seed())
+
+    res_list = runner.invoke(app, ["approval", "list", "--store", str(store_path)])
+    assert res_list.exit_code == 0
+    assert "Human-in-the-Loop Approval Requests" in res_list.stdout
+    assert id1[:10] in res_list.stdout
+
+    res_list_json = runner.invoke(app, ["approval", "list", "--store", str(store_path), "-f", "json"])
+    assert res_list_json.exit_code == 0
+    assert json.loads(res_list_json.stdout)["count"] == 2
+
+    res_show = runner.invoke(app, ["approval", "show", id1, "--store", str(store_path)])
+    assert res_show.exit_code == 0
+    assert "Diff" in res_show.stdout
+    assert "Sudo" in res_show.stdout
+
+    res_show_json = runner.invoke(app, ["approval", "show", id1, "--store", str(store_path), "-f", "json"])
+    assert res_show_json.exit_code == 0
+    assert json.loads(res_show_json.stdout)["approval_id"] == id1
+
+    res_approve = runner.invoke(
+        app, ["approval", "approve", id1, "--by", "sre_lead", "--reason", "ok", "--store", str(store_path)]
+    )
+    assert res_approve.exit_code == 0
+    assert "APPROVED" in res_approve.stdout
+
+    res_reject = runner.invoke(
+        app,
+        ["approval", "reject", id2, "--by", "sre_lead", "--reason", "freeze", "--store", str(store_path), "-f", "json"],
+    )
+    assert res_reject.exit_code == 0
+    assert json.loads(res_reject.stdout)["status"] == "REJECTED"
+
+    res_empty = runner.invoke(app, ["approval", "list", "--status", "PENDING", "--store", str(store_path)])
+    assert res_empty.exit_code == 0
+    assert "No approval requests found" in res_empty.stdout
+
+
+def test_build_mcp_client_config_masks_query_even_with_secret_scheme_in_userinfo() -> None:
+    """build_mcp_client_config маскирует ?token=... даже если в userinfo указана схема env:// или file://."""
+    from uniconn.cli._mcp_config import build_mcp_client_config
+
+    cfg = build_mcp_client_config(
+        uris=("ssh://user:env://MY_PASS@host?token=SUPERSECRET",),
+    )
+    joined = " ".join(cfg["mcpServers"]["uniconn"]["args"])
+    assert "SUPERSECRET" not in joined
+    assert "env://MY_PASS" in joined
+    assert "***REDACTED***" in joined
 
 
 

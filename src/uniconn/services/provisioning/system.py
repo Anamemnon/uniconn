@@ -264,7 +264,7 @@ async def ensure_user(
         group = _validate_username(group)
     if groups is not None:
         groups = [_validate_username(g) for g in groups]
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
 
     if not svc._can_inspect_in_dry_run():
         synth_diff = (
@@ -473,7 +473,7 @@ async def ensure_authorized_key(
 ) -> EnsureResult:
     """Идемпотентно управлять SSH-ключами в ``~/.ssh/authorized_keys``."""
     user = _validate_username(user)
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
     clean_key = key.strip()
     if not clean_key:
         raise ValueError("SSH public key cannot be empty")
@@ -646,7 +646,7 @@ async def ensure_systemd_unit(
 ) -> EnsureResult:
     """Идемпотентно управлять unit-файлом systemd с вызовом ``daemon-reload`` при изменениях."""
     unit_name = _validate_unit_name(name)
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
     unit_path = f"{unit_dir.rstrip('/')}/{unit_name}"
 
     changed = False
@@ -786,7 +786,7 @@ async def ensure_sysctl(
 ) -> EnsureResult:
     """Идемпотентно управлять параметром ядра ``sysctl`` и применять его на лету."""
     name = _validate_sysctl_key(name)
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
     val_str = str(value).strip()
     if "\n" in val_str or "\r" in val_str or "\x00" in val_str:
         raise ValueError(f"Invalid sysctl parameter value: {value!r}")

@@ -17,6 +17,7 @@ from ..transports.network._h2_grpc import (
 )
 from ..transports.network.base import apply_yang_edit, query_yang_tree
 from ..transports.network.gnmi_proto import GnmiWireCodec
+from .config import _DEFAULT_MAX_HISTORY, append_capped, close_active_writers
 
 DEFAULT_GNMI_MODELS: tuple[dict[str, str], ...] = (
     {
@@ -109,6 +110,7 @@ class MockGnmiServer:
         self.max_stream_samples = max_stream_samples
         self.history: list[dict[str, Any]] = []
         self._server: asyncio.Server | None = None
+        self._active_writers: set[asyncio.StreamWriter] = set()
 
     @property
     def port(self) -> int:
@@ -148,7 +150,8 @@ class MockGnmiServer:
         method = rpc_path.rsplit("/", 1)[-1] if "/" in rpc_path else rpc_path
         user, secret = self._extract_auth_from_headers(stream.headers)
         auth_ok = self._check_auth(user, secret)
-        self.history.append(
+        append_capped(
+            self.history,
             {
                 "method": method,
                 "path": rpc_path,
@@ -156,7 +159,8 @@ class MockGnmiServer:
                 "authenticated": auth_ok,
                 "stream_id": stream.stream_id,
                 "content_type": stream.headers.get("content-type", ""),
-            }
+            },
+            _DEFAULT_MAX_HISTORY,
         )
 
         if not auth_ok:
@@ -264,7 +268,11 @@ class MockGnmiServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        await serve_grpc_http2_client(reader, writer, self._handle_grpc_stream)
+        self._active_writers.add(writer)
+        try:
+            await serve_grpc_http2_client(reader, writer, self._handle_grpc_stream)
+        finally:
+            self._active_writers.discard(writer)
 
     async def start(self) -> Self:
         """Запустить сокетный сервер gNMI."""
@@ -282,9 +290,10 @@ class MockGnmiServer:
         return self
 
     async def stop(self) -> None:
-        """Остановить сокетный сервер gNMI."""
+        """Остановить сокетный сервер gNMI и закрыть активные соединения."""
         if self._server is not None:
             self._server.close()
+            await close_active_writers(self._active_writers)
             await self._server.wait_closed()
             self._server = None
 

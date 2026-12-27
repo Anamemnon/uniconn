@@ -10,7 +10,7 @@
 - Run latency & overhead benchmarks: `python -m benchmarks.overhead_bench --check-thresholds`
 - Lint & typecheck: `uv run ruff check src/` and `uv run pyright` (or `uv run poe check`)
 - Task runner: `uv run poe check`, `uv run poe bench`, `uv run poe test`, `uv run poe test-fuzz`
-- Local Sphinx docs server: `uv run python main.py --serve` (listens on `0.0.0.0:3000`)
+- Local Sphinx docs server: `uv run python main.py --serve` (listens on `127.0.0.1:3000`)
 - Documentation & Feature Matrix: `AGENTS.md` (architecture & rules), `FEATURES.md` (full catalog of implemented features — consult on-demand only)
 
 ## Public Exports (`from uniconn import ...` — Core SemVer Contract v0.25.0)

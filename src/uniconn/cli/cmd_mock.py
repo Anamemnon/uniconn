@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -45,6 +46,13 @@ def register_mock_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
             str | None,
             Parameter(name=["--password"], help="Required password for authentication"),
         ] = None,
+        password_env: Annotated[
+            str | None,
+            Parameter(
+                name=["--password-env"],
+                help="Environment variable name containing the required password",
+            ),
+        ] = None,
         duration: Annotated[
             float | None,
             Parameter(
@@ -63,9 +71,33 @@ def register_mock_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
             console.print(f"[red]ERROR:[/red] Cassette file not found: {cass_path}")
             sys.exit(1)
 
-        proto: Literal["ssh", "telnet"] = (
-            "telnet" if server_type.strip().lower() == "telnet" else "ssh"
-        )
+        norm_proto = server_type.strip().lower()
+        if norm_proto not in ("ssh", "telnet"):
+            renderer.print_error_and_exit(
+                ValueError(f"Invalid --type {server_type!r}; expected 'ssh' or 'telnet'"),
+                title="Invalid Option",
+                output_format=output_format,
+            )
+            return
+        proto: Literal["ssh", "telnet"] = "telnet" if norm_proto == "telnet" else "ssh"
+
+        effective_password = password
+        if password is not None:
+            print(
+                "Warning: passing --password on the command line exposes it in process listings; "
+                "prefer --password-env instead.",
+                file=sys.stderr,
+            )
+        if effective_password is None and password_env is not None:
+            env_val = os.environ.get(password_env)
+            if not env_val:
+                renderer.print_error_and_exit(
+                    ValueError(f"Environment variable {password_env!r} is not set or empty"),
+                    title="Invalid Option",
+                    output_format=output_format,
+                )
+                return
+            effective_password = env_val
 
         def _on_event(ev: MockRequestEvent) -> None:
             if output_format == "json":
@@ -87,9 +119,9 @@ def register_mock_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
                     host=host,
                     port=port,
                     server_type=proto,
-                    allow_any_auth=(username is None and password is None),
+                    allow_any_auth=(username is None and effective_password is None),
                     username=username,
-                    password=password,
+                    password=effective_password,
                     strict_mode=strict,
                     on_request=_on_event,
                 )
@@ -131,7 +163,7 @@ def register_mock_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
             except KeyboardInterrupt:
                 return
             except Exception as exc:
-                renderer.print_error_and_exit(exc, title="Mock Server Error")
+                renderer.print_error_and_exit(exc, title="Mock Server Error", output_format=output_format)
 
         with contextlib.suppress(KeyboardInterrupt):
             asyncio.run(_serve())

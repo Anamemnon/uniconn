@@ -10,12 +10,17 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     import pytest
+
+    from .mock.facade import MockSSHServer, SyncMockSSHServer
+    from .mock.telnet_server import MockTelnetServer
 else:
     try:
         import pytest
@@ -23,14 +28,27 @@ else:
         pytest = None
 
 from .core.connection import Connection
-from .mock.config import MockServerConfig
-from .mock.facade import MockSSHServer, SyncMockSSHServer
-from .mock.telnet_server import MockTelnetServer, SyncMockTelnetServer
 from .sync.connection import SyncConnection
 from .transports.base import FileCapableTransport, ShellCapableTransport, supports_capability
 from .transports.replay.context import CassetteContext, SyncCassetteContext
 from .transports.replay.models import CapabilityKind, Cassette, MatchField, RecordMode
 from .transports.replay.proxy import CassetteTransportProxy
+
+_WIN_UNSAFE_NODE_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\[\]]')
+_WIN_RESERVED_NODE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+
+
+def _sanitize_test_node_name(name: str) -> str:
+    """Санитизировать имя pytest-теста (включая parametrize ID) для безопасного имени файла."""
+    cleaned = _WIN_UNSAFE_NODE_RE.sub("_", name).strip(" ._")
+    cleaned = re.sub(r"\.{2,}", "_", cleaned)[:200].rstrip(" ._")
+    if not cleaned:
+        return "test"
+    if cleaned.split(".", 1)[0].upper() in _WIN_RESERVED_NODE_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
 
 
 def _resolve_marker_cassette_path(
@@ -81,7 +99,7 @@ def _resolve_marker_cassette_path(
         if custom_dir
         else request.path.parent / "cassettes"
     )
-    safe_name = request.node.name.replace("[", "_").replace("]", "").replace("/", "_")
+    safe_name = _sanitize_test_node_name(request.node.name)
     return base_dir / request.path.stem / f"{safe_name}.yaml", kwargs
 
 
@@ -132,7 +150,7 @@ class UniconnCassetteFixture:
             if self._custom_dir
             else self._request.path.parent / "cassettes"
         )
-        safe_name = self._request.node.name.replace("[", "_").replace("]", "").replace("/", "_")
+        safe_name = _sanitize_test_node_name(self._request.node.name)
         return base_dir / self._request.path.stem / f"{safe_name}.yaml"
 
     @property
@@ -203,7 +221,10 @@ class UniconnCassetteFixture:
         target_path = Path(path) if path is not None else self.default_path
         cassette_obj = self.load(target_path)
         eff_host = host or cassette_obj.host or "replayed-host"
-        uri = f"replay://{eff_host}?cassette={target_path}&mode={mode}"
+        if eff_host.count(":") > 1 and not eff_host.startswith("["):
+            eff_host = f"[{eff_host}]"
+        encoded_path = quote(str(target_path), safe="")
+        uri = f"replay://{eff_host}?cassette={encoded_path}&mode={mode}"
         return Connection.from_uri(uri, **kwargs)
 
     def sync_connection(
@@ -218,7 +239,10 @@ class UniconnCassetteFixture:
         target_path = Path(path) if path is not None else self.default_path
         cassette_obj = self.load(target_path)
         eff_host = host or cassette_obj.host or "replayed-host"
-        uri = f"replay://{eff_host}?cassette={target_path}&mode={mode}"
+        if eff_host.count(":") > 1 and not eff_host.startswith("["):
+            eff_host = f"[{eff_host}]"
+        encoded_path = quote(str(target_path), safe="")
+        uri = f"replay://{eff_host}?cassette={encoded_path}&mode={mode}"
         return SyncConnection.from_uri(uri, **kwargs)
 
     def mock_ssh_server(
@@ -227,8 +251,10 @@ class UniconnCassetteFixture:
         **kwargs: Any,
     ) -> MockSSHServer:
         """Создать асинхронный ``MockSSHServer`` для кассеты текущего теста."""
+        from .mock.facade import MockSSHServer as _MockSSHServer
+
         target = path if path is not None else self.default_path
-        return MockSSHServer.from_cassette(target, **kwargs)
+        return _MockSSHServer.from_cassette(target, **kwargs)
 
     def sync_mock_ssh_server(
         self,
@@ -236,8 +262,10 @@ class UniconnCassetteFixture:
         **kwargs: Any,
     ) -> SyncMockSSHServer:
         """Создать синхронный ``SyncMockSSHServer`` для кассеты текущего теста."""
+        from .mock.facade import SyncMockSSHServer as _SyncMockSSHServer
+
         target = path if path is not None else self.default_path
-        return SyncMockSSHServer.from_cassette(target, **kwargs)
+        return _SyncMockSSHServer.from_cassette(target, **kwargs)
 
 
 if pytest is not None:
@@ -314,6 +342,9 @@ if pytest is not None:
     @pytest.fixture
     def mock_ssh_server(request: pytest.FixtureRequest) -> Iterator[MockSSHServer]:
         """Фикстура автоматического запуска сокетного ``MockSSHServer`` из маркера ``@pytest.mark.mock_ssh_server``."""
+        from .mock.config import MockServerConfig
+        from .mock.facade import SyncMockSSHServer
+
         cli_dir = request.config.getoption("--uniconn-cassette-dir", default=None)
         cass_path, kw = _resolve_marker_cassette_path(request, "mock_ssh_server", cli_dir)
         cass_target: Cassette | Path = kw.pop("cassette_obj", None) or cass_path
@@ -336,6 +367,8 @@ if pytest is not None:
     @pytest.fixture
     def sync_mock_ssh_server(request: pytest.FixtureRequest) -> Iterator[SyncMockSSHServer]:
         """Фикстура синхронного фасада ``SyncMockSSHServer``."""
+        from .mock.facade import SyncMockSSHServer
+
         cli_dir = request.config.getoption("--uniconn-cassette-dir", default=None)
         cass_path, kw = _resolve_marker_cassette_path(request, "mock_ssh_server", cli_dir)
         cass_target: Cassette | Path = kw.pop("cassette_obj", None) or cass_path
@@ -346,6 +379,8 @@ if pytest is not None:
     @pytest.fixture
     def mock_telnet_server(request: pytest.FixtureRequest) -> Iterator[MockTelnetServer]:
         """Фикстура запуска ``MockTelnetServer`` из маркера ``@pytest.mark.mock_telnet_server``."""
+        from .mock.telnet_server import SyncMockTelnetServer
+
         cli_dir = request.config.getoption("--uniconn-cassette-dir", default=None)
         cass_path, kw = _resolve_marker_cassette_path(request, "mock_telnet_server", cli_dir)
         cass_target: Cassette | Path = kw.pop("cassette_obj", None) or cass_path
@@ -385,8 +420,8 @@ if pytest is not None:
         active_proxies: list[CassetteTransportProxy] = []
         bound_conns: list[Connection] = []
 
-        orig_from_uri = Connection.from_uri
-        orig_sync_from_uri = SyncConnection.from_uri
+        orig_from_uri = Connection.__dict__["from_uri"]
+        orig_sync_desc = SyncConnection.__dict__["from_uri"]
 
         def _wrap_connection(conn: Connection) -> Connection:
             if (
@@ -422,23 +457,25 @@ if pytest is not None:
             bound_conns.append(conn)
             return conn
 
-        def patched_from_uri(*args: Any, **kwargs: Any) -> Connection:
-            conn = orig_from_uri(*args, **kwargs)
-            uri_str = args[0] if args else str(kwargs.get("uri", ""))
-            if uri_str.startswith("replay://"):
+        def patched_from_uri(cls: type[Connection], *args: Any, **kwargs: Any) -> Connection:
+            bound = orig_from_uri.__get__(None, cls) if hasattr(orig_from_uri, "__get__") else orig_from_uri
+            conn: Connection = bound(*args, **kwargs)
+            uri_raw = args[0] if args else kwargs.get("uri", "")
+            if str(uri_raw).lower().startswith("replay://"):
                 return conn
             return _wrap_connection(conn)
 
-        def patched_sync_from_uri(*args: Any, **kwargs: Any) -> SyncConnection:
-            sync_conn = orig_sync_from_uri(*args, **kwargs)
-            uri_str = args[0] if args else str(kwargs.get("uri", ""))
-            if uri_str.startswith("replay://"):
+        def patched_sync_from_uri(cls: type[SyncConnection], *args: Any, **kwargs: Any) -> SyncConnection:
+            bound = orig_sync_desc.__get__(None, cls) if hasattr(orig_sync_desc, "__get__") else orig_sync_desc
+            sync_conn: SyncConnection = bound(*args, **kwargs)
+            uri_raw = args[0] if args else kwargs.get("uri", "")
+            if str(uri_raw).lower().startswith("replay://"):
                 return sync_conn
             _wrap_connection(sync_conn._async_conn)
             return sync_conn
 
-        monkeypatch.setattr(Connection, "from_uri", staticmethod(patched_from_uri))
-        monkeypatch.setattr(SyncConnection, "from_uri", staticmethod(patched_sync_from_uri))
+        monkeypatch.setattr(Connection, "from_uri", classmethod(patched_from_uri))
+        monkeypatch.setattr(SyncConnection, "from_uri", classmethod(patched_sync_from_uri))
 
         yield
 

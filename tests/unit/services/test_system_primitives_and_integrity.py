@@ -464,6 +464,7 @@ async def test_ensure_sysctl_present_and_absent(tmp_path: Path, mocker: pytest.M
             "net.ipv4.ip_forward",
             1,
             config_file=str(sysctl_conf),
+            sudo=False,
             dry_run=True,
         )
         assert dry.changed is True
@@ -476,6 +477,7 @@ async def test_ensure_sysctl_present_and_absent(tmp_path: Path, mocker: pytest.M
             1,
             config_file=str(sysctl_conf),
             reload=True,
+            sudo=False,
         )
         assert res1.changed is True
         assert "net.ipv4.ip_forward = 1" in sysctl_conf.read_text(encoding="utf-8")
@@ -488,6 +490,7 @@ async def test_ensure_sysctl_present_and_absent(tmp_path: Path, mocker: pytest.M
             1,
             config_file=str(sysctl_conf),
             reload=True,
+            sudo=False,
         )
         assert res2.changed is False
         assert not any("sysctl -w" in c for c in run_calls)
@@ -498,6 +501,7 @@ async def test_ensure_sysctl_present_and_absent(tmp_path: Path, mocker: pytest.M
             1,
             state="absent",
             config_file=str(sysctl_conf),
+            sudo=False,
         )
         assert res3.changed is True
         assert "net.ipv4.ip_forward" not in sysctl_conf.read_text(encoding="utf-8")
@@ -544,6 +548,7 @@ def test_sync_connection_files_and_state_parity(tmp_path: Path, mocker: pytest.M
             10,
             config_file=str(sysctl_conf),
             reload=False,
+            sudo=False,
         )
         assert res.changed is True
         assert "vm.swappiness = 10" in sysctl_conf.read_text(encoding="utf-8")

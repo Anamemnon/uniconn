@@ -294,7 +294,7 @@ async def ensure_windows_service(
             "Expected 'automatic', 'manual', 'disabled', or 'delayed'."
         )
 
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
     if is_dry_run:
         startup_suffix = f", startup_type={startup_type}" if startup_type else ""
         return EnsureResult(
@@ -612,7 +612,7 @@ async def ensure_registry_key(
     canonical_path, ps_path = normalize_registry_path(path)
     ps_type = normalize_registry_value_type(type)
     target_label = f"{canonical_path}\\{name}" if name is not None else canonical_path
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
 
     if name is not None and state == "present":
         # Валидируем значение на входе до обращения к транспорту
@@ -833,7 +833,7 @@ async def ensure_windows_feature(
         raise ValueError("Windows feature name cannot be empty")
 
     target_str = ", ".join(features)
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
 
     if is_dry_run:
         return EnsureResult(

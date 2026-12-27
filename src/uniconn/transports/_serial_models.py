@@ -11,7 +11,7 @@ from typing import Any
 from .base import _AsyncUTF8StdoutAdapter
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SerialPortInfo:
     """Информация об обнаруженном последовательном порте."""
 

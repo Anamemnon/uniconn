@@ -147,6 +147,8 @@ Programmatic Python Usage
 
 .. code-block:: python
 
+   import asyncio
+
    from uniconn.security import (
        CommandASTParser,
        PolicyGuardrailConfig,
@@ -154,22 +156,25 @@ Programmatic Python Usage
        create_policy_engine,
    )
 
-   ast = CommandASTParser.parse("sudo find /var/tmp -exec rm -rf {} \\;")
-   assert "rm" in ast.verbs
+   async def main() -> None:
+       ast = CommandASTParser.parse("sudo find /var/tmp -exec rm -rf {} \\;")
+       assert "rm" in ast.verbs
 
-   engine = create_policy_engine(PolicyGuardrailConfig(enabled=True, preset="prod-guard"))
-   ctx = build_auth_context(
-       agent_id="ops-bot",
-       role="operator",
-       host_name="prod-db-01",
-       environment="prod",
-       is_production=True,
-       tool_name="uniconn_run",
-       command="systemctl restart postgresql",
-       ast=CommandASTParser.parse("systemctl restart postgresql"),
-       sudo=True,
-   )
-   result = await engine.evaluate(ctx)
-   print(result.decision.value, result.reasons)  # REQUIRE_APPROVAL
+       engine = create_policy_engine(PolicyGuardrailConfig(enabled=True, preset="prod-guard"))
+       ctx = build_auth_context(
+           agent_id="ops-bot",
+           role="operator",
+           host_name="prod-db-01",
+           environment="prod",
+           is_production=True,
+           tool_name="uniconn_run",
+           command="systemctl restart postgresql",
+           ast=CommandASTParser.parse("systemctl restart postgresql"),
+           sudo=True,
+       )
+       result = await engine.evaluate(ctx)
+       print(result.decision.value, result.reasons)  # REQUIRE_APPROVAL
+
+   asyncio.run(main())
 
 See also :doc:`examples/security_telemetry` for runnable hooks, sensitive mode, and OpenTelemetry examples.

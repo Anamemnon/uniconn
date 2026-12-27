@@ -65,6 +65,7 @@ class Connection:
         self._retry_attempts = retry_attempts
         self._logger = logger or logging.getLogger(__name__)
         self._dry_run = dry_run
+        self._force_dry_run = False
         self._rate_limiter = _resolve_rate_limiter(rate_limit, config.options)
         self._circuit_breaker = _resolve_circuit_breaker(circuit_breaker, config.options)
         self._auto_diagnostics = _factories._resolve_auto_diagnostics(auto_diagnostics, config.options)
@@ -295,12 +296,18 @@ class Connection:
         sudo_password: str | SecretStr | None = None, sensitive: bool = False,
         dry_run: bool | None = None, approval_id: str | None = None, **kwargs: Any,
     ) -> AsyncIterator[str]:
-        async for line in self._pipeline.execute_stream(
+        gen = self._pipeline.execute_stream(
             command, timeout=timeout, sudo=sudo, sudo_user=sudo_user,
             sudo_password=sudo_password, sensitive=sensitive, dry_run=dry_run,
             approval_id=approval_id, **kwargs,
-        ):
-            yield line
+        )
+        try:
+            async for line in gen:
+                yield line
+        finally:
+            aclose = getattr(gen, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     async def stream(
         self, command: str | Sequence[str] | None = None, timeout: float | None = None,
@@ -317,8 +324,13 @@ class Connection:
         obs_cmd: Any = "***REDACTED***" if sensitive else (command or "")
         for obs in self._operation_observers:
             gen = obs.observe_stream(self, obs_cmd, gen)
-        async for line in gen:
-            yield line
+        try:
+            async for line in gen:
+                yield line
+        finally:
+            aclose = getattr(gen, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     async def close(self) -> None:
         worker = self.__dict__.get("_python_worker_inst")

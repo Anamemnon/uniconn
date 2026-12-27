@@ -417,7 +417,7 @@ class NohupBackend:
         prefix: str = "",
     ) -> dict[str, int]:
         """Найти активные nohup-сессии по PID-файлам ``/tmp/uniconn_*.pid``."""
-        glob_prefix = f"uniconn_{prefix}" if prefix and not prefix.startswith("uniconn_") else (prefix or "uniconn_")
+        glob_prefix = f"uniconn_{prefix}" if prefix else "uniconn_"
         safe_glob = re.sub(r"[^A-Za-z0-9._-]", "", glob_prefix)
         cmd = (
             f'for f in "${{XDG_RUNTIME_DIR:-/nonexistent}}"/uniconn_*/{safe_glob}*.pid '
@@ -604,11 +604,7 @@ class WindowsJobBackend:
         prefix: str = "",
     ) -> dict[str, int]:
         """Найти активные сессии windows_job по PID-файлам."""
-        glob_prefix = (
-            f"uniconn_{prefix}"
-            if prefix and not prefix.startswith("uniconn_")
-            else (prefix or "uniconn_")
-        )
+        glob_prefix = f"uniconn_{prefix}" if prefix else "uniconn_"
         safe_glob = re.sub(r"[^A-Za-z0-9._-]", "", glob_prefix)
         ps_body = (
             "$searchDirs = @([System.IO.Path]::GetTempPath()); "

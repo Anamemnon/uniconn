@@ -7,6 +7,7 @@ import asyncio
 import importlib
 import importlib.util
 import sys
+import uuid
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -35,7 +36,7 @@ def _load_python_module(target_path_or_mod: str) -> Any:
     if file_candidate.is_file() or target_path_or_mod.endswith(".py"):
         if not file_candidate.is_file():
             raise ConfigurationError(f"Flow file not found: {target_path_or_mod}")
-        mod_name = f"_uniconn_flow_{file_candidate.stem}"
+        mod_name = f"_uniconn_flow_{file_candidate.stem}_{uuid.uuid4().hex[:8]}"
         spec = importlib.util.spec_from_file_location(mod_name, file_candidate)
         if spec is None or spec.loader is None:
             raise ConfigurationError(f"Cannot load Python module from {file_candidate}")
@@ -48,6 +49,7 @@ def _load_python_module(target_path_or_mod: str) -> Any:
         try:
             spec.loader.exec_module(module)
         finally:
+            sys.modules.pop(mod_name, None)
             if added_to_path and parent_dir in sys.path:
                 sys.path.remove(parent_dir)
         return module
@@ -94,19 +96,31 @@ def resolve_flow_spec(spec_str: str) -> Flow:
         )
 
     flows: list[Flow] = []
+    seen_flow_ids: set[int] = set()
     tasks: list[Task[Any, Any]] = []
-    for val in vars(module).values():
+    for attr_name, val in vars(module).items():
+        if attr_name.startswith("_"):
+            continue
+        resolved_flow: Flow | None = None
         if isinstance(val, SyncFlow):
-            flows.append(val._async_flow)
+            resolved_flow = val._async_flow
         elif isinstance(val, Flow):
-            flows.append(val)
+            resolved_flow = val
+        if resolved_flow is not None:
+            if id(resolved_flow) not in seen_flow_ids:
+                seen_flow_ids.add(id(resolved_flow))
+                flows.append(resolved_flow)
         elif isinstance(val, Task):
             tasks.append(val)
 
     if len(flows) == 1:
         return flows[0]
     if len(flows) > 1:
-        return flows[0]
+        names = ", ".join(sorted(f.name for f in flows))
+        raise ConfigurationError(
+            f"Multiple Flow objects found in {mod_part!r} ({names}); "
+            f"specify one explicitly using {mod_part}:<flow_name>"
+        )
     if tasks:
         mod_label = Path(mod_part).stem if mod_part.endswith(".py") else mod_part
         return Flow(name=mod_label, tasks=tasks)
@@ -133,10 +147,10 @@ def _parse_cli_vars(var_items: list[str] | None) -> dict[str, Any]:
 def register_flow_commands(
     app: Any, console: Any, renderer: CLIOutputRenderer
 ) -> None:
-    """Зарегистрировать подприложение ``uniconn flow`` и алиасы ``run-flow`` / ``flow-info``."""
+    """Зарегистрировать подприложение ``uniconn flow`` и алиасы ``run-flow`` / ``plan-flow`` / ``flow-info``."""
     flow_app = cyclopts.App(
         name="flow",
-        help="Execute, inspect, and list declarative Task DAG flows",
+        help="Execute, inspect, and list declarative Task DAG flows (loading .py executes local Python code)",
     )
 
     @flow_app.command(name="run")
@@ -209,7 +223,10 @@ def register_flow_commands(
             Parameter(name=["--verbose", "-v"], negative="", help="Verbose logging"),
         ] = False,
     ) -> None:
-        """Execute a declarative Task DAG flow across target hosts."""
+        """Execute a declarative Task DAG flow across target hosts.
+
+        Note: loading a ``.py`` flow file executes its Python code locally.
+        """
         try:
             flow_obj = coerce_to_flow(resolve_flow_spec(spec), mode=mode)
             expected_plan: FleetChangePlan | None = None
@@ -221,7 +238,7 @@ def register_flow_commands(
                     plan_path.read_text(encoding="utf-8")
                 )
         except Exception as exc:
-            renderer.print_error_and_exit(exc, title="Flow Load Error")
+            renderer.print_error_and_exit(exc, title="Flow Load Error", output_format=output_format)
             return
 
         tag_list = (
@@ -288,7 +305,7 @@ def register_flow_commands(
                 if not report.ok:
                     sys.exit(1)
             except Exception as exc:
-                renderer.print_error_and_exit(exc, title="Flow Execution Error")
+                renderer.print_error_and_exit(exc, title="Flow Execution Error", output_format=output_format)
 
         asyncio.run(_execute())
 
@@ -354,11 +371,11 @@ def register_flow_commands(
             Parameter(name=["--verbose", "-v"], negative="", help="Verbose logging"),
         ] = False,
     ) -> None:
-        """Build a read-only FleetChangePlan with unified diffs and optional drift detection."""
+        """Build a read-only FleetChangePlan with unified diffs (loading .py executes local Python code)."""
         try:
             flow_obj = coerce_to_flow(resolve_flow_spec(spec), mode=mode)
         except Exception as exc:
-            renderer.print_error_and_exit(exc, title="Flow Load Error")
+            renderer.print_error_and_exit(exc, title="Flow Load Error", output_format=output_format)
             return
 
         tag_list = (
@@ -442,7 +459,7 @@ def register_flow_commands(
                 if check_drift and fleet_plan.has_drift:
                     sys.exit(2)
             except Exception as exc:
-                renderer.print_error_and_exit(exc, title="Flow Plan Error")
+                renderer.print_error_and_exit(exc, title="Flow Plan Error", output_format=output_format)
 
         asyncio.run(_execute_plan())
 
@@ -457,12 +474,12 @@ def register_flow_commands(
             Parameter(name=["--format", "-f"], help="Output format: tree, json"),
         ] = "tree",
     ) -> None:
-        """Validate and inspect the topological layers and dependencies of a Flow."""
+        """Validate and inspect the topological layers of a Flow (loading .py executes local Python code)."""
         try:
             flow_obj = resolve_flow_spec(spec)
             flow_obj.validate()
         except Exception as exc:
-            renderer.print_error_and_exit(exc, title="Flow Inspect Error")
+            renderer.print_error_and_exit(exc, title="Flow Inspect Error", output_format=output_format)
             return
 
         if output_format == "json":
@@ -504,22 +521,28 @@ def register_flow_commands(
             Parameter(name=["--format", "-f"], help="Output format: table, json"),
         ] = "table",
     ) -> None:
-        """List all @task and Flow objects defined in a Python file or module."""
+        """List all @task and Flow objects in a module or file (loading .py executes local Python code)."""
         try:
             module = _load_python_module(target)
         except Exception as exc:
-            renderer.print_error_and_exit(exc, title="Flow List Error")
+            renderer.print_error_and_exit(exc, title="Flow List Error", output_format=output_format)
             return
 
         flows: list[tuple[str, Flow]] = []
+        seen_flow_ids: set[int] = set()
         tasks: list[tuple[str, Task[Any, Any]]] = []
         for attr_name, val in vars(module).items():
             if attr_name.startswith("_"):
                 continue
+            resolved_flow: Flow | None = None
             if isinstance(val, SyncFlow):
-                flows.append((attr_name, val._async_flow))
+                resolved_flow = val._async_flow
             elif isinstance(val, Flow):
-                flows.append((attr_name, val))
+                resolved_flow = val
+            if resolved_flow is not None:
+                if id(resolved_flow) not in seen_flow_ids:
+                    seen_flow_ids.add(id(resolved_flow))
+                    flows.append((attr_name, resolved_flow))
             elif isinstance(val, Task):
                 tasks.append((attr_name, val))
 

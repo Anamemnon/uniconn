@@ -652,7 +652,7 @@ async def test_shell_session_non_posix_and_resync_after_timeout() -> None:
         nonlocal call_idx
         call_idx += 1
         if call_idx == 1:
-            await asyncio.sleep(0.3)
+            await asyncio.Event().wait()
             return "stale slow output\n"
         m = re.search(r"(__UNICONN_[A-Za-z0-9]+__)", written[-1])
         assert m is not None

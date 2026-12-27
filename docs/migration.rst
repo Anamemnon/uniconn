@@ -90,10 +90,10 @@ Instead of debugging YAML indentation, Jinja2-in-YAML quoting issues, and slow 1
      - CLI Equivalent
    * - ``ansible.builtin.setup`` (Facts)
      - ``await conn.gather_facts()``
-     - ``uniconn gather-facts``
+     - ``uniconn facts``
    * - ``ansible.builtin.apt`` / ``dnf`` / ``apk``
      - ``await conn.state.ensure_package("nginx", state="present")``
-     - ``uniconn ensure-package``
+     - —
    * - ``ansible.builtin.service`` / ``systemd``
      - ``await conn.state.ensure_service("nginx", state="started", enabled=True)``
      - ``uniconn ensure-unit``
@@ -102,7 +102,7 @@ Instead of debugging YAML indentation, Jinja2-in-YAML quoting issues, and slow 1
      - ``uniconn upload``
    * - ``ansible.builtin.template``
      - ``await conn.files.write_template("/etc/app.conf", "app.j2", context={...})``
-     - ``uniconn write-template``
+     - ``uniconn template``
    * - ``ansible.builtin.lineinfile``
      - ``await conn.state.ensure_line("/etc/ssh/sshd_config", "PermitRootLogin no", regex=r"^PermitRootLogin")``
      - —

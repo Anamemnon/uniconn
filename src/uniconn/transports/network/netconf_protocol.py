@@ -105,6 +105,8 @@ class NetconfFrameCodec:
         if version == "1.0":
             return raw_bytes + NETCONF_DELIM_10
         octet_len = len(raw_bytes)
+        if octet_len == 0:
+            return NETCONF_END_CHUNKS_11
         header = f"\n#{octet_len}\n".encode("ascii")
         return header + raw_bytes + NETCONF_END_CHUNKS_11
 

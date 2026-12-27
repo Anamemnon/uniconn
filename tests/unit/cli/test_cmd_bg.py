@@ -281,3 +281,93 @@ class TestBgKill:
         """Без --session-id и --pool-id --all команда завершается с ошибкой."""
         result = runner.invoke(cli_app, ["bg-kill", "ssh://host"])
         assert result.exit_code != 0
+
+    def test_rejects_invalid_session_id(self, cli_app, runner):
+        """bg-logs, bg-status и bg-kill отклоняют невалидные session_id, pool_id и backend, но принимают windows_job."""
+        from uniconn.cli.cmd_diag import _build_diag_config
+        from uniconn.exceptions import ConfigurationError
+
+        res_logs = runner.invoke(cli_app, ["bg-logs", "ssh://host", "-s", "../etc/passwd"])
+        assert res_logs.exit_code != 0
+        res_kill = runner.invoke(cli_app, ["bg-kill", "ssh://host", "-s", "bad;id"])
+        assert res_kill.exit_code != 0
+        res_pool = runner.invoke(cli_app, ["bg-status", "ssh://host", "--pool-id", "../bad"])
+        assert res_pool.exit_code != 0
+        res_backend = runner.invoke(cli_app, ["bg-status", "ssh://host", "--backend", "invalid"])
+        assert res_backend.exit_code != 0
+
+        res_bad_fmt = runner.invoke(cli_app, ["diag", "local://", "--archive-format", "tar.zst", "-f", "json"])
+        assert res_bad_fmt.exit_code != 0
+        diag_base: dict[str, object] = {
+            "config_file": None,
+            "facts_file": None,
+            "commands": None,
+            "static_files": None,
+            "streams": None,
+            "mode": "auto",
+            "watch_rules": None,
+            "out_dir": "./diag",
+            "archive_path": None,
+            "sha256": False,
+            "forward_to": None,
+            "forward_remote_dir": None,
+            "checkpoint_interval": None,
+            "name_template": None,
+            "no_pre_facts": False,
+            "no_post_facts": False,
+        }
+        assert _build_diag_config(**diag_base, archive_format="tar").archive_format == "tar"
+        assert _build_diag_config(**diag_base, archive_format="tgz").archive_format == "tgz"
+        import pytest
+
+        with pytest.raises(ConfigurationError, match="archive-format"):
+            _build_diag_config(**diag_base, archive_format="tar.zst")
+
+        from unittest.mock import AsyncMock
+
+        from uniconn.background._backends import WindowsJobBackend
+
+        conn_cls, win_conn = make_connection_mock(run_side_effect=[make_result(stdout="")])
+        win_conn.transport_name = "winrm"
+        with (
+            patch("uniconn.cli.Connection", conn_cls),
+            patch("uniconn.cli.cmd_bg.resolve_backend", new=AsyncMock(return_value=WindowsJobBackend())),
+        ):
+            res_win = runner.invoke(cli_app, ["bg-status", "winrm://host", "--backend", "windows_job"])
+        assert "Invalid --backend" not in res_win.stderr
+        assert res_win.exit_code == 0, res_win.stderr
+
+
+def test_cli_flow_requires_name_when_multiple_flows(tmp_path) -> None:
+    """resolve_flow_spec и flow list дедуплицируют алиасы/SyncFlow и игнорируют _private Flow."""
+    import pytest
+
+    from uniconn.cli.cmd_flow import resolve_flow_spec
+    from uniconn.exceptions import ConfigurationError
+
+    alias_file = tmp_path / "alias_flow.py"
+    alias_file.write_text(
+        "from uniconn.orchestration import Flow, task\n"
+        "@task\n"
+        "async def t1(ctx): return 1\n"
+        "_internal = Flow(name='internal', tasks=[t1])\n"
+        "f1 = Flow(name='solo', tasks=[t1])\n"
+        "f_alias = f1\n"
+        "f_sync = f1.to_sync()\n",
+        encoding="utf-8",
+    )
+    assert resolve_flow_spec(str(alias_file)).name == "solo"
+
+    flow_file = tmp_path / "multi_flows.py"
+    flow_file.write_text(
+        "from uniconn.orchestration import Flow, task\n"
+        "@task\n"
+        "async def t1(ctx): return 1\n"
+        "f1 = Flow(name='alpha', tasks=[t1])\n"
+        "f2 = Flow(name='beta', tasks=[t1])\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="Multiple Flow objects"):
+        resolve_flow_spec(str(flow_file))
+    resolved = resolve_flow_spec(f"{flow_file}:beta")
+    assert resolved.name == "beta"

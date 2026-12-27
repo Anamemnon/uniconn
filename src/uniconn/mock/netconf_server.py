@@ -6,12 +6,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import math
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, Self
+from xml.sax.saxutils import escape as _xml_escape
+from xml.sax.saxutils import quoteattr as _xml_quoteattr
 
 import asyncssh
 
+from .._utils import await_task_gracefully
 from ..core.bridge import EventLoopPortal, SyncProxyMixin, sync_method
 from ..transports.network.base import (
     apply_yang_edit,
@@ -34,6 +38,7 @@ from ..transports.network.netconf_protocol import (
     XPATH_CAP,
     NetconfFrameCodec,
 )
+from .config import _DEFAULT_MAX_HISTORY, append_capped, close_active_writers
 from .facade import _get_ephemeral_host_key
 
 DEFAULT_NETCONF_SERVER_CAPABILITIES: tuple[str, ...] = (
@@ -87,12 +92,17 @@ class _NetconfServerSSHInterface(asyncssh.SSHServer):
 
     def __init__(self, server: MockNetconfServer) -> None:
         self._server = server
+        self._conn: asyncssh.SSHServerConnection | None = None
 
     def connection_made(self, conn: asyncssh.SSHServerConnection) -> None:
+        self._conn = conn
         self._server._active_connections.add(conn)
 
     def connection_lost(self, exc: Exception | None) -> None:
         _ = exc
+        if self._conn is not None:
+            self._server._active_connections.discard(self._conn)
+            self._conn = None
 
     def begin_auth(self, username: str) -> bool:
         _ = username
@@ -282,13 +292,15 @@ class MockNetconfServer:
             return self._error_reply(msg_id, "missing-element", "Empty RPC"), False, []
 
         op_name = strip_xml_ns(op_elem.tag)
-        self.history.append(
+        append_capped(
+            self.history,
             {
                 "session_id": session_id,
                 "message_id": msg_id,
                 "operation": op_name,
                 "raw": raw_frame.decode("utf-8", errors="replace"),
-            }
+            },
+            _DEFAULT_MAX_HISTORY,
         )
 
         if op_name == "close-session":
@@ -388,7 +400,9 @@ class MockNetconfServer:
             for child in op_elem:
                 if strip_xml_ns(child.tag) == "confirm-timeout" and child.text:
                     with contextlib.suppress(ValueError):
-                        timeout_sec = float(child.text.strip())
+                        parsed_timeout = float(child.text.strip())
+                        if math.isfinite(parsed_timeout) and parsed_timeout > 0:
+                            timeout_sec = parsed_timeout
 
             if is_confirmed:
                 if self._pre_confirmed_running is None:
@@ -533,11 +547,11 @@ class MockNetconfServer:
 
     @staticmethod
     def _ok_reply(msg_id: str) -> str:
-        return f'<rpc-reply message-id="{msg_id}" xmlns="{NETCONF_BASE_NS}"><ok/></rpc-reply>'
+        return f'<rpc-reply message-id={_xml_quoteattr(str(msg_id))} xmlns="{NETCONF_BASE_NS}"><ok/></rpc-reply>'
 
     @staticmethod
     def _data_reply(msg_id: str, data_xml: str) -> str:
-        return f'<rpc-reply message-id="{msg_id}" xmlns="{NETCONF_BASE_NS}">{data_xml}</rpc-reply>'
+        return f'<rpc-reply message-id={_xml_quoteattr(str(msg_id))} xmlns="{NETCONF_BASE_NS}">{data_xml}</rpc-reply>'
 
     @staticmethod
     def _error_reply(
@@ -548,17 +562,17 @@ class MockNetconfServer:
         lock_session_id: str | None = None,
     ) -> str:
         info_xml = (
-            f"<error-info><session-id>{lock_session_id}</session-id></error-info>"
+            f"<error-info><session-id>{_xml_escape(str(lock_session_id))}</session-id></error-info>"
             if lock_session_id
             else ""
         )
         return (
-            f'<rpc-reply message-id="{msg_id}" xmlns="{NETCONF_BASE_NS}">'
+            f'<rpc-reply message-id={_xml_quoteattr(str(msg_id))} xmlns="{NETCONF_BASE_NS}">'
             "<rpc-error>"
             "<error-type>protocol</error-type>"
-            f"<error-tag>{error_tag}</error-tag>"
+            f"<error-tag>{_xml_escape(str(error_tag))}</error-tag>"
             "<error-severity>error</error-severity>"
-            f"<error-message>{message}</error-message>"
+            f"<error-message>{_xml_escape(str(message))}</error-message>"
             f"{info_xml}"
             "</rpc-error>"
             "</rpc-reply>"
@@ -584,13 +598,14 @@ class MockNetconfServer:
         return self
 
     async def stop(self) -> None:
-        """Остановить сервер NETCONF и закрыть все соединения."""
+        """Остановить сервер NETCONF, отменить таймер confirmed-commit и закрыть все соединения."""
+        timer_task = self._confirm_timer_task
         self._cancel_confirmed_timer()
+        if timer_task is not None and not timer_task.done():
+            await await_task_gracefully(timer_task)
         if self._server is not None:
             self._server.close()
-            for conn in list(self._active_connections):
-                conn.close()
-            self._active_connections.clear()
+            await close_active_writers(self._active_connections, timeout=1.0)
             await self._server.wait_closed()
             self._server = None
 

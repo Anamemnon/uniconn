@@ -7,7 +7,7 @@ import asyncio
 import re
 import sys
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, cast, get_args
 
 from .._logging import get_logger
 from ..background._diagnostic import (
@@ -17,7 +17,7 @@ from ..background._diagnostic import (
 )
 from ..background._log_pipeline import ArchiveFormat, resolve_watch_rules
 from ..background._naming import sanitize_name
-from ..exceptions import HardwareFaultDetectedError
+from ..exceptions import ConfigurationError, HardwareFaultDetectedError
 from ..services.facts_models import (
     CustomCommandSpec,
     FactSpec,
@@ -81,6 +81,11 @@ def _build_diag_config(
     if no_post_facts:
         updates["gather_post_facts"] = False
     if archive_format is not None:
+        valid_formats = get_args(ArchiveFormat)
+        if archive_format not in valid_formats:
+            raise ConfigurationError(
+                f"Invalid --archive-format {archive_format!r}; expected one of: {', '.join(valid_formats)}"
+            )
         updates["archive_format"] = cast(ArchiveFormat, archive_format)
     if archive_path is not None:
         updates["archive_path"] = archive_path
@@ -129,7 +134,11 @@ def _build_diag_config(
             )
         )
 
-    eff_mode = mode if mode in ("auto", "stream", "background", "poll") else "auto"
+    if mode not in ("auto", "stream", "background", "poll"):
+        raise ConfigurationError(
+            f"Invalid --mode {mode!r}; expected one of: auto, stream, background, poll"
+        )
+    eff_mode = mode
     extra_streams: list[StreamSourceSpec] = list(base_cfg.streams)
     for raw_s in streams or []:
         name, cmd_str = _split_named_arg(raw_s)
@@ -257,9 +266,9 @@ async def _exec_diag(
         if output_format == "json" and sess_ref is not None and sess_ref.result is not None:
             print_json(console, sess_ref.result.to_manifest_dict())
             sys.exit(1)
-        renderer.print_error_and_exit(exc)
+        renderer.print_error_and_exit(exc, output_format=output_format)
     except Exception as exc:
-        renderer.print_error_and_exit(exc)
+        renderer.print_error_and_exit(exc, output_format=output_format)
 
 
 def register_diag_commands(app: Any, console: Any, renderer: CLIOutputRenderer) -> None:
@@ -366,25 +375,31 @@ def register_diag_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
         ] = False,
     ) -> None:
         """Collect static server diagnostics, stream runtime logs, forward backups, and build archive."""
-        cfg = _build_diag_config(
-            config_file=config,
-            facts_file=facts_file,
-            commands=cmd,
-            static_files=static_file,
-            streams=stream,
-            mode=mode,
-            watch_rules=watch_rule,
-            out_dir=out_dir,
-            archive_format=archive_format,
-            archive_path=archive_path,
-            sha256=sha256,
-            forward_to=forward_to,
-            forward_remote_dir=forward_remote_dir,
-            checkpoint_interval=checkpoint_interval,
-            name_template=name_template,
-            no_pre_facts=no_pre_facts,
-            no_post_facts=no_post_facts,
-        )
+        try:
+            cfg = _build_diag_config(
+                config_file=config,
+                facts_file=facts_file,
+                commands=cmd,
+                static_files=static_file,
+                streams=stream,
+                mode=mode,
+                watch_rules=watch_rule,
+                out_dir=out_dir,
+                archive_format=archive_format,
+                archive_path=archive_path,
+                sha256=sha256,
+                forward_to=forward_to,
+                forward_remote_dir=forward_remote_dir,
+                checkpoint_interval=checkpoint_interval,
+                name_template=name_template,
+                no_pre_facts=no_pre_facts,
+                no_post_facts=no_post_facts,
+            )
+        except Exception as exc:
+            renderer.print_error_and_exit(
+                exc, title="Diagnostic Config Error", output_format=output_format
+            )
+            return
         host_uris = list(uris)
         if not host_uris and not inventory:
             host_uris = ["local://"]

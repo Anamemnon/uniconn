@@ -6,11 +6,14 @@ from __future__ import annotations
 import asyncio
 import shlex
 import sys
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, cast, get_args
 
 from .._logging import get_logger
+from .._utils import validate_safe_identifier
 from ..background._backends import BackgroundBackendType, resolve_backend
 from .renderers import CLIOutputRenderer, Parameter, Table, box, print_json
+
+_VALID_BG_BACKENDS = frozenset(get_args(BackgroundBackendType))
 
 
 def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) -> None:
@@ -35,7 +38,7 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
             str,
             Parameter(
                 name=["--backend", "-b"],
-                help="Background backend: auto, tmux, screen, nohup",
+                help="Background backend: auto, tmux, screen, nohup, windows_job",
             ),
         ] = "auto",
         instances: Annotated[
@@ -63,10 +66,18 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
             console.print("[red]ERROR:[/red] at least one --command is required")
             sys.exit(1)
 
+        if backend not in _VALID_BG_BACKENDS:
+            renderer.print_error_and_exit(
+                ValueError(f"Invalid --backend {backend!r}; expected one of: {', '.join(sorted(_VALID_BG_BACKENDS))}"),
+                title="Invalid Option",
+            )
+            return
+
         async def _execute() -> None:
             from ..background import BackgroundPool
 
             logger = get_logger("uniconn.cli", level="DEBUG" if verbose else "INFO")
+            pool: Any = None
             try:
                 if config is not None:
                     pool = BackgroundPool.from_file(config, logger=logger)
@@ -109,10 +120,14 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
                         console.print(
                             f"[cyan]{event.session_id}[/cyan] {event.line.rstrip()}"
                         )
-
-                await pool.disconnect()
             except Exception as e:
                 renderer.print_error_and_exit(e, title="Exception")
+            finally:
+                if pool is not None:
+                    try:
+                        await pool.disconnect()
+                    except Exception as disc_exc:
+                        logger.debug("Ignored error during BackgroundPool.disconnect(): %s", disc_exc)
 
         asyncio.run(_execute())
 
@@ -127,7 +142,7 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
             str,
             Parameter(
                 name=["--backend", "-b"],
-                help="Background backend: auto, tmux, screen, nohup",
+                help="Background backend: auto, tmux, screen, nohup, windows_job",
             ),
         ] = "auto",
         follow: Annotated[
@@ -147,6 +162,15 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
         ] = False,
     ) -> None:
         """Read logs of a background session."""
+        try:
+            validate_safe_identifier(session_id, label="session_id")
+            if backend not in _VALID_BG_BACKENDS:
+                raise ValueError(
+                    f"Invalid --backend {backend!r}; expected one of: {', '.join(sorted(_VALID_BG_BACKENDS))}"
+                )
+        except ValueError as exc:
+            renderer.print_error_and_exit(exc, title="Invalid Option")
+            return
         default_log_path = f"/tmp/{session_id}.log"
 
         async def _resolve_artifact_dir(conn: Any, filename: str) -> str | None:
@@ -188,7 +212,7 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
                             )
                             sys.exit(1)
                         if result.stdout:
-                            console.print(result.stdout)
+                            console.print(result.stdout, markup=False)
                         return
 
                     session = BackgroundSession(
@@ -228,7 +252,7 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
             str,
             Parameter(
                 name=["--backend", "-b"],
-                help="Background backend: auto, tmux, screen, nohup",
+                help="Background backend: auto, tmux, screen, nohup, windows_job",
             ),
         ] = "auto",
         output_format: Annotated[
@@ -240,7 +264,20 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
         ] = False,
     ) -> None:
         """Show status of background sessions on the host."""
-        prefix = f"uniconn_{pool_id}" if pool_id else "uniconn_"
+        if backend not in _VALID_BG_BACKENDS:
+            renderer.print_error_and_exit(
+                ValueError(f"Invalid --backend {backend!r}; expected one of: {', '.join(sorted(_VALID_BG_BACKENDS))}"),
+                title="Invalid Option",
+                output_format=output_format,
+            )
+            return
+        if pool_id is not None:
+            try:
+                validate_safe_identifier(pool_id, label="pool_id")
+            except ValueError as exc:
+                renderer.print_error_and_exit(exc, title="Invalid Pool ID", output_format=output_format)
+                return
+        prefix = f"uniconn_{pool_id}_" if pool_id else "uniconn_"
 
         async def _execute() -> None:
             logger = get_logger("uniconn.cli", level="DEBUG" if verbose else "INFO")
@@ -293,7 +330,7 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
 
                 console.print(table)
             except Exception as e:
-                renderer.print_error_and_exit(e, title="Exception")
+                renderer.print_error_and_exit(e, title="Exception", output_format=output_format)
 
         asyncio.run(_execute())
 
@@ -313,7 +350,7 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
             str,
             Parameter(
                 name=["--backend", "-b"],
-                help="Background backend: auto, tmux, screen, nohup",
+                help="Background backend: auto, tmux, screen, nohup, windows_job",
             ),
         ] = "auto",
         all_sessions: Annotated[
@@ -340,6 +377,24 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
         if session_id is None and not (pool_id and all_sessions):
             console.print("[red]ERROR:[/red] specify --session-id or --pool-id with --all")
             sys.exit(1)
+        if backend not in _VALID_BG_BACKENDS:
+            renderer.print_error_and_exit(
+                ValueError(f"Invalid --backend {backend!r}; expected one of: {', '.join(sorted(_VALID_BG_BACKENDS))}"),
+                title="Invalid Option",
+            )
+            return
+        if pool_id is not None:
+            try:
+                validate_safe_identifier(pool_id, label="pool_id")
+            except ValueError as exc:
+                renderer.print_error_and_exit(exc, title="Invalid Pool ID")
+                return
+        if session_id is not None:
+            try:
+                validate_safe_identifier(session_id, label="session_id")
+            except ValueError as exc:
+                renderer.print_error_and_exit(exc, title="Invalid Session ID")
+                return
 
         async def _execute() -> None:
             from ..background import BackgroundSession
@@ -370,7 +425,7 @@ def register_bg_commands(app: Any, console: Any, renderer: CLIOutputRenderer) ->
                             probe_pid = (
                                 f'for p in "${{XDG_RUNTIME_DIR:-/nonexistent}}"/uniconn_*/{q_pid} '
                                 f"/tmp/uniconn_*/{q_pid} {shlex.quote(f'/tmp/uniconn_{sid}.pid')}; do "
-                                'if [ -f "$p" ] && [ ! -L "$p" ]; then dirname "$p"; break; fi; done'
+                                'if [ -f "$p" ] && [ ! -L "$p" ] && [ -O "$p" ]; then dirname "$p"; break; fi; done'
                             )
                             pid_res = await conn.run(probe_pid, raise_on_error=False)
                             cand = (

@@ -34,6 +34,9 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
       - name: Install dependencies
         run: uv sync --all-extras --dev
+      - name: Verify Lockfile Consistency
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        run: uv lock --check
       - name: Lint and Typecheck
         run: uv run poe check
       - name: Run Unit Tests
@@ -43,25 +46,72 @@ jobs:
         run: uv run python -m benchmarks.overhead_bench -n 100 -w 10 --check-thresholds
       - name: Verify Sphinx Documentation Build (Strict -W)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        env:
+          UNICONN_DOCS_OFFLINE: "1"
         run: uv run poe docs-check
       - name: Build and Verify PyPI Distribution Artifacts
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
         run: |
-          rm -rf dist
+          rm -rf dist /tmp/uniconn-smoke
           uv build
           uv run python -c "
-          import glob, tarfile, zipfile
-          forbidden = ('package.json', 'metadata.json', 'main.py', '.claude/', '.cursor/', 'docs/_build/')
+          import glob, posixpath, re, tarfile, zipfile
+          forbidden = (
+              'package.json', 'metadata.json', 'main.py',
+              '.claude/', '.cursor/', '.cursorrules',
+              'benchmarks/', '.coverage', 'docs/_build/',
+              'public/', '.github/', 'dist/',
+          )
+          def _is_bad(name: str) -> bool:
+              norm = name.replace('\\\\', '/')
+              base = posixpath.basename(norm)
+              if re.match(r'^temp_.*\.md$', base):
+                  return True
+              return any(
+                  (norm == f.rstrip('/') or norm.startswith(f) or f'/{f}' in norm)
+                  if f.endswith('/')
+                  else (base == f or norm == f)
+                  for f in forbidden
+              )
           w = sorted(glob.glob('dist/*.whl'))[-1]
           s = sorted(glob.glob('dist/*.tar.gz'))[-1]
           with zipfile.ZipFile(w) as zf:
-              whl_bad = [n for n in zf.namelist() if any(f in n for f in forbidden)]
+              whl_bad = [n for n in zf.namelist() if _is_bad(n)]
           with tarfile.open(s, 'r:gz') as tf:
-              tar_bad = [n for n in tf.getnames() if any(f in n for f in forbidden)]
+              tar_bad = [n for n in tf.getnames() if _is_bad(n)]
           assert not whl_bad, f'Forbidden files in wheel: {whl_bad}'
           assert not tar_bad, f'Forbidden files in sdist: {tar_bad}'
           print('Artifacts verified:', w, s)
           "
+          uv venv /tmp/uniconn-smoke
+          uv pip install --python /tmp/uniconn-smoke/bin/python dist/*.whl
+          /tmp/uniconn-smoke/bin/python -c "import uniconn; print('clean-wheel ok:', uniconn.__version__)"
+          rm -rf /tmp/uniconn-smoke
+      - name: Security Vulnerability Audit (pip-audit)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        run: |
+          uv export --frozen --no-dev --extra all --no-hashes --no-emit-project -o /tmp/uniconn-req.txt
+          uvx pip-audit -r /tmp/uniconn-req.txt
+          rm -f /tmp/uniconn-req.txt
+
+  slow-tests:
+    name: Slow & Coverage Report
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+      - name: Run Slow Tests
+        run: |
+          set +e
+          uv run pytest -m "slow and not integration" -q --tb=short
+          rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 5 ]; then exit "$rc"; fi
+      - name: Coverage Report (Unit)
+        run: uv run pytest tests/unit -m "not integration" --cov=uniconn --cov-report=term-missing:skip-covered -q --tb=short
 
   integration:
     name: Real Protocol Integration (OpenSSH, OPA, NETCONF, gNMI)
@@ -76,7 +126,9 @@ jobs:
       - name: Start Real Protocol Stack
         run: docker compose -f tests/integration/docker-compose.integration.yml up -d --build --wait
       - name: Run Real Protocol Integration Tests
-        run: uv run pytest tests/integration/test_real_protocols.py -m integration -v --tb=short
+        env:
+          CI: "true"
+        run: uv run pytest tests/integration/test_real_protocols.py tests/integration/test_ssh.py -m integration -v --tb=short
       - name: Dump Container Logs on Failure
         if: failure()
         run: |

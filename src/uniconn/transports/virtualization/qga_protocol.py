@@ -16,6 +16,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from typing import Any, Protocol, runtime_checkable
 
+from ..._utils import validate_cli_operand
 from ...core.resilience import LoopBoundResource
 from ...exceptions import ConnectionError, ExecutionError, FileTransferError, TimeoutError
 from ..base import _iter_async_bytes, subprocess_isolation_kwargs, terminate_subprocess_on_abort
@@ -442,6 +443,9 @@ class SshUnixSocketChannel(StreamQgaChannelBase):
             return self.socket_path
         if not self.vm_name:
             raise ConnectionError("Either 'socket' path or VM name must be provided for remote QGA connection")
+        validate_cli_operand(self.vm_name, label="vm_name")
+        if "/" in self.vm_name or "\\" in self.vm_name or ".." in self.vm_name:
+            raise ValueError(f"Invalid vm_name (path traversal forbidden): {self.vm_name!r}")
 
         q_vm = shlex.quote(self.vm_name)
         probe_cmd = (
@@ -560,6 +564,7 @@ class VirshCommandChannel:
         """Открыть соединение (при удалённом хосте — установить SSH) и проверить ``guest-ping``."""
         if not self.domain:
             raise ConnectionError("VM domain name or UUID is required for virsh QGA backend")
+        validate_cli_operand(self.domain, label="domain")
         if self.ssh_host and self.ssh_host not in ("localhost", "127.0.0.1"):
             import asyncssh
 
@@ -613,6 +618,7 @@ class VirshCommandChannel:
         """Выполнить команду через ``virsh qemu-agent-command``."""
         if not self._open:
             raise ConnectionError("Virsh QGA channel is not connected")
+        validate_cli_operand(self.domain, label="domain")
 
         req_obj: dict[str, Any] = {"execute": command}
         if arguments is not None:

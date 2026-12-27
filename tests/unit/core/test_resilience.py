@@ -19,6 +19,7 @@ from uniconn import (
     ConnectionPool,
     RateLimiter,
     RateLimitMiddleware,
+    Result,
     SSHSessionPool,
     TimeoutError,
 )
@@ -418,7 +419,7 @@ async def test_circuit_breaker_half_open_release_and_epoch_guard() -> None:
     """Cancellation in HALF_OPEN releases the slot and stale epochs cannot close/open the breaker."""
     import asyncio
 
-    from uniconn import CommandRequest, Connection, Result
+    from uniconn import CommandRequest, Connection
     from uniconn.core._middlewares import CircuitBreakerMiddleware, RetryMiddleware
 
     cb = CircuitBreaker(failure_threshold=1, recovery_timeout=0.05, half_open_max_calls=1)
@@ -473,5 +474,77 @@ async def test_circuit_breaker_half_open_release_and_epoch_guard() -> None:
             _fail_once,
         )
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_pool_use_conn_and_stream_do_not_leak_half_open_slot() -> None:
+    """ConnectionPool._use_conn does not self-deadlock on HALF_OPEN and stream releases probe on early break."""
+    import asyncio
+
+    from uniconn._logging import SecretMaskingFilter, mask_uri_secrets
+    from uniconn._utils import short_host_name
+    from uniconn.core._regex_safety import validate_safe_regex
+
+    # 1. ConnectionPool._use_conn in HALF_OPEN must let the first command succeed and close CB
+    c = Connection.from_uri("local://?host=ho-pool", retry_attempts=1)
+    c._transport.run = AsyncMock(return_value=Result(exit_code=0, stdout="ok", stderr="", duration=0.0, command="ok"))  # type: ignore[method-assign]
+    pool = ConnectionPool([c], circuit_breaker=True, failure_threshold=1, recovery_timeout=0.05)
+    cb = pool.circuit_breakers["ho-pool"]
+    cb.record_failure()
+    await asyncio.sleep(0.08)
+    assert cb.state == CircuitState.HALF_OPEN
+    res = await pool.map("echo ok")
+    assert res[0].ok is True
+    assert cb.state == CircuitState.CLOSED
+    await pool.close()
+
+    # 2. CommandPipeline stream early break releases HALF_OPEN slot
+    sc = Connection.local()
+    sc.circuit_breaker = CircuitBreaker(failure_threshold=1, recovery_timeout=0.05, half_open_max_calls=1)
+    sc.circuit_breaker.record_failure()
+    await asyncio.sleep(0.08)
+
+    async def _two_lines(*_a: object, **_kw: object):
+        yield "line1\n"
+        yield "line2\n"
+
+    import contextlib
+
+    sc._transport.stream = _two_lines  # type: ignore[method-assign]
+    async with contextlib.aclosing(sc.stream("echo hi")) as stream:
+        async for line in stream:
+            assert line == "line1\n"
+            break
+    assert sc.circuit_breaker.state == CircuitState.HALF_OPEN
+    assert sc.circuit_breaker.allow_request() is True
+    await sc.close()
+
+    # 3. _force_dry_run propagates via clone/with_overrides and dry_run pool
+    dry_pool = ConnectionPool(["local://?host=dp"], dry_run=True)
+    dry_conn = Connection.local(dry_run=True)
+    dry_conn._force_dry_run = True
+    cloned = dry_conn.with_overrides(dry_run=False)
+    assert cloned._force_dry_run is True
+    assert cloned._effective_dry_run(False) is True
+    built = dry_pool._build_conn("local://?host=dp")
+    assert built._force_dry_run is True
+    await dry_pool.close()
+
+    # 4. mask_uri_secrets / SecretMaskingFilter / short_host_name handle '@' in query/path and PVE user@realm
+    assert mask_uri_secrets("ssh://admin:pass@example.com/path?email=a@b.com") == (
+        "ssh://admin:***REDACTED***@example.com/path?email=a@b.com"
+    )
+    assert mask_uri_secrets("https://example.com:8443/@user/profile") == "https://example.com:8443/@user/profile"
+    assert SecretMaskingFilter._mask_string("pve://root@pam:secret@10.0.0.1:8006/api") == (
+        "pve://***:***@10.0.0.1:8006/api"
+    )
+    assert short_host_name("https://example.com:8443/@user/profile") == "example.com"
+
+    # 5. validate_safe_regex handles negative-only inline flag group (?-i:...)
+    import re
+
+    with pytest.raises(ValueError):
+        validate_safe_regex("((?-i:a|a))+")
+    validate_safe_regex("(?-i:a|A)+", flags=re.IGNORECASE)
 
 

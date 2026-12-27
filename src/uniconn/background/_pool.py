@@ -197,7 +197,9 @@ class BackgroundPool:
         """Создать ForwardHandler из URI вида ``sftp://host/path``."""
         parsed = urlparse(forward_to)
         if not parsed.netloc:
-            self._logger.warning(f"Некорректный forward_to URI: {forward_to!r}")
+            from .._logging import mask_uri_secrets
+
+            self._logger.warning(f"Некорректный forward_to URI: {mask_uri_secrets(forward_to)!r}")
             return None
         try:
             base_uri = urlunparse((parsed.scheme, parsed.netloc, "", "", "", ""))

@@ -8,14 +8,14 @@ from pathlib import Path
 from typing import Any, Self
 
 from ..core.bridge import EventLoopPortal, SyncProxyMixin, sync_method
-from ..exceptions import ConfigurationError
+from ..exceptions import OptionalDependencyError
 from ..transports.replay.models import (
     _POSIX_MARKER_CMD_RE,
     _POSIX_MARKER_TRAILER_RE,
     Cassette,
     RecordedShellInteraction,
 )
-from .config import CassetteInteractionMatcher, MockRequestEvent, MockServerConfig
+from .config import CassetteInteractionMatcher, MockRequestEvent, MockServerConfig, close_active_writers
 
 try:
     import telnetlib3
@@ -29,13 +29,14 @@ class MockTelnetServer:
     def __init__(self, config: MockServerConfig) -> None:
         """Инициализировать Mock Telnet-сервер."""
         if telnetlib3 is None:
-            raise ConfigurationError(
+            raise OptionalDependencyError(
                 "telnetlib3 is required for MockTelnetServer. Install with: pip install uniconn[telnet]"
             )
         self.config = config
         self._cassette = config.load_cassette()
         self.matcher = CassetteInteractionMatcher(config, self._cassette)
         self._server: Any = None
+        self._active_writers: set[Any] = set()
         self._port: int = config.port
 
     @classmethod
@@ -114,9 +115,15 @@ class MockTelnetServer:
         """Обработчик клиентской Telnet-сессии."""
         shell_interaction: RecordedShellInteraction | None = self.matcher.match_shell_session()
         consumed_steps: set[int] = set()
+        self._active_writers.add(writer)
 
         try:
-            if not self.config.allow_any_auth or self.config.username or self.config.password:
+            require_auth = (
+                not self.config.allow_any_auth
+                or self.config.username is not None
+                or self.config.password is not None
+            )
+            if require_auth:
                 self._write_text(writer, "login: ")
                 await writer.drain()
                 user_line = (await self._read_line(reader)).strip()
@@ -125,7 +132,7 @@ class MockTelnetServer:
                 pass_line = (await self._read_line(reader)).strip()
                 user_ok = self.config.username is None or user_line == self.config.username
                 pass_ok = self.config.password is None or pass_line == self.config.password
-                if not (self.config.allow_any_auth or (user_ok and pass_ok)):
+                if not (user_ok and pass_ok):
                     self.matcher.record_event("auth", f"telnet:{user_line}", matched=False, exit_code=1)
                     self._write_text(writer, "Login incorrect\r\n")
                     await writer.drain()
@@ -169,21 +176,34 @@ class MockTelnetServer:
                         elif next_line:
                             queued_line = next_line
 
-                is_marker = _POSIX_MARKER_CMD_RE.match(stripped) is not None
+                marker_match = _POSIX_MARKER_CMD_RE.match(stripped)
+                is_marker = marker_match is not None
                 out_text, code, matched = self.matcher.resolve_shell_input(
                     stripped,
                     shell_interaction,
                     consumed_steps,
+                    record=False,
                 )
                 last_code = code
-                self.matcher.record_event(
-                    "telnet",
-                    stripped,
-                    matched=matched,
-                    exit_code=code,
-                )
                 if out_text is None:
                     continue
+                if marker_match is not None:
+                    inner_cmd = marker_match.group(1)
+                    if not (inner_cmd.strip() == ":" and not self.config.strict_mode):
+                        self.matcher.record_event(
+                            "telnet",
+                            inner_cmd,
+                            matched=matched,
+                            exit_code=code,
+                            details="posix-marker",
+                        )
+                else:
+                    self.matcher.record_event(
+                        "telnet",
+                        stripped,
+                        matched=matched,
+                        exit_code=code,
+                    )
 
                 if is_marker:
                     self._write_text(writer, out_text)
@@ -197,13 +217,16 @@ class MockTelnetServer:
         except Exception:
             pass
         finally:
+            self._active_writers.discard(writer)
             with contextlib.suppress(Exception):
                 writer.close()
 
     async def start(self) -> Self:
         """Запустить Telnet-сервер на сконфигурированном хосте и порту."""
         if telnetlib3 is None:
-            raise ImportError("telnetlib3 is required to start MockTelnetServer")
+            raise OptionalDependencyError(
+                "telnetlib3 is required to start MockTelnetServer. Install with: pip install uniconn[telnet]"
+            )
         self._server = await telnetlib3.create_server(
             host=self.config.host,
             port=self.config.port,
@@ -215,9 +238,10 @@ class MockTelnetServer:
         return self
 
     async def stop(self) -> None:
-        """Остановить Telnet-сервер и освободить сокет."""
+        """Остановить Telnet-сервер, закрыть активные соединения и освободить сокет."""
         if self._server is not None:
             self._server.close()
+            await close_active_writers(self._active_writers)
             if hasattr(self._server, "wait_closed"):
                 with contextlib.suppress(Exception):
                     await self._server.wait_closed()

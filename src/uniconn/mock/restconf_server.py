@@ -7,6 +7,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import hmac
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any, Self
@@ -21,7 +22,10 @@ from ..transports.network.base import (
     strip_xml_ns,
     xml_to_data,
 )
+from .config import _DEFAULT_MAX_HISTORY, append_capped, close_active_writers
 from .netconf_server import _default_initial_running
+
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 
 
 def _restconf_error_payload(
@@ -103,6 +107,7 @@ class MockRestconfServer:
         )
         self.history: list[dict[str, Any]] = []
         self._server: asyncio.Server | None = None
+        self._active_writers: set[asyncio.StreamWriter] = set()
 
     @property
     def port(self) -> int:
@@ -125,17 +130,23 @@ class MockRestconfServer:
         return self._server is not None
 
     def _check_auth(self, headers: Mapping[str, str]) -> bool:
-        if self.allow_any_auth or (not self.username and not self.token):
+        if self.allow_any_auth or (not self.username and not self.password and not self.token):
             return True
         auth_hdr = headers.get("authorization", "")
         if auth_hdr.startswith("Bearer "):
             tok = auth_hdr[7:].strip()
-            return tok in (self.token, self.password)
+            return bool(self.token) and hmac.compare_digest(
+                tok.encode("utf-8"), self.token.encode("utf-8")
+            )
         if auth_hdr.startswith("Basic "):
             with contextlib.suppress(Exception):
                 decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8")
                 u, p = decoded.split(":", 1)
-                return u == self.username and p == (self.password or "")
+                return hmac.compare_digest(
+                    u.encode("utf-8"), (self.username or "").encode("utf-8")
+                ) and hmac.compare_digest(
+                    p.encode("utf-8"), (self.password or "").encode("utf-8")
+                )
         return False
 
     def _operations_catalog(self) -> dict[str, list[None]]:
@@ -295,14 +306,16 @@ class MockRestconfServer:
                 query_params.setdefault(k, vals[-1])
 
         body_str = data.decode("utf-8", errors="replace") if data else ""
-        self.history.append(
+        append_capped(
+            self.history,
             {
                 "method": method.upper(),
                 "path": url_path,
                 "params": query_params,
                 "body": body_str,
                 "headers": norm_headers,
-            }
+            },
+            _DEFAULT_MAX_HISTORY,
         )
 
         # 1. RFC 8040 Root Discovery (/.well-known/host-meta)
@@ -484,7 +497,9 @@ class MockRestconfServer:
             "ietf-yang-patch:yang-patch" in parsed_body or "yang-patch" in parsed_body
         ):
             patch_obj = parsed_body.get("ietf-yang-patch:yang-patch") or parsed_body.get("yang-patch") or {}
-            for edit_item in patch_obj.get("edit", []):
+            raw_edits = patch_obj.get("edit", [])
+            edits_list = [raw_edits] if isinstance(raw_edits, Mapping) else raw_edits
+            for edit_item in edits_list:
                 if not isinstance(edit_item, Mapping):
                     continue
                 target_sub = str(edit_item.get("target") or "").strip("/")
@@ -498,6 +513,8 @@ class MockRestconfServer:
                     "ok": [None],
                 }
             }
+            if wants_xml:
+                return 200, resp_mime, data_to_xml(status_body, root_tag="yang-patch-status", default_ns=None)
             return 200, resp_mime, json.dumps(status_body)
 
         edit_op = "replace" if m == "PUT" else ("create" if m == "POST" else "merge")
@@ -510,6 +527,7 @@ class MockRestconfServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        self._active_writers.add(writer)
         streams_prefix = f"{self.root.rstrip('/')}/streams"
         try:
             while True:
@@ -521,6 +539,8 @@ class MockRestconfServer:
                     break
                 method, target = parts[0], parts[1]
                 headers: dict[str, str] = {}
+                cl_values: list[str] = []
+                te_values: list[str] = []
                 while True:
                     hline = await reader.readline()
                     if not hline or hline in (b"\r\n", b"\n"):
@@ -528,9 +548,43 @@ class MockRestconfServer:
                     h_str = hline.decode("latin-1").strip()
                     if ":" in h_str:
                         hk, hv = h_str.split(":", 1)
-                        headers[hk.strip().lower()] = hv.strip()
+                        key_low = hk.strip().lower()
+                        val_clean = hv.strip()
+                        if key_low == "content-length":
+                            cl_values.append(val_clean)
+                        elif key_low == "transfer-encoding":
+                            te_values.append(val_clean)
+                        headers[key_low] = val_clean
 
-                content_len = int(headers.get("content-length", "0"))
+                if te_values:
+                    te_tokens = [
+                        tok.strip().lower()
+                        for raw_te in te_values
+                        for tok in raw_te.split(",")
+                        if tok.strip()
+                    ]
+                    if any(tok != "identity" for tok in te_tokens):
+                        writer.write(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                        break
+                    if cl_values:
+                        writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                        break
+                if len(set(cl_values)) > 1:
+                    writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    break
+                raw_cl = cl_values[0] if cl_values else ""
+                if raw_cl and not (raw_cl.isascii() and raw_cl.isdigit()):
+                    writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    break
+                content_len = int(raw_cl) if raw_cl else 0
+                if content_len > MAX_REQUEST_BODY_BYTES:
+                    writer.write(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    break
                 body = await reader.readexactly(content_len) if content_len > 0 else b""
 
                 parsed_url = urlparse(target)
@@ -544,14 +598,16 @@ class MockRestconfServer:
                 )
                 if is_sse_req:
                     sse_params = {k: vals[-1] for k, vals in parse_qs(parsed_url.query).items()}
-                    self.history.append(
+                    append_capped(
+                        self.history,
                         {
                             "method": "GET",
                             "path": url_path,
                             "params": sse_params,
                             "body": "",
                             "headers": headers,
-                        }
+                        },
+                        _DEFAULT_MAX_HISTORY,
                     )
                     sse_hdr = (
                         "HTTP/1.1 200 OK\r\n"
@@ -588,6 +644,7 @@ class MockRestconfServer:
                     401: "Unauthorized",
                     404: "Not Found",
                     409: "Conflict",
+                    413: "Payload Too Large",
                 }.get(status, "OK")
                 http_resp = (
                     f"HTTP/1.1 {status} {reason}\r\n"
@@ -600,6 +657,7 @@ class MockRestconfServer:
         except Exception:
             pass
         finally:
+            self._active_writers.discard(writer)
             with contextlib.suppress(Exception):
                 writer.close()
                 await writer.wait_closed()
@@ -619,9 +677,10 @@ class MockRestconfServer:
         return self
 
     async def stop(self) -> None:
-        """Остановить HTTP-сервер RESTCONF."""
+        """Остановить HTTP-сервер RESTCONF и закрыть активные соединения."""
         if self._server is not None:
             self._server.close()
+            await close_active_writers(self._active_writers)
             await self._server.wait_closed()
             self._server = None
 
@@ -652,7 +711,24 @@ class SyncMockRestconfServer(SyncProxyMixin):
 
     start = sync_method(MockRestconfServer.start)
     stop = sync_method(MockRestconfServer.stop)
-    handle_request = MockRestconfServer.handle_request
+
+    def handle_request(
+        self,
+        method: str,
+        raw_target: str,
+        *,
+        data: bytes | None = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, str, str]:
+        """Делегировать синхронную обработку запроса в ``MockRestconfServer``."""
+        return self._async_target.handle_request(
+            method,
+            raw_target,
+            data=data,
+            params=params,
+            headers=headers,
+        )
 
     @property
     def host(self) -> str:

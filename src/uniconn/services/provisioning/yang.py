@@ -114,13 +114,16 @@ async def ensure_yang(
             or ("candidate" if conn.transport_name == "netconf" else "running")
         )
     )
-    effective_dry_run = conn.dry_run if dry_run is None else dry_run
+    effective_dry_run = conn._effective_dry_run(dry_run)
     desired = _coerce_desired_data(data)
 
     # 1. Читаем текущее состояние узла (если возможно в текущем режиме)
     current_sub: Any = None
     if not effective_dry_run or service._can_inspect_in_dry_run():
-        get_res = await conn.net.get(path=path, datastore=eff_datastore)
+        if conn.transport_name == "netconf" and eff_datastore != "running":
+            get_res = await conn.net.get_config(datastore=eff_datastore, path=path)
+        else:
+            get_res = await conn.net.get(path=path, datastore=eff_datastore)
         if get_res.ok and get_res.data is not None and get_res.data != {}:
             raw_cur = get_res.data
             if (

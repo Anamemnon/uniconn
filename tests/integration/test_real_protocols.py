@@ -1,5 +1,10 @@
 # tests/integration/test_real_protocols.py
-"""Протокольные интеграционные тесты против реальных контейнеров (OpenSSH, OPA, NETCONF, gNMI)."""
+"""Протокольные интеграционные тесты против контейнерного стека.
+
+Матрица покрытия:
+- Реальные серверы: OpenSSH (`sshd`, `MaxSessions=2`), Open Policy Agent (`opa`).
+- Контейнерные протокольные mock-серверы: NETCONF (`MockNetconfServer`), gNMI (`MockGnmiServer`).
+"""
 
 from __future__ import annotations
 
@@ -53,7 +58,10 @@ def _tcp_reachable(uri: str, default_port: int, timeout: float = 1.5) -> bool:
 
 def _require_endpoint(uri: str, default_port: int, label: str) -> None:
     if not _tcp_reachable(uri, default_port):
-        pytest.skip(f"{label} integration service is not reachable at {uri}")
+        msg = f"{label} integration service is not reachable at {uri}"
+        if os.environ.get("CI", "").lower() in ("1", "true", "yes"):
+            pytest.fail(msg)
+        pytest.skip(msg)
 
 
 class TestRealOpenSSHProtocol:
@@ -157,6 +165,15 @@ class TestRealNetworkProtocols:
         async with Connection.from_uri(NETCONF_URI) as conn:
             res = await conn.net.get()
             assert res.ok is True
+            edit_res = await conn.net.edit(
+                {"system": {"hostname": "integration-router"}},
+                datastore="candidate",
+            )
+            assert edit_res.ok is True
+            val_res = await conn.net.validate(source="candidate")
+            assert val_res.ok is True
+            disc_res = await conn.net.discard_changes()
+            assert disc_res.ok is True
 
     @pytest.mark.asyncio
     async def test_gnmi_get_smoke(self) -> None:

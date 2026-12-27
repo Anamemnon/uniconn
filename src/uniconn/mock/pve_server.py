@@ -8,10 +8,11 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .config import _DEFAULT_MAX_HISTORY, append_capped
 from .qga_server import MockQgaServer
 
 
-@dataclass
+@dataclass(slots=True)
 class MockPveResponse:
     """Имитация ответа ``niquests.Response`` для ``PveHttpClient``."""
 
@@ -93,7 +94,7 @@ class MockPveServer:
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> MockPveResponse:
         json_body: dict[str, Any] | None = kwargs.get("json")
-        self.requests_log.append((method.upper(), path, json_body))
+        append_capped(self.requests_log, (method.upper(), path, json_body), _DEFAULT_MAX_HISTORY)
 
         parsed = urlsplit(path)
         clean_path = parsed.path

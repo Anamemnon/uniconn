@@ -101,21 +101,40 @@ def validate_cli_operand(value: str, *, label: str = "argument") -> str:
     return value
 
 
+def has_non_port_colon(authority: str) -> bool:
+    """Определить, содержит ли сегмент до ``/?#`` двоеточие ``user:password``, а не ``host:port`` или IPv6."""
+    if ":" not in authority:
+        return False
+    if authority.startswith("[") and "]" in authority:
+        after = authority.split("]", 1)[1]
+        return not (after == "" or (after.startswith(":") and after[1:].isdigit()))
+    if authority.count(":") == 1:
+        _, maybe_port = authority.split(":", 1)
+        return not maybe_port.isdigit()
+    # Multiple colons: bare IPv6 contains only hex digits and ':'
+    return not all(ch in "0123456789abcdefABCDEF:" for ch in authority)
+
+
 def short_host_name(host_key: str) -> str:
     """Извлечь короткое имя хоста из URI или ключа пула с поддержкой IPv6 (``[::1]:port`` и голого IPv6)."""
     without_scheme = host_key.split("://", 1)[-1]
     sep_pos = next((i for i, ch in enumerate(without_scheme) if ch in ("/", "?", "#")), len(without_scheme))
     head = without_scheme[:sep_pos]
     tail = without_scheme[sep_pos:]
-    # Stop before '=' in tail so query params like '?a=b@c' are not mistaken for userinfo
-    tail_before_eq = tail.split("=", 1)[0]
-    last_at_in_tail = tail_before_eq.rfind("@")
-    if last_at_in_tail != -1:
-        authority = tail[last_at_in_tail + 1 :]
-        for sep in ("/", "?", "#"):
-            authority = authority.split(sep, 1)[0]
-    else:
+    if "@" in head:
         authority = head.rsplit("@", 1)[-1]
+    elif has_non_port_colon(head):
+        # Raw '/', '?', '#' inside user:pass password before '@host'
+        tail_before_eq = tail.split("=", 1)[0]
+        last_at_in_tail = tail_before_eq.rfind("@")
+        if last_at_in_tail != -1:
+            authority = tail_before_eq[last_at_in_tail + 1 :]
+            for sep in ("/", "?", "#"):
+                authority = authority.split(sep, 1)[0]
+        else:
+            authority = head
+    else:
+        authority = head
     if authority.startswith("[") and "]" in authority:
         return authority.split("]", 1)[0] + "]"
     if authority.count(":") > 1:

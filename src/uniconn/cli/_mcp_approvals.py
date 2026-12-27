@@ -26,7 +26,7 @@ def _render_approval_list(console: Any, reqs: list[Any], output_format: str) -> 
         show_header=True,
         header_style="bold cyan",
     )
-    tbl.add_column("ID", style="bold white", width=18)
+    tbl.add_column("ID", style="bold white", no_wrap=True)
     tbl.add_column("Status", width=11)
     tbl.add_column("Risk", width=12)
     tbl.add_column("Host", style="cyan", width=16)

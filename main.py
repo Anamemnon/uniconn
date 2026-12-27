@@ -150,7 +150,7 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def serve_docs(
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: int = 3000,
     *,
     rebuild: bool = False,
@@ -158,6 +158,20 @@ def serve_docs(
     html_dir: Path = _DOCS_HTML_DIR,
 ) -> None:
     """Собрать (при необходимости) и раздать HTML-документацию Sphinx по HTTP."""
+    is_loopback = host.lower() == "localhost"
+    if not is_loopback and host:
+        import ipaddress
+
+        try:
+            is_loopback = ipaddress.ip_address(host.strip("[]")).is_loopback
+        except ValueError:
+            is_loopback = False
+    if not is_loopback:
+        print(
+            f"WARNING: binding docs server to non-loopback address {host!r} exposes docs on the network.",
+            file=sys.stderr,
+            flush=True,
+        )
     ok, message = ensure_sphinx_docs(docs_dir=docs_dir, html_dir=html_dir, rebuild=rebuild)
     handler_cls = _make_docs_handler(html_dir) if ok else _build_fallback_handler(message)
 

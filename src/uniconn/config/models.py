@@ -134,6 +134,9 @@ class ConnectionConfig(BaseModel):
     @property
     def uri_safe(self) -> str:
         """URI без чувствительных данных (для логирования)."""
+        host_str = self.host or ""
+        if host_str.count(":") > 1 and not host_str.startswith("["):
+            host_str = f"[{host_str}]"
         if self.transport in ("serial", "uart"):
             dev = self.host or self.options.get("device") or ""
             baud = self.port or self.options.get("baudrate")
@@ -145,15 +148,14 @@ class ConnectionConfig(BaseModel):
             user_prefix = f"{self.username}@" if self.username else ""
             port_part = f":{self.port}" if self.port else ""
             vm_part = f"/{self.options['vm']}" if self.options.get("vm") else ""
-            return f"{self.transport}://{user_prefix}{self.host or 'localhost'}{port_part}{vm_part}"
+            return f"{self.transport}://{user_prefix}{host_str or 'localhost'}{port_part}{vm_part}"
         if self.transport == "pve":
             user_prefix = f"{self.username}@" if self.username else ""
-            port_part = f":{self.port}" if self.port else ""
             vmid_part = f"/{self.options['vmid']}" if self.options.get("vmid") is not None else ""
-            return f"pve://{user_prefix}{self.host}:{self.port or 8006}{vmid_part}"
+            return f"pve://{user_prefix}{host_str}:{self.port or 8006}{vmid_part}"
         user_prefix = f"{self.username}@" if self.username else ""
         port_suffix = f":{self.port}" if self.port is not None else ""
-        return f"{self.transport}://{user_prefix}{self.host}{port_suffix}"
+        return f"{self.transport}://{user_prefix}{host_str}{port_suffix}"
 
     @classmethod
     def from_uri(

@@ -288,3 +288,45 @@ class TestPytestPluginFixturesAndAutoMarker:
         assert saved.host == "<IP_REDACTED>"
         assert saved.exec_count == 1
 
+
+def test_pytest_plugin_sanitizes_node_name_and_preserves_classmethod(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """_sanitize_test_node_name чистит reserved/небезопасные имена, а patched from_uri сохраняет подклассы."""
+    from uniconn.pytest_plugin import _sanitize_test_node_name, _uniconn_marker_auto_cassette
+
+    assert ".." not in _sanitize_test_node_name("test_foo[a..b:c/d\\e*f?g]")
+    for bad in ('<', '>', ':', '"', '/', '\\', '|', '?', '*', '[', ']'):
+        assert bad not in _sanitize_test_node_name(f"test_{bad}x")
+    assert _sanitize_test_node_name("CON").startswith("_")
+    assert _sanitize_test_node_name("NUL.foo").startswith("_")
+    assert len(_sanitize_test_node_name("a" * 300)) <= 200
+
+    class _SubConn(Connection):
+        pass
+
+    class _SubSyncConn(SyncConnection):
+        pass
+
+    marker = MagicMock()
+    marker.args = (str(tmp_path / "sub.yaml"), "once")
+    marker.kwargs = {"auto_wrap": True}
+    fake_req = MagicMock()
+    fake_req.node.get_closest_marker.return_value = marker
+    fake_req.config.getoption.return_value = None
+    fake_req.path = tmp_path / "test_sub.py"
+
+    gen = _uniconn_marker_auto_cassette.__wrapped__(fake_req, monkeypatch)
+    next(gen)
+    try:
+        assert isinstance(Connection.__dict__["from_uri"], classmethod)
+        sub_c = _SubConn.from_uri("local://")
+        assert isinstance(sub_c, _SubConn)
+        sub_sc = _SubSyncConn.from_uri("local://")
+        assert isinstance(sub_sc, _SubSyncConn)
+        sub_sc.close()
+    finally:
+        with pytest.raises(StopIteration):
+            next(gen)
+

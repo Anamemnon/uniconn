@@ -615,3 +615,48 @@ class TestTransportLoader:
         assert TransportLoader._cache
         TransportLoader.clear_cache()
         assert not TransportLoader._cache
+
+
+def test_secret_backends_error_paths_and_recursive_resolution(tmp_path: Path) -> None:
+    """Покрытие веток ошибок, default, base_dir и рекурсивного разрешения в Env/FileSecretBackend."""
+    from pydantic import SecretStr
+
+    from uniconn.config.secrets import EnvSecretBackend, FileSecretBackend, SecretResolver
+    from uniconn.transports.network.netconf_protocol import NETCONF_END_CHUNKS_11, NetconfFrameCodec
+
+    env_be = EnvSecretBackend()
+    file_be = FileSecretBackend()
+
+    with pytest.raises(ConfigurationError, match="expects an 'env://'"):
+        env_be.resolve("file:///etc/passwd")
+    with pytest.raises(ConfigurationError, match="Empty environment variable"):
+        env_be.resolve("env://")
+    assert env_be.resolve("env://MISSING_VAR?default=fallback", env={}) == "fallback"
+    with pytest.raises(ConfigurationError, match="not set"):
+        env_be.resolve("env://MISSING_VAR", env={})
+
+    with pytest.raises(ConfigurationError, match="expects a 'file://'"):
+        file_be.resolve("env://FOO")
+    with pytest.raises(ConfigurationError, match="Empty file path"):
+        file_be.resolve("file://")
+    secret_file = tmp_path / "tok.txt"
+    secret_file.write_text("my-secret\n", encoding="utf-8")
+    assert file_be.resolve(f"file://{secret_file}", base_dir=tmp_path) == "my-secret"
+    assert file_be.resolve(f"file://{tmp_path / 'missing.txt'}?default=def", base_dir=tmp_path) == "def"
+    with pytest.raises(ConfigurationError, match="Failed to read secret file"):
+        file_be.resolve(f"file://{tmp_path / 'missing.txt'}", base_dir=tmp_path)
+    with pytest.raises(ConfigurationError, match="escapes allowed base_dir"):
+        file_be.resolve("file://../outside.txt", base_dir=tmp_path)
+
+    assert SecretResolver.is_secret_ref(SecretStr("env://FOO")) is True
+    assert SecretResolver.is_secret_ref("plain-value") is False
+    assert SecretResolver.is_secret_ref(123) is False
+    assert SecretResolver.resolve_str("unknown://x") == "unknown://x"
+    resolved = SecretResolver.resolve_value(
+        {"a": SecretStr("env://K"), "b": ["env://K", "plain"], "c": ("env://K", 42)},
+        env={"K": "val"},
+    )
+    assert resolved["a"].get_secret_value() == "val"
+    assert resolved["b"] == ["val", "plain"]
+    assert resolved["c"] == ("val", 42)
+    assert NetconfFrameCodec.encode_frame(b"", version="1.1") == NETCONF_END_CHUNKS_11

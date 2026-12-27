@@ -509,6 +509,8 @@ def clone_connection(
     for attr in ("_hitl_policy", "_approval_manager", "_risk_classifier"):
         if hasattr(conn, attr):
             setattr(new_conn, attr, getattr(conn, attr))
+    if getattr(conn, "_force_dry_run", False):
+        new_conn._force_dry_run = True
 
     for obs in conn.operation_observers:
         attach_fn = getattr(obs, "_attach_connection", None)

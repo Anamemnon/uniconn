@@ -249,6 +249,13 @@ class TestQgaTransportAndMockServer:
             assert args[:5] == ("virsh", "-c", "qemu:///system", "qemu-agent-command", "vm-prod-01")
             await virsh_ch.close()
 
+        bad_virsh = VirshCommandChannel(domain="--destroy")
+        with pytest.raises(ValueError, match="domain"):
+            await bad_virsh.open()
+        bad_virsh._open = True
+        with pytest.raises(ValueError, match="domain"):
+            await bad_virsh.execute("guest-ping")
+
         # 2. Тест SshUnixSocketChannel с автоопределением сокета
         ssh_ch = SshUnixSocketChannel(host="kvm-01", username="root", vm_name="105")
         reader = asyncio.StreamReader()

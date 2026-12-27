@@ -132,6 +132,7 @@ class ConnectionPool:
             if isinstance(target, Connection):
                 if self._dry_run:
                     target._dry_run = True
+                    target._force_dry_run = True
                 if self._auto_diagnostics is not None:
                     target.auto_diagnostics = self._auto_diagnostics
                 if self._rate_limiter is not None and not isinstance(
@@ -508,6 +509,7 @@ class ConnectionPool:
         resolved_key = key or self._target_key(target)
         if self._dry_run and hasattr(conn, "_dry_run"):
             conn._dry_run = True
+            conn._force_dry_run = True
         if self._auto_diagnostics is not None and hasattr(conn, "auto_diagnostics"):
             conn.auto_diagnostics = self._auto_diagnostics
         if self._rate_limiter is not None and not isinstance(
@@ -571,28 +573,42 @@ class ConnectionPool:
 
         key = self._key_for_index(idx, target)
         conn = self._build_conn(target, with_defaults=with_defaults, key=key)
+        if isinstance(target, Connection) and target.transport.is_connected:
+            yield conn
+            return
         cb = getattr(conn, "circuit_breaker", None)
         if not isinstance(cb, CircuitBreaker):
             cb = self._circuit_breakers.get(key)
+        ho_epoch: int | None = None
+        cb_recorded = False
         if isinstance(cb, CircuitBreaker):
             cfg = getattr(conn, "config", None)
             cfg_host = getattr(cfg, "host", None)
             host = cfg_host if isinstance(cfg_host, str) and cfg_host else key
-            cb.check_or_raise(host=host, command="<connect>")
-        if isinstance(target, Connection) and target.transport.is_connected:
-            yield conn
-            return
+            ho_epoch = cb.check_or_raise_with_epoch(host=host, command="<connect>")
         try:
             async with conn as active:
+                # Release any connect-time HALF_OPEN probe before yielding so commands
+                # hitting CircuitBreakerMiddleware on the same cb do not self-deadlock.
+                if isinstance(cb, CircuitBreaker) and ho_epoch is not None and not cb_recorded:
+                    cb.release_half_open(ho_epoch)
+                    ho_epoch = None
                 yield active
-        except Exception as exc:
+        except BaseException as exc:
             from ..core.resilience import is_transient_connection_error
 
-            if isinstance(cb, CircuitBreaker) and is_transient_connection_error(
-                exc, include_os_error=True
+            if (
+                isinstance(exc, Exception)
+                and isinstance(cb, CircuitBreaker)
+                and ho_epoch is not None
+                and is_transient_connection_error(exc, include_os_error=True)
             ):
-                cb.record_failure()
+                cb.record_failure(epoch=ho_epoch)
+                cb_recorded = True
             raise
+        finally:
+            if isinstance(cb, CircuitBreaker) and ho_epoch is not None and not cb_recorded:
+                cb.release_half_open(ho_epoch)
 
     def use_target_connection(
         self,

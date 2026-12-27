@@ -46,11 +46,11 @@
 
 ## Точка входа и сервер документации (`main.py`)
 
-- `main.py` — точка входа: без аргументов запускает CLI-демонстрацию, с флагом `--serve` (и опциональным `--rebuild`) собирает и раздаёт двуязычную HTML-документацию Sphinx (`docs/_build/html`) на `0.0.0.0:3000`.
+- `main.py` — точка входа: без аргументов запускает CLI-демонстрацию, с флагом `--serve` (и опциональным `--rebuild`) собирает и раздаёт двуязычную HTML-документацию Sphinx (`docs/_build/html`) на `127.0.0.1:3000`.
 
 ## Структура тестов (`tests/`)
 
-Unit-тесты (`tests/unit/`, 1 590+ тестов) сгруппированы строго по 12 доменным пакетам (зеркало `src/uniconn/`):
+Unit-тесты (`tests/unit/`, 1 700+ тестов) сгруппированы строго по 12 доменным пакетам (зеркало `src/uniconn/`):
 - `tests/unit/core/` — базовые абстракции (`Connection`, `SyncConnection`, `Result`, `ShellSession`, `ExpectStateMachine`, `PosixMarkerProtocol`, `wait_for_*`, `CircuitBreaker`, `RateLimiter`, `SecretResolver`, URI, конфиги, хуки, плагины, исключения, `structlog`-логирование, OpenTelemetry и `pytest_plugin`).
 - `tests/unit/services/` — доменные сервисы (`FileOperationsService`, `checksum`, `atomic=True`, `sync_dir`, `write_template`, `FactCollector`, `diff_facts`, `StateManagementService`, туннели и системные примитивы `ensure_*`).
 - `tests/unit/transports/` — тесты транспортов (`SSH`, `Telnet`, `Serial`, `Local`, `IPMI`, `Redfish`, `WinRM`, `QGA`, `PVE`, `NETCONF`, `RESTCONF`, `gNMI`, `Replay`/`Cassette`, `BaseTransport`), SFTP и модемы (`XMODEM`/`YMODEM`/`ZMODEM`).

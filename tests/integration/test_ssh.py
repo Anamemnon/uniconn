@@ -1,29 +1,49 @@
 # tests/integration/test_ssh.py
+import socket
+import time
+
 import pytest
 from testcontainers.core.container import DockerContainer
-from testcontainers.core.waiting_utils import wait_for_logs
 
 from uniconn import Connection
+
+
+def _wait_for_ssh_banner(host: str, port: int, *, timeout: float = 30.0) -> None:
+    """Дождаться реального ответа SSH-баннера ``SSH-`` от контейнера."""
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=1.0) as sock:
+                sock.settimeout(1.0)
+                banner = sock.recv(64)
+                if banner.startswith(b"SSH-"):
+                    return
+        except OSError as exc:
+            last_err = exc
+        time.sleep(0.25)
+    raise TimeoutError(f"SSH banner not received from {host}:{port} within {timeout}s (last_err={last_err})")
 
 
 @pytest.fixture(scope="module")
 def ssh_container():
     """Docker контейнер с SSH сервером"""
-    container = DockerContainer("linuxserver/openssh-server:latest") \
-        .with_env("PASSWORD_ACCESS", "true") \
-        .with_env("USER_NAME", "testuser") \
-        .with_env("USER_PASSWORD", "testpass") \
-        .with_exposed_ports(22)
+    container = (
+        DockerContainer("linuxserver/openssh-server:latest")
+        .with_env("PASSWORD_ACCESS", "true")
+        .with_env("USER_NAME", "testuser")
+        .with_env("USER_PASSWORD", "testpass")
+        .with_exposed_ports(2222)
+    )
 
     container.start()
-    wait_for_logs(container, ".*sshd.*", timeout=30)
-
-    host = container.get_container_host_ip()
-    port = container.get_exposed_port(22)
-
-    yield f"ssh://testuser:testpass@{host}:{port}"
-
-    container.stop()
+    try:
+        host = container.get_container_host_ip()
+        port = int(container.get_exposed_port(2222))
+        _wait_for_ssh_banner(host, port, timeout=30.0)
+        yield f"ssh://testuser:testpass@{host}:{port}?known_hosts=none"
+    finally:
+        container.stop()
 
 @pytest.mark.asyncio
 @pytest.mark.integration

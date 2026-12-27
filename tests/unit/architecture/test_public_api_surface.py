@@ -893,6 +893,20 @@ def test_core_package_decomposition_boundaries() -> None:
     assert callable(ScriptExecutionManager.run_script)
 
 
+def test_security_md_and_metadata_json_are_current() -> None:
+    """SECURITY.md содержит актуальную ветку версий, а metadata.json не упоминает удалённые K8s/Docker."""
+    root_dir = Path(__file__).resolve().parents[3]
+    sec_text = (root_dir / "SECURITY.md").read_text(encoding="utf-8")
+    cur_minor = ".".join(uniconn.__version__.split(".")[:2])
+    assert f"`{cur_minor}.x`" in sec_text, f"SECURITY.md must list active branch {cur_minor}.x"
+    assert "`0.20.x`" not in sec_text
+    assert "`0.21.x`" not in sec_text
+
+    meta_text = (root_dir / "metadata.json").read_text(encoding="utf-8").lower()
+    assert "k8s" not in meta_text
+    assert "docker" not in meta_text
+
+
 
 
 

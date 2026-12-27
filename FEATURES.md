@@ -1,6 +1,6 @@
 # Реализованные возможности и архитектура библиотеки uniconn
 
-> **Версия**: v0.25.0 | **1 484+ unit- и fuzz-тестов** | 13 транспортов (`ssh`, `winrm`/`wsman`, `netconf`, `restconf`, `gnmi`, `qga`/`qemu-ga`, `pve`, `telnet`, `serial`/`uart`, `ipmi`, `redfish`, `replay`, `local`) | Модульный CLI (`cyclopts` + `rich`) | Встроенный MCP-сервер (`uniconn mcp`) | PEP 561 (`py.typed`) + PEP 562 Lazy Exports
+> **Версия**: v0.25.0 | **1 700+ unit- и fuzz-тестов** | 13 транспортов (`ssh`, `winrm`/`wsman`, `netconf`, `restconf`, `gnmi`, `qga`/`qemu-ga`, `pve`, `telnet`, `serial`/`uart`, `ipmi`, `redfish`, `replay`, `local`) | Модульный CLI (`cyclopts` + `rich`) | Встроенный MCP-сервер (`uniconn mcp`) | PEP 561 (`py.typed`) + PEP 562 Lazy Exports
 >
 > **Для ИИ-агентов**: этот файл (`FEATURES.md`) является полным каталогом реализованных фич и архитектурных решений библиотеки `uniconn`. **Не загружайте его в контекст при каждом запросе** — используйте `llms.txt` для быстрого обзора сигнатур API, а к `FEATURES.md` обращайтесь только по требованию (on-demand), когда нужно сверить наличие конкретной функциональности или обновить список возможностей после релиза.
 >
@@ -27,7 +27,7 @@
 | Запись/реплей кассет и Mock-серверы | ✅ `Cassette` + `uniconn.mock` | `conn.use_cassette()`, `pool.use_cassette()`, `Cassette.diff()`, `uniconn.pytest_plugin`, сокетные серверы `MockSSHServer`, `MockNetconfServer`, `MockRestconfServer`, `MockGnmiServer`, `MockQgaServer`, `MockPveServer` |
 | API (Async + Sync) и Lazy Loading | ✅ Полный паритет + PEP 562 | `Connection` ↔ `SyncConnection`, `ConnectionPool` ↔ `SyncConnectionPool`, `Flow` ↔ `SyncFlow` на базе `EventLoopPortal` и ленивая загрузка `__getattr__` в `uniconn/__init__.py` |
 | Пул подключений (`v0.20.0`–`v0.21.0`) | ✅ `ConnectionPool` + `SSHSessionPool` | `from_file(..., dry_run, auto_diagnostics)`, `select()`, `use_cassette`, `map`, `map_safe`, `ping`, `wait_for_*`, `run_script`, `run_python`, `expect`, `run_flow(..., connection_window=...)`, `stream`, `.files`, `.state`, `.net`, `apply`; атомарная инициализация слотов в `SSHSessionPool` |
-| Тесты и качество кода | ✅ 1 475+ unit/fuzz + Real Protocol CI | `tests/unit/` + Hypothesis fuzzing (`poe test-fuzz`), реальный Docker Compose стек интеграционных тестов (OpenSSH `MaxSessions=2`, OPA, NETCONF, gNMI) в `.github/workflows/ci.yml`, `ruff` (120 символов, 0 ошибок), `pyright` (`standard`, 0 ошибок) |
+| Тесты и качество кода | ✅ 1 700+ unit/fuzz + Real Protocol CI | `tests/unit/` + Hypothesis fuzzing (`poe test-fuzz`), реальный Docker Compose стек интеграционных тестов (OpenSSH `MaxSessions=2`, OPA, NETCONF, gNMI) в `.github/workflows/ci.yml`, `ruff` (120 символов, 0 ошибок), `pyright` (`standard`, 0 ошибок) |
 
 ---
 
@@ -122,8 +122,8 @@
 - ✅ Построен на `cyclopts>=5.0` и `rich>=15.0` (`src/uniconn/cli/`: `app.py`, `renderers.py`, `cmd_exec.py`, `cmd_files.py`, `cmd_ops.py`, `cmd_screen.py`)
 - ✅ Команды выполнения и интерактивности: `run`, `run-multi` (`--inventory`, `--group`), `stream-multi`, `expect`, `shell`, `bmc`, `tunnel` (`-L` / `-R`)
 - ✅ Команды файлов и шаблонов: `upload`, `download`, `sync-dir` (`--delete`, `--exclude`), `template` (`--var`, `--engine`)
-- ✅ Команды инспекции и идемпотентного состояния: `facts`, `ensure-package`, `ensure-service`, `ensure-line`
-- ✅ Команды фоновых задач и метаданных: `screen-run`, `screen-logs`, `screen-status`, `screen-kill`, `transports`, `version`
+- ✅ Команды инспекции и идемпотентного состояния: `facts`, `ensure-user`, `ensure-authorized-key`, `ensure-unit`, `ensure-sysctl`
+- ✅ Команды фоновых задач и метаданных: `bg-run`, `bg-logs`, `bg-status`, `bg-kill`, `transports`, `version`
 - ✅ Глобальные флаги логирования `--log-level` и `--log-format (console | json)` и форматы вывода результатов (`table`/`panel`, `json`, `plain`)
 
 ### 14. Клонирование подключений
@@ -168,7 +168,7 @@
 ### 20. Двуязычная документация Sphinx, каталог `examples/` и сервер предпросмотра (`v0.25.0`)
 - ✅ Документация Sphinx с RTD theme (`docs/` на EN и `docs/ru/` на RU, включая `docs/ru/transports.rst` и `docs/ru/examples.rst`), автоматическая проверка `sphinx-build -b html -W` (0 предупреждений)
 - ✅ Самодостаточный каталог из 22+ примеров (`examples/*.py` + YAML-профили) с 100% подключением через `.. literalinclude::` в `docs/examples/*.rst` (включая `serial_uart_hardware.py`, `qemu_guest_agent.py`, `windows_winrm_management.py`, `network_yang_telemetry.py`) и прямой связкой из обоих `README`
-- ✅ Точка входа `main.py` (локальный CLI-показ и `python main.py --serve` для сборки и раздачи HTML-документации Sphinx на `0.0.0.0:3000`)
+- ✅ Точка входа `main.py` (локальный CLI-показ и `python main.py --serve` для сборки и раздачи HTML-документации Sphinx на `127.0.0.1:3000`)
 - ✅ Полный комплект документации для ИИ-агентов (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.claude/skills/`, `.cursor/rules/`, `llms.txt`, `FEATURES.md`)
 
 ---
@@ -211,7 +211,7 @@
 | `PosixMarkerProtocol` и `ExpectStateMachine` (`shell/`) | Разделение маркерной синхронизации команд `__UNICONN_{uuid}__{exit_code}` и автомата интерактивных диалогов `expect()` |
 | Модульный CLI на `cyclopts` (`src/uniconn/cli/`) | Декларативный CLI на стандартных аннотациях `typing.Annotated` без избыточных зависимостей |
 | Структурированные логи (`structlog` + `contextvars`) | Единый пайплайн `ProcessorFormatter` для `structlog` и `stdlib logging`, JSONL/Console и авто-редакция секретов |
-| Модульная группировка `tests/unit/` | 1 475+ unit-, concurrency- и Hypothesis fuzz-тестов в доменных пакетах: `core/`, `services/`, `transports/`, `pools/`, `background/`, `mcp/`, `mock/`, `orchestration/`, `parsing/`, `security/`, `cli/`, `architecture/` + Docker Compose стек реальных протоколов (`tests/integration/`) |
+| Модульная группировка `tests/unit/` | 1 700+ unit-, concurrency- и Hypothesis fuzz-тестов в доменных пакетах: `core/`, `services/`, `transports/`, `pools/`, `background/`, `mcp/`, `mock/`, `orchestration/`, `parsing/`, `security/`, `cli/`, `architecture/` + Docker Compose стек реальных протоколов (`tests/integration/`) |
 | `CircuitBreaker` и `RateLimiter` (`core/resilience.py`) | Защита инфраструктуры на уровне `CommandPipeline` (`CircuitBreakerMiddleware`, `RateLimitMiddleware`) и пулов (`ConnectionPool`, `SSHSessionPool`) |
 | Декомпозиция крупных модулей (`v0.21.0`) | Топ-7 модулей > 1 000 LOC (`mcp/flows.py`, `mcp/_server_tools.py`, `transports/replay/proxy.py`, `transports/_serial.py`, `cli/cmd_ops.py`, `background/_log_pipeline.py`, `core/auto_diagnostics.py`) разделены на компактные подмодули `< 750 LOC` с полными реэкспортами |
 

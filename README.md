@@ -638,7 +638,7 @@ response = await server.handle_message({
 Build and browse the full bilingual Sphinx HTML documentation locally on port `3000` (or run the quick in-process CLI showcase without flags):
 
 ```bash
-# Build Sphinx HTML docs (if needed) and serve on http://0.0.0.0:3000
+# Build Sphinx HTML docs (if needed) and serve on http://127.0.0.1:3000
 python main.py --serve
 
 # Run quick local CLI showcase

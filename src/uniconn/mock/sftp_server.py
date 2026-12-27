@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import posixpath
 import stat as stat_module
+import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import asyncssh
@@ -477,7 +479,9 @@ class MockSFTPServer(asyncssh.SFTPServer):
         raise asyncssh.SFTPOpUnsupported("fstatvfs not supported")
 
 
-_ORIG_REQUEST_RANGES: Any = getattr(_asyncssh_sftp, "_request_ranges", None)
+_PATCH_LOCK = threading.Lock()
+_PATCH_REFCOUNT = 0
+_ORIG_REQUEST_RANGES: Any = None
 
 
 async def _mock_aware_request_ranges(
@@ -491,19 +495,36 @@ async def _mock_aware_request_ranges(
         if length > 0 and offset < total:
             yield offset, min(length, total - offset)
         return
-    if _ORIG_REQUEST_RANGES is not None:
-        async for data_range in _ORIG_REQUEST_RANGES(file_obj, offset, length):
+    with _PATCH_LOCK:
+        orig = _ORIG_REQUEST_RANGES
+    if orig is not None:
+        async for data_range in orig(file_obj, offset, length):
             yield data_range
 
 
-if (
-    _ORIG_REQUEST_RANGES is not None
-    and getattr(_ORIG_REQUEST_RANGES, "__name__", "") != "_mock_aware_request_ranges"
-):
-    _asyncssh_sftp._request_ranges = _mock_aware_request_ranges
+@contextlib.contextmanager
+def mock_sftp_request_ranges_patch() -> Iterator[None]:
+    """Временно пропатчить ``asyncssh.sftp._request_ranges`` для ``MockSFTPFile`` (refcounted, thread-safe)."""
+    global _PATCH_REFCOUNT, _ORIG_REQUEST_RANGES
+    with _PATCH_LOCK:
+        if _PATCH_REFCOUNT == 0:
+            orig = getattr(_asyncssh_sftp, "_request_ranges", None)
+            if orig is not None and getattr(orig, "__name__", "") != "_mock_aware_request_ranges":
+                _ORIG_REQUEST_RANGES = orig
+                _asyncssh_sftp._request_ranges = _mock_aware_request_ranges
+        _PATCH_REFCOUNT += 1
+    try:
+        yield
+    finally:
+        with _PATCH_LOCK:
+            _PATCH_REFCOUNT -= 1
+            if _PATCH_REFCOUNT == 0 and _ORIG_REQUEST_RANGES is not None:
+                _asyncssh_sftp._request_ranges = _ORIG_REQUEST_RANGES
+                _ORIG_REQUEST_RANGES = None
 
 
 __all__ = [
     "MockSFTPFile",
     "MockSFTPServer",
+    "mock_sftp_request_ranges_patch",
 ]

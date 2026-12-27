@@ -821,7 +821,7 @@ class RemotePythonWorker:
         **kwargs: Any,
     ) -> Any:
         """Выполнить Python-функцию, lambda или выражение в удалённом воркере через CommandPipeline."""
-        effective_dry = self._conn.dry_run if dry_run is None else dry_run
+        effective_dry = self._conn._effective_dry_run(dry_run)
         source, func_name, is_expr = CallableSerializer.serialize(fn)
         cmd_label = f"run_python:{func_name}"
         encoded_args = _encode_worker_value(list(args))

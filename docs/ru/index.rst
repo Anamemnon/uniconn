@@ -94,11 +94,12 @@
    troubleshooting
    transports
    examples
+   cli_and_mcp
+   migration
+   api
 
 Справочники на английском (EN)
 ------------------------------
 
 - :doc:`English Documentation Hub </index>`
-- :doc:`Migration Guides (Ansible/Fabric/Paramiko) </migration>`
-- :doc:`CLI, MCP Server & Security Guardrails </cli_and_mcp>`
-- :doc:`API Reference </api>`
+- :doc:`Full Autodoc API Reference (EN) </api>`

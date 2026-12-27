@@ -64,12 +64,12 @@ from .serial_protocols import ZmodemSubprocessAdapter
 try:
     import serial as pyserial
 except ImportError:
-    pyserial = None  # type: ignore
+    pyserial = None  # type: ignore[assignment]
 
 try:
     import serial_asyncio
 except ImportError:
-    serial_asyncio = None  # type: ignore
+    serial_asyncio = None  # type: ignore[assignment]
 
 
 class SerialTransport(_SerialTransferMixin, BaseTransport):

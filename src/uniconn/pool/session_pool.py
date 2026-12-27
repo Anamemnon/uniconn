@@ -180,7 +180,7 @@ class SSHSessionPool:
         from ..config.models import ConnectionConfig
 
         try:
-            return ConnectionConfig.from_uri(uri).uri_safe
+            return ConnectionConfig.from_uri(uri, resolve_secrets=False).uri_safe
         except Exception:
             return SecretMaskingFilter._mask_string(uri)
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from ..exceptions import ConnectionError, ExecutionError
+from .config import _DEFAULT_MAX_HISTORY, append_capped, close_active_writers
 
 
 class MockQgaServer:
@@ -93,6 +94,7 @@ class MockQgaServer:
         self.polls_before_exit = max(1, polls_before_exit)
 
         self._server: asyncio.AbstractServer | None = None
+        self._active_writers: set[asyncio.StreamWriter] = set()
         self._next_pid = 1000
         self._next_handle = 100
         self._processes: dict[int, dict[str, Any]] = {}
@@ -132,10 +134,11 @@ class MockQgaServer:
         self._channel_open = True
 
     async def stop(self) -> None:
-        """Остановить UNIX-сокет сервер и удалить временную директорию."""
+        """Остановить UNIX-сокет сервер, закрыть активные соединения и удалить временную директорию."""
         self._channel_open = False
         if self._server is not None:
             self._server.close()
+            await close_active_writers(self._active_writers)
             await self._server.wait_closed()
             self._server = None
         if self._tmp_dir is not None:
@@ -152,6 +155,7 @@ class MockQgaServer:
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """Обработчик входящего соединения по UNIX-сокету."""
+        self._active_writers.add(writer)
         try:
             while not reader.at_eof():
                 raw_line = await reader.readline()
@@ -184,6 +188,7 @@ class MockQgaServer:
         except Exception:
             pass
         finally:
+            self._active_writers.discard(writer)
             with contextlib.suppress(Exception):
                 writer.close()
                 await writer.wait_closed()
@@ -243,7 +248,7 @@ class MockQgaServer:
 
     def _evaluate_shell_command(self, shell_cmd: str) -> tuple[int, str, str]:
         """Вычислить результат shell-команды в виртуальном окружении гостя."""
-        self.executed_commands.append(shell_cmd)
+        append_capped(self.executed_commands, shell_cmd, _DEFAULT_MAX_HISTORY)
 
         for pattern, handler in self.command_handlers.items():
             if shell_cmd == pattern or pattern in shell_cmd:

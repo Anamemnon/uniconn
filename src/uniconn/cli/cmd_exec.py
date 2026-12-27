@@ -58,7 +58,7 @@ def register_exec_commands(app: Any, console: Any, renderer: CLIOutputRenderer) 
             "pve": ("Proxmox VE REST API", "niquests"),
             "netconf": ("NETCONF (RFC 6241 over SSH)", "asyncssh"),
             "restconf": ("RESTCONF (RFC 8040 over HTTP)", "niquests"),
-            "gnmi": ("gNMI network management", "niquests"),
+            "gnmi": ("gNMI network management", "jh2"),
             "replay": ("Deterministic cassette replay", "-"),
         }
 

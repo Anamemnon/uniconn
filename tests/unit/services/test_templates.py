@@ -107,6 +107,15 @@ class TestTemplatesAndRendering:
         rendered = TemplateEngine.render("host=${host}", {"host": "node1"}, engine="string")
         assert rendered == "host=node1"
 
+    def test_template_auto_detects_jinja_comment_syntax(self) -> None:
+        """engine='auto' распознаёт Jinja2-комментарии {# ... #}, но не ломает shell ${#VAR} или #}..{#."""
+        assert TemplateEngine.render("len=${#ITEMS}\n", {}, engine="auto") == "len=${#ITEMS}\n"
+        assert TemplateEngine.render("x #} y {# z", {}, engine="auto") == "x #} y {# z"
+        assert TemplateEngine.render("a=${#A} b=${#B} #} c", {}, engine="auto") == "a=${#A} b=${#B} #} c"
+        with patch.dict("sys.modules", {"jinja2": None}):
+            with pytest.raises(OptionalDependencyError, match=r"uniconn\[templates\]"):
+                TemplateEngine.render("{# comment #}\nkey=val\n", {}, engine="auto")
+
     def test_template_engine_does_not_probe_filesystem_for_str(self, tmp_path: Path) -> None:
         """Строковый аргумент render_template без allow_file_path=True не читает локальный файл."""
         secret = tmp_path / "secret.conf"

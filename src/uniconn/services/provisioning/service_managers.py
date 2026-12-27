@@ -277,7 +277,7 @@ async def ensure_service(
             dry_run=dry_run,
         )
 
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
     if is_dry_run and not can_inspect_in_dry_run(svc._conn):
         return EnsureResult(
             target=service,

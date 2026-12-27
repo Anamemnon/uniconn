@@ -480,8 +480,25 @@ class FileOperationsService:
             q_staged = shlex.quote(staged_tmp)
             q_same_fs = shlex.quote(same_fs_tmp)
             q_target = shlex.quote(effective_path)
-            chmod_step = f"chmod {mode & 0o7777:o} {q_same_fs} && " if mode is not None else ""
-            chown_step = f"chown 0:0 {q_same_fs} && " if sudo else ""
+            if mode is not None:
+                chmod_step = f"chmod {mode & 0o7777:o} {q_same_fs} && "
+            else:
+                # Preserve existing file mode on overwrite; fall back to 0644 on new files only after staging
+                chmod_step = (
+                    f"if [ -e {q_target} ]; then "
+                    f"(chmod --reference={q_target} {q_same_fs} 2>/dev/null "
+                    f"|| chmod $(stat -c '%a' {q_target} 2>/dev/null || stat -f '%Lp' {q_target}) {q_same_fs}); "
+                    f"fi && "
+                )
+            if sudo:
+                chown_step = (
+                    f"if [ -e {q_target} ]; then "
+                    f"(chown --reference={q_target} {q_same_fs} 2>/dev/null "
+                    f"|| chown $(stat -c '%u:%g' {q_target} 2>/dev/null || stat -f '%u:%g' {q_target}) {q_same_fs}); "
+                    f"else chown 0:0 {q_same_fs}; fi && "
+                )
+            else:
+                chown_step = ""
             cmd = (
                 f"(umask 077 && cp -- {q_staged} {q_same_fs} && {chmod_step}{chown_step}"
                 f"mv -f {q_same_fs} {q_target}) || "
@@ -512,7 +529,7 @@ class FileOperationsService:
         sudo: bool = False,
         dry_run: bool | None = None,
     ) -> None:
-        effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
         effective_path = await self._check_policy_gate(
             action_type="file_write",
             op="write_file",
@@ -648,10 +665,15 @@ class FileOperationsService:
                 f"Unsupported checksum algorithm: {algorithm!r}. "
                 f"Expected one of {sorted(_SUPPORTED_CHECKSUMS)}"
             )
-        effective_path = self._conn.context.resolve_path(remote_path)
-        effective_dry_run = bool(getattr(self._conn, "_force_dry_run", False)) or (
-            self._conn.dry_run if dry_run is None else dry_run
+        effective_path = await self._check_policy_gate(
+            action_type="file_read",
+            op="checksum",
+            remote_path=remote_path,
+            risk_tier="SAFE",
+            sudo=sudo,
+            dry_run=self._conn._effective_dry_run(dry_run),
         )
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
         if effective_dry_run:
             return ""
         if self._conn.transport_name == "local" and not sudo:
@@ -731,7 +753,7 @@ class FileOperationsService:
         dry_run: bool | None = None,
     ) -> None:
         """Создать директорию на хосте."""
-        effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
         effective_path = await self._check_policy_gate(
             action_type="file_write",
             op="mkdir",
@@ -761,7 +783,7 @@ class FileOperationsService:
         dry_run: bool | None = None,
     ) -> None:
         """Изменить права доступа к файлу на удалённом хосте."""
-        effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
         effective_path = self._conn.context.resolve_path(remote_path)
         await self._check_policy_gate(
             action_type="file_write",
@@ -801,7 +823,7 @@ class FileOperationsService:
         dry_run: bool | None = None,
     ) -> None:
         """Удалить файл на хосте."""
-        effective_dry_run = self._conn.dry_run if dry_run is None else dry_run
+        effective_dry_run = self._conn._effective_dry_run(dry_run)
         effective_path = await self._check_policy_gate(
             action_type="file_delete",
             op="remove_file",

@@ -21,7 +21,7 @@ from ..._logging import get_logger
 from ...core._regex_safety import validate_safe_regex
 from ...exceptions import FileTransferError, UniconnError
 from ...result import EnsureResult
-from ._plan import ChangePlan, _parse_mode, probe_and_read_file
+from ._plan import ChangePlan, _can_use_sudo_shell, _parse_mode, probe_and_read_file
 
 _logger = get_logger("uniconn.services.provisioning.files")
 
@@ -112,7 +112,7 @@ async def ensure_line(
     """Идемпотентно обеспечить наличие, замену или отсутствие строки в файле."""
     path_str = str(remote_path)
     clean_line = line.rstrip("\r\n")
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
 
     if not svc._can_inspect_in_dry_run():
         synthetic_diff = (
@@ -227,7 +227,7 @@ async def ensure_line(
         new_content,
         mode=mode,
         encoding=encoding,
-        sudo=sudo and svc._conn.transport_name != "local",
+        sudo=_can_use_sudo_shell(svc._conn, sudo=sudo),
         dry_run=is_dry_run,
     )
     return EnsureResult(
@@ -818,12 +818,12 @@ async def _ensure_file_present(
             mode=parsed_mode,
             encoding=encoding,
             atomic=atomic,
-            sudo=sudo and svc._conn.transport_name != "local",
+            sudo=_can_use_sudo_shell(svc._conn, sudo=sudo),
             dry_run=is_dry_run,
         )
 
     if mode_changed and parsed_mode is not None:
-        if sudo and svc._conn.transport_name != "local":
+        if _can_use_sudo_shell(svc._conn, sudo=sudo):
             await svc._conn.run(
                 f"chmod {parsed_mode:o} {shlex.quote(path_str)}",
                 sudo=sudo,
@@ -864,7 +864,7 @@ async def ensure_file(
     """Идемпотентно управлять файлом или символической ссылкой на хосте."""
     path_str = str(remote_path)
     parsed_mode = _parse_mode(mode)
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
 
     if state == "link" and target is None:
         raise ValueError("Parameter 'target' is required when state='link'")
@@ -997,7 +997,7 @@ async def ensure_directory(
     """Идемпотентно обеспечить наличие или отсутствие директории, её прав и владельца."""
     path_str = str(remote_path)
     parsed_mode = _parse_mode(mode)
-    is_dry_run = svc._conn.dry_run if dry_run is None else dry_run
+    is_dry_run = svc._conn._effective_dry_run(dry_run)
 
     if not svc._can_inspect_in_dry_run():
         synth_diff = f"--- a:{path_str}\n+++ b:{path_str}\n@@ -0,0 +1 @@\n+directory state={state}\n"
@@ -1040,7 +1040,7 @@ async def ensure_directory(
         )
 
     if created_dir:
-        if sudo and svc._conn.transport_name != "local":
+        if _can_use_sudo_shell(svc._conn, sudo=sudo):
             await svc._conn.run(
                 f"mkdir -p {shlex.quote(path_str)}",
                 sudo=True,
@@ -1053,7 +1053,7 @@ async def ensure_directory(
             )
 
     if mode_changed and parsed_mode is not None:
-        if (sudo and svc._conn.transport_name != "local") or recurse:
+        if _can_use_sudo_shell(svc._conn, sudo=sudo) or recurse:
             rec_flag = "-R " if recurse else ""
             await svc._conn.run(
                 f"chmod {rec_flag}{parsed_mode:o} {shlex.quote(path_str)}",

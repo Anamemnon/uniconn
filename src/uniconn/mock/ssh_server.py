@@ -247,19 +247,28 @@ class MockSSHServerSession(asyncssh.SSHServerSession[Any]):
         if self._pending_exec is not None:
             self._run_pending_exec()
 
+    def _is_binary_channel(self) -> bool:
+        get_enc = getattr(self._chan, "get_encoding", None)
+        if not callable(get_enc):
+            return False
+        enc = get_enc()
+        return enc is None or (isinstance(enc, tuple) and (not enc or enc[0] is None))
+
     def _write_out(self, data: str | bytes) -> None:
         if self._chan is None:
             return
-        if isinstance(data, bytes):
-            text = data.decode("utf-8", errors="replace")
-            self._chan.write(text)
+        if self._is_binary_channel():
+            self._chan.write(data.encode("utf-8") if isinstance(data, str) else data)
         else:
-            self._chan.write(data)
+            self._chan.write(data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data)
 
-    def _write_err(self, data: str) -> None:
+    def _write_err(self, data: str | bytes) -> None:
         if self._chan is None or not data:
             return
-        self._chan.write_stderr(data)
+        if self._is_binary_channel():
+            self._chan.write_stderr(data.encode("utf-8") if isinstance(data, str) else data)
+        else:
+            self._chan.write_stderr(data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data)
 
     def _run_pending_exec(self) -> None:
         command = self._pending_exec

@@ -201,16 +201,15 @@ def build_mcp_client_config(
     if inventory:
         args.extend(["--inventory", str(Path(inventory).resolve())])
     if uris:
+        from .._logging import _mask_uri_tail
         from ..config.secrets import SecretResolver
 
         secret_schemes = tuple(f":{s.lower()}://" for s in SecretResolver.list_schemes())
         masked_uris: list[str] = []
         redacted_any = False
         for u in uris:
-            if any(marker in u.lower() for marker in secret_schemes):
-                masked_uris.append(u)
-                continue
-            mu = mask_uri_secrets(u)
+            # Preserve env:// / file:// userinfo refs, but still redact query/fragment secrets
+            mu = _mask_uri_tail(u) if any(marker in u.lower() for marker in secret_schemes) else mask_uri_secrets(u)
             if mu != u:
                 redacted_any = True
             masked_uris.append(mu)

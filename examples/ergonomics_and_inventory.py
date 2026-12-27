@@ -1,5 +1,5 @@
 # examples/ergonomics_and_inventory.py
-"""Пример использования возможностей v0.5.0: эргономика Result, файловые хелперы, инвентарь и пул."""
+"""Пример эргономики Result, файловых хелперов, инвентаря и переиспользуемого ConnectionPool."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ async def main() -> None:
             print(f"Created temp_dir: {tmp}")
             async with conn.cd(tmp):
                 await conn.files.mkdir("releases/v1", mode=0o755)
-                await conn.files.write_file("releases/v1/version.txt", "0.5.0\n")
+                await conn.files.write_file("releases/v1/version.txt", "1.0.0\n")
                 exists = await conn.files.exists("releases/v1/version.txt")
                 content = (await conn.files.read_file("releases/v1/version.txt"))
                 assert isinstance(content, str)

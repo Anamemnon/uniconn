@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Self
@@ -10,8 +12,10 @@ from typing import Any, Self
 import asyncssh
 
 from ..core.bridge import EventLoopPortal, SyncProxyMixin, sync_method
+from ..core.resilience import LoopBoundResource
 from ..transports.replay.models import Cassette
-from .config import CassetteInteractionMatcher, MockRequestEvent, MockServerConfig
+from .config import CassetteInteractionMatcher, MockRequestEvent, MockServerConfig, close_active_writers
+from .sftp_server import mock_sftp_request_ranges_patch
 from .ssh_server import MockSSHServerInterface
 
 _CACHED_HOST_KEY: asyncssh.SSHKey | None = None
@@ -42,6 +46,8 @@ class MockSSHServer:
         self._matcher: CassetteInteractionMatcher | None = None
         self._server: asyncssh.SSHAcceptor | None = None
         self._active_connections: set[asyncssh.SSHServerConnection] = set()
+        self._start_lock_holder: LoopBoundResource[asyncio.Lock] = LoopBoundResource(asyncio.Lock)
+        self._sftp_patch_cm: Any = None
         self._port: int = self.config.port
 
     @classmethod
@@ -122,39 +128,59 @@ class MockSSHServer:
 
     async def start(self) -> Self:
         """Сгенерировать ключ хоста и запустить TCP-сервер ``asyncssh``."""
-        if self._server is not None:
+        async with self._start_lock_holder.get():
+            if self._server is not None:
+                return self
+
+            host_key = _get_ephemeral_host_key()
+            cassette = self.cassette
+            matcher = self.matcher
+
+            patch_cm = mock_sftp_request_ranges_patch()
+            patch_cm.__enter__()
+            try:
+                srv = await asyncssh.create_server(
+                    lambda: MockSSHServerInterface(
+                        self.config,
+                        cassette,
+                        matcher=matcher,
+                        active_connections=self._active_connections,
+                    ),
+                    host=self.config.host,
+                    port=self.config.port,
+                    server_host_keys=[host_key],
+                    encoding=None,
+                    line_editor=False,
+                )
+                self._server = srv
+                sockets = srv.sockets
+                if sockets:
+                    self._port = int(sockets[0].getsockname()[1])
+                self._sftp_patch_cm = patch_cm
+            except BaseException:
+                if self._server is not None:
+                    with contextlib.suppress(Exception):
+                        self._server.close()
+                    self._server = None
+                patch_cm.__exit__(None, None, None)
+                raise
             return self
-
-        host_key = _get_ephemeral_host_key()
-        cassette = self.cassette
-        matcher = self.matcher
-
-        self._server = await asyncssh.create_server(
-            lambda: MockSSHServerInterface(
-                self.config,
-                cassette,
-                matcher=matcher,
-                active_connections=self._active_connections,
-            ),
-            host=self.config.host,
-            port=self.config.port,
-            server_host_keys=[host_key],
-            line_editor=False,
-        )
-        sockets = self._server.sockets
-        if sockets:
-            self._port = int(sockets[0].getsockname()[1])
-        return self
 
     async def stop(self) -> None:
         """Остановить сервер, закрыть активные клиентские сессии и дождаться закрытия сокета."""
-        if self._server is not None:
-            self._server.close()
-            for conn in list(self._active_connections):
-                conn.close()
-            self._active_connections.clear()
-            await self._server.wait_closed()
-            self._server = None
+        async with self._start_lock_holder.get():
+            try:
+                if self._server is not None:
+                    srv = self._server
+                    srv.close()
+                    await close_active_writers(self._active_connections, timeout=1.0)
+                    await srv.wait_closed()
+            finally:
+                self._server = None
+                if self._sftp_patch_cm is not None:
+                    patch_cm = self._sftp_patch_cm
+                    self._sftp_patch_cm = None
+                    patch_cm.__exit__(None, None, None)
 
     async def __aenter__(self) -> Self:
         """Запустить сервер при входе в блок ``async with``."""
