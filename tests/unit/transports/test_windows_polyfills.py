@@ -340,3 +340,168 @@ def test_true_false_and_no_literal_newlines_in_polyfill_cmds():
     p_false = _run_cmd(cmd_false)
     assert p_true.returncode == 0 and p_true.stdout == ""
     assert p_false.returncode == 1 and p_false.stdout == ""
+
+
+@pytest.mark.asyncio
+async def test_in_process_windows_polyfills_skip_subprocess_and_handle_edge_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-process Windows полифиллы выполняются без subprocess и уважают cwd/env/input/merge_stderr."""
+    import asyncio
+    import os
+
+    def _forbid_subprocess(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("subprocess must not be spawned for in-process Windows polyfills")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _forbid_subprocess)
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", _forbid_subprocess)
+
+    transport = LocalTransport(ConnectionConfig(transport="local", host="localhost"))
+    await transport.connect()
+    try:
+        orig_cwd = Path.cwd()
+        assert (await transport.run("true")).exit_code == 0
+        assert (await transport.run("false")).exit_code == 1
+
+        # pwd с cwd= не меняет глобальный os.getcwd()
+        r_pwd = await transport.run("pwd", cwd=tmp_path)
+        assert r_pwd.ok and Path(r_pwd.stdout.strip()).resolve() == tmp_path.resolve()
+        assert Path.cwd() == orig_cwd
+
+        # echo раскрывает переменные из переданного env без мутации os.environ
+        monkeypatch.delenv("UNICONN_INPROC_VAR", raising=False)
+        r_echo = await transport.run(
+            ["echo", "-ne", r"$UNICONN_INPROC_VAR:${UNICONN_INPROC_VAR}\t$UNSET_INPROC"],
+            env={"UNICONN_INPROC_VAR": "fast"},
+        )
+        assert r_echo.ok and r_echo.stdout == "fast:fast\t$UNSET_INPROC"
+        assert "UNICONN_INPROC_VAR" not in os.environ
+
+        r_echo_e = await transport.run(["echo", "-e", "-E", r"a\nb"])
+        assert r_echo_e.ok and r_echo_e.stdout == r"a\nb" + "\n"
+
+        # Экранированный обратный слэш (\\n -> литерал \n, а не перевод строки)
+        r_echo_bs = await transport.run(["echo", "-e", r"a\\nb"])
+        assert r_echo_bs.ok and r_echo_bs.stdout == r"a\nb" + "\n"
+
+        r_pf_bs = await transport.run(["printf", r"a\\nb\n"])
+        assert r_pf_bs.ok and r_pf_bs.stdout == r"a\nb" + "\n"
+
+        # Кавычки вокруг shell-операторов остаются безопасными и идут in-process
+        r_echo_quoted_ops = await transport.run('''echo "a & b | c > d" 'e&&f' ''')
+        assert r_echo_quoted_ops.ok and r_echo_quoted_ops.stdout == "a & b | c > d e&&f\n"
+
+        # touch относительного пути внутри cwd и ошибки без аргументов / с merge_stderr_to_stdout
+        r_touch_err = await transport.run(["touch"], merge_stderr_to_stdout=True)
+        assert r_touch_err.exit_code == 1
+        assert "touch: missing file operand" in r_touch_err.stdout
+        assert r_touch_err.stderr == ""
+
+        r_touch_c = await transport.run(["touch", "-c", "ghost.txt"], cwd=tmp_path)
+        assert r_touch_c.ok and not (tmp_path / "ghost.txt").exists()
+
+        r_touch = await transport.run(["touch", "sub/item.txt"], cwd=tmp_path)
+        assert r_touch.ok and (tmp_path / "sub" / "item.txt").is_file()
+        (tmp_path / "sub" / "item.txt").write_text("l1\nl2\nl3\n", encoding="utf-8", newline="\n")
+
+        # cat со stdin (bytes/bytearray/memoryview), относительным файлом и отсутствующим файлом
+        r_cat_stdin = await transport.run("cat", input=b"raw-bytes\n")
+        assert r_cat_stdin.ok and r_cat_stdin.stdout == "raw-bytes\n"
+
+        r_cat_ba = await transport.run("cat", input=bytearray(b"ba-bytes\n"))
+        assert r_cat_ba.ok and r_cat_ba.stdout == "ba-bytes\n"
+
+        r_cat_mv = await transport.run("cat", input=memoryview(b"mv-bytes\n"))
+        assert r_cat_mv.ok and r_cat_mv.stdout == "mv-bytes\n"
+
+        r_cat_mix = await transport.run(["cat", "sub/item.txt", "missing.txt"], cwd=tmp_path)
+        assert r_cat_mix.exit_code == 1
+        assert r_cat_mix.stdout == "l1\nl2\nl3\n"
+        assert "No such file or directory" in r_cat_mix.stderr
+
+        # tail с -n, -N, -n 0, stdin и отсутствующим файлом
+        r_tail_2 = await transport.run(["tail", "-n", "2", "sub/item.txt"], cwd=tmp_path)
+        assert r_tail_2.ok and r_tail_2.stdout == "l2\nl3\n"
+
+        r_tail_1 = await transport.run(["tail", "-1", "sub/item.txt"], cwd=tmp_path)
+        assert r_tail_1.ok and r_tail_1.stdout == "l3\n"
+
+        r_tail_0 = await transport.run(["tail", "-n", "0", "sub/item.txt"], cwd=tmp_path)
+        assert r_tail_0.ok and r_tail_0.stdout == ""
+
+        r_tail_err = await transport.run(["tail", "nope.txt"], cwd=tmp_path)
+        assert r_tail_err.exit_code == 1 and "tail: cannot open nope.txt" in r_tail_err.stderr
+
+        # printf usage error и форматирование (включая %x/%X/%e/%o и overflow для %d)
+        r_pf_err = await transport.run(["printf"])
+        assert r_pf_err.exit_code == 1 and "usage: printf" in r_pf_err.stderr
+
+        r_pf = await transport.run(
+            ["printf", "%s=%d %.1f%% %b %x %X %o %.1e\n", "x", "3", "2.5", r"a\tb", "255", "255", "8", "100"]
+        )
+        assert r_pf.ok and r_pf.stdout == "x=3 2.5% a\tb ff FF 10 1.0e+02\n"
+
+        r_pf_inf = await transport.run(["printf", "%d", "inf"])
+        assert r_pf_inf.ok and r_pf_inf.stdout == "0"
+
+        # Точность 64-битных целых и шестнадцатеричный ввод в printf
+        r_pf_i64 = await transport.run(["printf", "%d %x %d", "9007199254740993", "0xff", "010"])
+        assert r_pf_i64.ok and r_pf_i64.stdout == "9007199254740993 ff 10"
+
+        # tail с не-ASCII цифрой не падает с ValueError
+        r_tail_unicode = await transport.run(["tail", "-\u00b2"], input="a\nb\n")
+        assert r_tail_unicode.ok and r_tail_unicode.stdout == "a\nb\n"
+
+        # stream() использует in-process путь и соблюдает max_line_bytes и merge_stderr
+        stream_lines = [
+            line
+            async for line in transport.stream(
+                ["echo", "-e", r"abcdef\nghi"],
+                max_line_bytes=4,
+            )
+        ]
+        assert stream_lines[0].startswith("abcd") and stream_lines[1] == "ghi"
+
+        merged_err_lines = [line async for line in transport.stream(["cat", "missing.txt"], cwd=tmp_path)]
+        assert merged_err_lines and "No such file or directory" in merged_err_lines[0]
+
+        hidden_err_lines = [
+            line async for line in transport.stream(["cat", "missing.txt"], cwd=tmp_path, merge_stderr=False)
+        ]
+        assert hidden_err_lines == []
+    finally:
+        await transport.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_in_process_windows_polyfills_invalid_cwd_and_bypass_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Несуществующий cwd даёт FileNotFoundError, а POSIX/python3/shell-операторы обходят fast-path."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert LocalTransport._resolve_in_process_polyfill("echo hi") is None
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert LocalTransport._resolve_in_process_polyfill(["python3", "-c", "pass"]) is None
+    assert LocalTransport._resolve_in_process_polyfill("echo a && echo b") is None
+    assert LocalTransport._resolve_in_process_polyfill("echo a&&echo b") is None
+    assert LocalTransport._resolve_in_process_polyfill("echo hello>out.txt") is None
+    assert LocalTransport._resolve_in_process_polyfill("echo err >&2") is None
+    assert LocalTransport._resolve_in_process_polyfill("cat f | head") is None
+    assert LocalTransport._resolve_in_process_polyfill("echo a|findstr a") is None
+    assert LocalTransport._resolve_in_process_polyfill("echo a;echo b") is None
+
+    transport = LocalTransport(ConnectionConfig(transport="local", host="localhost"))
+    await transport.connect()
+    try:
+        with pytest.raises(FileNotFoundError, match="Working directory does not exist"):
+            await transport.run("pwd", cwd=tmp_path / "does_not_exist")
+        file_as_cwd = tmp_path / "not_a_dir.txt"
+        file_as_cwd.write_text("x", encoding="utf-8")
+        with pytest.raises(NotADirectoryError, match="Working directory is not a directory"):
+            await transport.run("pwd", cwd=file_as_cwd)
+    finally:
+        await transport.disconnect()

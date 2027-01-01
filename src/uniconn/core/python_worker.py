@@ -300,20 +300,33 @@ class RemotePythonWorker:
         proc: asyncio.subprocess.Process | None = None
         try:
             ready_marker, _ = self._rotate_session_nonce()
-            script = self._render_bootstrap_script()
+            script_bytes = self._render_bootstrap_script().encode("utf-8")
+            loader = (
+                f"import sys; exec(compile(sys.stdin.buffer.read({len(script_bytes)}), "
+                "'<uniconn_worker>', 'exec'))"
+            )
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-u",
                 "-c",
-                script,
+                loader,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 limit=self._max_response_bytes,
             )
-            if proc.stdout is None:
-                raise RuntimeError("Local Python worker subprocess was created without stdout pipe")
-            raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
+            if proc.stdin is None or proc.stdout is None:
+                raise RuntimeError("Local Python worker subprocess was created without stdin/stdout pipes")
+            deadline = time.monotonic() + timeout
+            proc.stdin.write(script_bytes)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise builtins.TimeoutError
+            await asyncio.wait_for(proc.stdin.drain(), timeout=rem)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise builtins.TimeoutError
+            raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
             line = raw_line.decode("utf-8", errors="replace").strip()
             if ready_marker not in line:
                 await terminate_subprocess_on_abort(proc)

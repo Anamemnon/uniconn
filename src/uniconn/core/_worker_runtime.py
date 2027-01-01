@@ -27,12 +27,7 @@ _SERIALIZED_CODE_CACHE: weakref.WeakKeyDictionary[Any, tuple[str, str, bool]] = 
 
 # Компактный самодостаточный bootstrap-скрипт удалённого Python 3 воркера (только stdlib)
 WORKER_BOOTSTRAP_SCRIPT = r"""
-import base64, contextlib, fnmatch, glob, hashlib
-import io, json, os, pathlib, re, shutil, socket, stat, struct, sys, time, traceback
-try:
-    import fcntl, pwd, grp
-except ImportError:
-    fcntl = pwd = grp = None
+import contextlib, io, json, os, re, sys
 
 _REAL_STDOUT = sys.stdout
 _READY = "__UNICONN_PYWORKER_READY__"
@@ -40,23 +35,39 @@ _PREFIX = "__UNICONN_PYRPC__:"
 _MAX_RPC_DEPTH = 64
 
 _BASE_NS = {
-    "os": os, "sys": sys, "json": json, "re": re, "pathlib": pathlib, "Path": pathlib.Path,
-    "shutil": shutil, "socket": socket, "stat": stat, "time": time,
-    "hashlib": hashlib, "fnmatch": fnmatch, "glob": glob,
-    "pwd": pwd, "grp": grp,
+    "os": os, "sys": sys, "json": json, "re": re,
 }
 
 _LAZY_MOD_PATTERNS = {
+    "pathlib": re.compile(r"\b(?:pathlib|Path)\b"),
+    "shutil": re.compile(r"\bshutil\b"),
+    "socket": re.compile(r"\bsocket\b"),
+    "stat": re.compile(r"\bstat\b"),
+    "time": re.compile(r"\btime\b"),
+    "hashlib": re.compile(r"\bhashlib\b"),
+    "fnmatch": re.compile(r"\bfnmatch\b"),
+    "glob": re.compile(r"\bglob\b"),
     "platform": re.compile(r"\bplatform\b"),
     "difflib": re.compile(r"\bdifflib\b"),
     "asyncio": re.compile(r"\basyncio\b"),
+    "pwd": re.compile(r"\bpwd\b"),
+    "grp": re.compile(r"\bgrp\b"),
 }
 
 def _build_exec_ns(source):
     ns = dict(_BASE_NS)
     for mod_name, pat in _LAZY_MOD_PATTERNS.items():
         if pat.search(source):
-            ns[mod_name] = __import__(mod_name)
+            if mod_name in ("pwd", "grp"):
+                try:
+                    ns[mod_name] = __import__(mod_name)
+                except ImportError:
+                    ns[mod_name] = None
+            else:
+                mod = __import__(mod_name)
+                ns[mod_name] = mod
+                if mod_name == "pathlib":
+                    ns["Path"] = mod.Path
     return ns
 
 def _decode_input(val, _depth=0):
@@ -64,6 +75,7 @@ def _decode_input(val, _depth=0):
         raise ValueError(f"RPC input nesting exceeds max depth {_MAX_RPC_DEPTH}")
     if isinstance(val, dict):
         if len(val) == 1 and "__bytes_b64__" in val:
+            import base64
             return base64.b64decode(val["__bytes_b64__"])
         return {k: _decode_input(v, _depth + 1) for k, v in val.items()}
     if isinstance(val, list):
@@ -76,8 +88,10 @@ def _normalize_value(val, _depth=0, _seen=None):
     if _depth > _MAX_RPC_DEPTH:
         raise ValueError(f"RPC output nesting exceeds max depth {_MAX_RPC_DEPTH}")
     if isinstance(val, bytes):
+        import base64
         return {"__bytes_b64__": base64.b64encode(val).decode("ascii")}
-    if isinstance(val, pathlib.PurePath):
+    _pathlib = sys.modules.get("pathlib")
+    if _pathlib is not None and isinstance(val, _pathlib.PurePath):
         return str(val)
     if isinstance(val, (list, tuple, set, frozenset, dict)) or (
         hasattr(val, "to_dict") and callable(val.to_dict)
@@ -98,6 +112,7 @@ def _normalize_value(val, _depth=0, _seen=None):
     return repr(val)
 
 def _stat_dict(st, is_link=False):
+    import stat
     mode = st.st_mode
     return {
         "size": int(st.st_size),
@@ -113,6 +128,7 @@ def _stat_dict(st, is_link=False):
     }
 
 def _op_glob(req):
+    import pathlib
     base = req.get("path", ".")
     pattern = req.get("pattern", "*")
     recursive = bool(req.get("recursive", False))
@@ -163,12 +179,62 @@ def _op_glob(req):
         })
     return items
 
+def _windows_host_identity(req):
+    winver = sys.getwindowsversion()
+    maj, min_, bld = winver.major, winver.minor, winver.build
+    is_ws = getattr(winver, "product_type", 1) == 1
+    uname = None
+    if maj == 10 and is_ws:
+        win_release = "11" if bld >= 22000 else "10"
+    elif maj == 10 and bld >= 14393:
+        if bld >= 26100:
+            win_release = "2025Server"
+        elif bld >= 20348:
+            win_release = "2022Server"
+        elif bld >= 17763:
+            win_release = "2019Server"
+        else:
+            win_release = "2016Server"
+    elif maj == 6 and is_ws:
+        win_release = {3: "8.1", 2: "8", 1: "7", 0: "Vista"}.get(min_, f"{maj}.{min_}")
+    else:
+        import platform
+        uname = platform.uname()
+        win_release = uname.release or f"{maj}.{min_}"
+    arch_val = (
+        os.environ.get("PROCESSOR_ARCHITEW6432")
+        or os.environ.get("PROCESSOR_ARCHITECTURE")
+        or (uname.machine if uname is not None else "AMD64")
+    )
+    # COMPUTERNAME truncated at 15 chars by NetBIOS; query socket.gethostname() otherwise.
+    env_host = (os.environ.get("COMPUTERNAME") or "").strip()
+    if env_host and len(env_host) < 15:
+        host_val = env_host
+    elif uname is not None and uname.node:
+        host_val = uname.node
+    else:
+        import socket
+        host_val = socket.gethostname() or env_host
+    return f"Windows {win_release}", win_release, arch_val, (host_val or req.get("default_host", "localhost"))
+
 def _op_facts(req):
-    import platform
+    import shutil, time
     is_win = os.name == "nt" or bool(req.get("force_windows", False))
-    uname = platform.uname()
-    os_family = "Windows" if is_win else (uname.system or "Linux")
-    distro = f"Windows {uname.release}" if is_win else os_family
+    if is_win and os.name == "nt" and hasattr(sys, "getwindowsversion"):
+        os_family = "Windows"
+        distro, kernel_val, arch_val, host_val = _windows_host_identity(req)
+    else:
+        import platform, socket
+        uname = platform.uname()
+        os_family = "Windows" if is_win else (uname.system or "Linux")
+        distro = f"Windows {uname.release}" if is_win else os_family
+        kernel_val = uname.release or ("Windows" if is_win else "unknown")
+        arch_val = uname.machine or ("x86_64" if is_win else "unknown")
+        host_val = (
+            (uname.node or socket.gethostname())
+            if is_win
+            else (socket.gethostname() or uname.node)
+        ) or req.get("default_host", "localhost")
     os_rel = {}
     if not is_win and os.path.isfile("/etc/os-release"):
         try:
@@ -329,63 +395,64 @@ def _op_facts(req):
         except Exception:
             pass
     interfaces = []
-    ipv6_by_iface = {}
-    if os.path.isfile("/proc/net/if_inet6"):
-        with contextlib.suppress(Exception):
-            with open("/proc/net/if_inet6", encoding="utf-8") as fp:
-                for line in fp:
-                    parts = line.split()
-                    if len(parts) >= 6:
-                        addr6 = socket.inet_ntop(socket.AF_INET6, bytes.fromhex(parts[0]))
-                        plen = int(parts[2], 16)
-                        ifname = parts[5]
-                        ipv6_by_iface.setdefault(ifname, []).append(f"{addr6}/{plen}")
-    if os.path.isdir("/sys/class/net"):
+    if not is_win:
+        import socket, struct
         try:
-            for iface in sorted(os.listdir("/sys/class/net")):
-                net_dir = f"/sys/class/net/{iface}"
-                mac = ""
-                state = "UNKNOWN"
-                mtu = 1500
-                with contextlib.suppress(OSError):
-                    mac = open(f"{net_dir}/address", encoding="utf-8").read().strip()
-                with contextlib.suppress(OSError):
-                    state = open(f"{net_dir}/operstate", encoding="utf-8").read().strip().upper()
-                with contextlib.suppress(OSError, ValueError):
-                    mtu = int(open(f"{net_dir}/mtu", encoding="utf-8").read().strip())
-                ipv4_list = []
-                if fcntl is not None:
-                    with contextlib.suppress(Exception):
-                        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                        try:
-                            ifreq = struct.pack("256s", iface.encode("utf-8")[:15])
-                            ip_raw = fcntl.ioctl(s.fileno(), 0x8915, ifreq)[20:24]
-                            mask_raw = fcntl.ioctl(s.fileno(), 0x891B, ifreq)[20:24]
-                            ip_str = socket.inet_ntoa(ip_raw)
-                            plen4 = sum(bin(b).count("1") for b in mask_raw)
-                            ipv4_list.append(f"{ip_str}/{plen4}")
-                        finally:
-                            s.close()
-                interfaces.append({
-                    "name": iface,
-                    "mac": mac,
-                    "ipv4": ipv4_list,
-                    "ipv6": ipv6_by_iface.get(iface, []),
-                    "state": "UP" if state in ("UP", "UNKNOWN") and iface == "lo" else state,
-                    "mtu": mtu,
-                })
-        except Exception:
-            pass
-    host_val = (
-        (uname.node or socket.gethostname())
-        if is_win
-        else (socket.gethostname() or uname.node)
-    ) or req.get("default_host", "localhost")
+            import fcntl
+        except ImportError:
+            fcntl = None
+        ipv6_by_iface = {}
+        if os.path.isfile("/proc/net/if_inet6"):
+            with contextlib.suppress(Exception):
+                with open("/proc/net/if_inet6", encoding="utf-8") as fp:
+                    for line in fp:
+                        parts = line.split()
+                        if len(parts) >= 6:
+                            addr6 = socket.inet_ntop(socket.AF_INET6, bytes.fromhex(parts[0]))
+                            plen = int(parts[2], 16)
+                            ifname = parts[5]
+                            ipv6_by_iface.setdefault(ifname, []).append(f"{addr6}/{plen}")
+        if os.path.isdir("/sys/class/net"):
+            try:
+                for iface in sorted(os.listdir("/sys/class/net")):
+                    net_dir = f"/sys/class/net/{iface}"
+                    mac = ""
+                    state = "UNKNOWN"
+                    mtu = 1500
+                    with contextlib.suppress(OSError):
+                        mac = open(f"{net_dir}/address", encoding="utf-8").read().strip()
+                    with contextlib.suppress(OSError):
+                        state = open(f"{net_dir}/operstate", encoding="utf-8").read().strip().upper()
+                    with contextlib.suppress(OSError, ValueError):
+                        mtu = int(open(f"{net_dir}/mtu", encoding="utf-8").read().strip())
+                    ipv4_list = []
+                    if fcntl is not None:
+                        with contextlib.suppress(Exception):
+                            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                            try:
+                                ifreq = struct.pack("256s", iface.encode("utf-8")[:15])
+                                ip_raw = fcntl.ioctl(s.fileno(), 0x8915, ifreq)[20:24]
+                                mask_raw = fcntl.ioctl(s.fileno(), 0x891B, ifreq)[20:24]
+                                ip_str = socket.inet_ntoa(ip_raw)
+                                plen4 = sum(bin(b).count("1") for b in mask_raw)
+                                ipv4_list.append(f"{ip_str}/{plen4}")
+                            finally:
+                                s.close()
+                    interfaces.append({
+                        "name": iface,
+                        "mac": mac,
+                        "ipv4": ipv4_list,
+                        "ipv6": ipv6_by_iface.get(iface, []),
+                        "state": "UP" if state in ("UP", "UNKNOWN") and iface == "lo" else state,
+                        "mtu": mtu,
+                    })
+            except Exception:
+                pass
     return {
         "os_family": os_family,
         "distro": distro,
-        "kernel": uname.release or ("Windows" if is_win else "unknown"),
-        "arch": uname.machine or ("x86_64" if is_win else "unknown"),
+        "kernel": kernel_val,
+        "arch": arch_val,
         "hostname": host_val,
         "uptime_seconds": uptime,
         "cpu_count": os.cpu_count() or 1,
@@ -396,6 +463,7 @@ def _op_facts(req):
     }
 
 def _op_checksum(req):
+    import hashlib
     p = req["path"]
     algo = req.get("algorithm", "sha256")
     h = hashlib.new(algo)
@@ -405,6 +473,7 @@ def _op_checksum(req):
     return h.hexdigest().lower()
 
 def _op_sync_scan(req):
+    import fnmatch, hashlib, pathlib, stat
     base = req.get("path", ".")
     mkdirs = req.get("mkdirs") or []
     want_checksum = bool(req.get("checksum", False))
@@ -561,8 +630,12 @@ def _handle_request(req):
 _REAL_STDOUT.write(_READY + "\n")
 _REAL_STDOUT.flush()
 
-for raw_line in sys.stdin:
-    line = raw_line.strip()
+_STDIN_BUF = sys.stdin.buffer
+while True:
+    raw_line = _STDIN_BUF.readline()
+    if not raw_line:
+        break
+    line = raw_line.decode("utf-8", errors="replace").strip()
     if not line:
         continue
     req_id = 0
@@ -576,6 +649,7 @@ for raw_line in sys.stdin:
             result = _handle_request(req)
         resp = {"id": req_id, "ok": True, "result": result, "stdout": buf.getvalue()}
     except Exception as exc:
+        import traceback
         resp = {
             "id": req_id,
             "ok": False,

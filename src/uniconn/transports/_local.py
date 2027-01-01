@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import collections
 import contextlib
+import io
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -160,7 +163,7 @@ if has_var or escapes:
         )
     if escapes:
         text = re.sub(
-            r'\\([abfnrtv\'"]|[0-7]{1,3}|x[0-9a-fA-F]{1,2})',
+            r'\\([\\abfnrtv\'"]|[0-7]{1,3}|x[0-9a-fA-F]{1,2})',
             lambda m: bytes(m.group(0), 'ascii').decode('unicode_escape', errors='replace'),
             text,
         )
@@ -266,12 +269,12 @@ fmt = sys.argv[1]
 args = list(sys.argv[2:])
 def _unescape(s: str) -> str:
     return re.sub(
-        r'\\([abfnrtv\'"]|[0-7]{1,3}|x[0-9a-fA-F]{1,2})',
+        r'\\([\\abfnrtv\'"]|[0-7]{1,3}|x[0-9a-fA-F]{1,2})',
         lambda m: bytes(m.group(0), 'ascii').decode('unicode_escape', errors='replace'),
         s,
     )
 fmt = _unescape(fmt)
-spec_re = re.compile(r'%(?:[-+ #0])?(?:\d+)?(?:\.\d+)?[diufFeExXsb%]')
+spec_re = re.compile(r'%(?:[-+ #0])?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGsb%]')
 arg_idx = 0
 out = []
 last_end = 0
@@ -285,16 +288,20 @@ for m in spec_re.finditer(fmt):
         val = args[arg_idx] if arg_idx < len(args) else ""
         arg_idx += 1
         out.append(_unescape(str(val)))
-    elif spec.endswith(("d", "i", "u")):
+    elif spec.endswith(("d", "i", "u", "x", "X", "o")):
         val = args[arg_idx] if arg_idx < len(args) else "0"
         arg_idx += 1
         try:
-            ival = int(float(val))
+            ival = int(val, 10)
         except ValueError:
-            ival = 0
-        conv = spec[:-1] + "d"
+            try:
+                stripped = val.lstrip().lstrip("+-").lower()
+                ival = int(val, 0) if stripped.startswith(("0x", "0o", "0b")) else int(float(val))
+            except (ValueError, OverflowError):
+                ival = 0
+        conv = spec if spec.endswith(("x", "X", "o")) else (spec[:-1] + "d")
         out.append(conv % ival)
-    elif spec.endswith(("f", "F")):
+    elif spec.endswith(("f", "F", "e", "E", "g", "G")):
         val = args[arg_idx] if arg_idx < len(args) else "0.0"
         arg_idx += 1
         try:
@@ -312,6 +319,281 @@ sys.stdout.buffer.write("".join(out).encode("utf-8"))
 
 
 _POLYFILL_CMDS = ("cat", "printf", "tail", "pwd", "touch", "echo", "python3", "true", "false")
+_IN_PROCESS_POLYFILL_CMDS = frozenset(("cat", "printf", "tail", "pwd", "touch", "echo", "true", "false"))
+
+_ECHO_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_POSIX_ESCAPE_RE = re.compile(r"""\\([\\abfnrtv'"]|[0-7]{1,3}|x[0-9a-fA-F]{1,2})""")
+_PRINTF_SPEC_RE = re.compile(r"%(?:[-+ #0])?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGsb%]")
+
+
+def _unescape_posix(text: str) -> str:
+    r"""Раскрыть стандартные POSIX escape-последовательности (\\, \n, \t, \xNN, \NNN)."""
+    return _POSIX_ESCAPE_RE.sub(
+        lambda m: bytes(m.group(0), "ascii").decode("unicode_escape", errors="replace"),
+        text,
+    )
+
+
+def _parse_printf_int(raw: str) -> int:
+    """Разобрать целочисленный аргумент ``printf`` (десятичный, ``0x``/``0o``/``0b`` или float)."""
+    try:
+        return int(raw, 10)
+    except ValueError:
+        try:
+            stripped = raw.lstrip().lstrip("+-").lower()
+            if stripped.startswith(("0x", "0o", "0b")):
+                return int(raw, 0)
+            return int(float(raw))
+        except (ValueError, OverflowError):
+            return 0
+
+
+def _normalize_stdin_bytes(input_data: Any) -> bytes | None:
+    """Привести строковый или байтовый ``input`` к ``bytes | None``."""
+    if isinstance(input_data, str):
+        return input_data.encode("utf-8")
+    if isinstance(input_data, (bytes, bytearray, memoryview)):
+        return bytes(input_data)
+    return None
+
+
+def _validate_polyfill_cwd(cwd: str | os.PathLike[str] | None) -> str:
+    """Проверить и нормализовать рабочую директорию для in-process полифилла."""
+    if cwd is None:
+        return os.getcwd()
+    resolved = os.fspath(cwd)
+    if not os.path.exists(resolved):
+        raise FileNotFoundError(f"Working directory does not exist: {resolved}")
+    if not os.path.isdir(resolved):
+        raise NotADirectoryError(f"Working directory is not a directory: {resolved}")
+    return os.path.abspath(resolved)
+
+
+def _resolve_polyfill_path(path: str, base_dir: str) -> str:
+    """Разрешить относительный путь относительно ``cwd`` без изменения глобального ``os.getcwd()``."""
+    return path if os.path.isabs(path) else os.path.join(base_dir, path)
+
+
+def _parse_tail_args(args: Sequence[str]) -> tuple[int, list[str]]:
+    """Разобрать аргументы ``tail`` (``-n N``, ``-nN``, ``-N``) и вернуть ``(n, files)``."""
+    n = 10
+    files: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-n" and i + 1 < len(args):
+            with contextlib.suppress(ValueError):
+                n = int(args[i + 1])
+            i += 2
+        elif a.startswith("-n") and len(a) > 2:
+            with contextlib.suppress(ValueError):
+                n = int(a[2:])
+            i += 1
+        elif a.startswith("-") and a[1:].isascii() and a[1:].isdigit():
+            n = int(a[1:])
+            i += 1
+        elif a.startswith("-") and a != "-":
+            i += 1
+        else:
+            files.append(a)
+            i += 1
+    return n, files
+
+
+def _polyfill_needs_thread(parts: list[str]) -> bool:
+    """Проверить, обращается ли полифилл к файловой системе (нужен ``asyncio.to_thread``)."""
+    cmd = parts[0].lower()
+    args = parts[1:]
+    if cmd == "touch":
+        return any(not a.startswith("-") for a in args)
+    if cmd == "cat":
+        return any(a != "-" for a in args)
+    if cmd == "tail":
+        _, files = _parse_tail_args(args)
+        return any(f != "-" for f in files)
+    return False
+
+
+def _polyfill_echo(args: Sequence[str], env: Mapping[str, str] | None) -> tuple[int, bytes, bytes]:
+    newline = True
+    escapes = False
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-") and len(args[idx]) > 1:
+        flag = args[idx]
+        if all(c in "neE" for c in flag[1:]):
+            if "n" in flag:
+                newline = False
+            if "e" in flag:
+                escapes = True
+            if "E" in flag:
+                escapes = False
+            idx += 1
+        else:
+            break
+    text = " ".join(args[idx:])
+    if "$" in text:
+        env_map: Mapping[str, str] = env if env is not None else os.environ
+        text = _ECHO_VAR_RE.sub(
+            lambda m: env_map.get(m.group(1) or m.group(2), m.group(0)),
+            text,
+        )
+    if escapes:
+        text = _unescape_posix(text)
+    return 0, text.encode("utf-8") + (b"\n" if newline else b""), b""
+
+
+def _polyfill_touch(args: Sequence[str], base_dir: str) -> tuple[int, bytes, bytes]:
+    no_create = False
+    files: list[str] = []
+    for a in args:
+        if a in ("-c", "--no-create"):
+            no_create = True
+        elif not a.startswith("-"):
+            files.append(a)
+    if not files:
+        return 1, b"", b"touch: missing file operand\n"
+    for f in files:
+        target = _resolve_polyfill_path(f, base_dir)
+        try:
+            if os.path.exists(target):
+                os.utime(target, None)
+            elif not no_create:
+                parent = os.path.dirname(target)
+                if parent and not os.path.isdir(parent):
+                    os.makedirs(parent, exist_ok=True)
+                with open(target, "ab"):
+                    pass
+        except OSError as exc:
+            return 1, b"", f"touch: {f}: {exc}\n".encode("utf-8", errors="replace")
+    return 0, b"", b""
+
+
+def _polyfill_cat(
+    args: Sequence[str],
+    base_dir: str,
+    stdin_bytes: bytes | None,
+) -> tuple[int, bytes, bytes]:
+    exit_code = 0
+    out_buf = bytearray()
+    err_buf = bytearray()
+    for f in args or ["-"]:
+        if f == "-":
+            if stdin_bytes:
+                out_buf.extend(stdin_bytes)
+            continue
+        target = _resolve_polyfill_path(f, base_dir)
+        if not os.path.isfile(target):
+            err_buf.extend(f"cat: {f}: No such file or directory\n".encode("utf-8", errors="replace"))
+            exit_code = 1
+        else:
+            try:
+                with open(target, "rb") as fp:
+                    while chunk := fp.read(65536):
+                        out_buf.extend(chunk)
+            except OSError as exc:
+                err_buf.extend(f"cat: {f}: {exc}\n".encode("utf-8", errors="replace"))
+                exit_code = 1
+    return exit_code, bytes(out_buf), bytes(err_buf)
+
+
+def _polyfill_tail(
+    args: Sequence[str],
+    base_dir: str,
+    stdin_bytes: bytes | None,
+) -> tuple[int, bytes, bytes]:
+    n, files = _parse_tail_args(args)
+    maxlen = max(0, n)
+    out_buf = bytearray()
+    for f in files or ["-"]:
+        if f == "-":
+            lines_deque = collections.deque(io.BytesIO(stdin_bytes or b""), maxlen=maxlen)
+        else:
+            target = _resolve_polyfill_path(f, base_dir)
+            try:
+                with open(target, "rb") as fp:
+                    lines_deque = collections.deque(fp, maxlen=maxlen)
+            except OSError as exc:
+                return 1, bytes(out_buf), f"tail: cannot open {f}: {exc}\n".encode("utf-8", errors="replace")
+        for line in lines_deque:
+            out_buf.extend(line)
+    return 0, bytes(out_buf), b""
+
+
+def _polyfill_printf(args: Sequence[str]) -> tuple[int, bytes, bytes]:
+    if not args:
+        return 1, b"", b"printf: usage: printf format [arguments...]\n"
+    fmt = _unescape_posix(args[0])
+    fmt_args = args[1:]
+    arg_idx = 0
+    out_parts: list[str] = []
+    last_end = 0
+    for m in _PRINTF_SPEC_RE.finditer(fmt):
+        out_parts.append(fmt[last_end : m.start()])
+        spec = m.group(0)
+        last_end = m.end()
+        if spec == "%%":
+            out_parts.append("%")
+        elif spec.endswith("b"):
+            val = fmt_args[arg_idx] if arg_idx < len(fmt_args) else ""
+            arg_idx += 1
+            out_parts.append(_unescape_posix(str(val)))
+        elif spec.endswith(("d", "i", "u", "x", "X", "o")):
+            val = fmt_args[arg_idx] if arg_idx < len(fmt_args) else "0"
+            arg_idx += 1
+            ival = _parse_printf_int(val)
+            conv = spec if spec.endswith(("x", "X", "o")) else (spec[:-1] + "d")
+            out_parts.append(conv % ival)
+        elif spec.endswith(("f", "F", "e", "E", "g", "G")):
+            val = fmt_args[arg_idx] if arg_idx < len(fmt_args) else "0.0"
+            arg_idx += 1
+            try:
+                fval = float(val)
+            except ValueError:
+                fval = 0.0
+            out_parts.append(spec % fval)
+        else:
+            val = fmt_args[arg_idx] if arg_idx < len(fmt_args) else ""
+            arg_idx += 1
+            out_parts.append(spec % val)
+    out_parts.append(fmt[last_end:])
+    return 0, "".join(out_parts).encode("utf-8"), b""
+
+
+def _exec_in_process_polyfill_sync(
+    parts: list[str],
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+    stdin_bytes: bytes | None = None,
+    merge_stderr_to_stdout: bool = False,
+) -> tuple[int, bytes, bytes]:
+    """Выполнить POSIX-полифилл in-process на Windows без создания дочернего ``python.exe``."""
+    cmd = parts[0].lower()
+    args = parts[1:]
+    base_dir = _validate_polyfill_cwd(cwd)
+
+    if cmd == "true":
+        exit_code, stdout, stderr = 0, b"", b""
+    elif cmd == "false":
+        exit_code, stdout, stderr = 1, b"", b""
+    elif cmd == "pwd":
+        exit_code, stdout, stderr = 0, (base_dir + "\n").encode("utf-8"), b""
+    elif cmd == "echo":
+        exit_code, stdout, stderr = _polyfill_echo(args, env)
+    elif cmd == "touch":
+        exit_code, stdout, stderr = _polyfill_touch(args, base_dir)
+    elif cmd == "cat":
+        exit_code, stdout, stderr = _polyfill_cat(args, base_dir, stdin_bytes)
+    elif cmd == "tail":
+        exit_code, stdout, stderr = _polyfill_tail(args, base_dir, stdin_bytes)
+    elif cmd == "printf":
+        exit_code, stdout, stderr = _polyfill_printf(args)
+    else:
+        raise ValueError(f"Unsupported in-process polyfill command: {cmd!r}")
+
+    if merge_stderr_to_stdout and stderr:
+        return exit_code, stdout + stderr, b""
+    return exit_code, stdout, stderr
 
 
 def _is_echo_flag(token: str) -> bool:
@@ -409,6 +691,29 @@ class LocalTransport(BaseTransport):
                 return True
         return False
 
+    @staticmethod
+    def _has_unquoted_shell_operator(command: str) -> bool:
+        """Проверить наличие неэкранированных shell-операторов (``&``, ``|``, ``;``, ``>``, ``<``)."""
+        in_single = False
+        in_double = False
+        escaped = False
+        for ch in command:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and not in_single:
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
+                continue
+            if not in_single and not in_double and ch in "&|;><":
+                return True
+        return False
+
     @classmethod
     def _tokenize_windows_posix_command(cls, command: str) -> list[str] | None:
         """Токенизировать POSIX-подобную строку команды на Windows без порчи путей."""
@@ -416,17 +721,13 @@ class LocalTransport(BaseTransport):
         cmd_first = cmd_stripped.split(None, 1)[0].lower() if cmd_stripped else ""
         if not (cls._has_unquoted_single_quote(command) or cmd_first in _POLYFILL_CMDS):
             return None
+        if cls._has_unquoted_shell_operator(command):
+            return None
         try:
             parts = shlex.split(command, posix=True)
         except ValueError:
             return None
-        if not parts:
-            return None
-        has_shell_operators = any(
-            token in ("&&", "||", "|", ";", "&") or token.startswith((">", "<"))
-            for token in parts
-        )
-        return None if has_shell_operators else parts
+        return parts or None
 
     @staticmethod
     def _prepare_cmd_for_platform(command: str | Sequence[str]) -> str:
@@ -469,12 +770,7 @@ class LocalTransport(BaseTransport):
         env = kwargs.get("env")
         final_env: dict[str, str] | None = {**os.environ, **env} if env else None
 
-        input_data = kwargs.get("input")
-        stdin_bytes: bytes | None = None
-        if isinstance(input_data, str):
-            stdin_bytes = input_data.encode("utf-8")
-        elif isinstance(input_data, bytes):
-            stdin_bytes = input_data
+        stdin_bytes = _normalize_stdin_bytes(kwargs.get("input"))
 
         proc_kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
@@ -540,6 +836,69 @@ class LocalTransport(BaseTransport):
             with contextlib.suppress(Exception):
                 await asyncio.sleep(0)
 
+    @classmethod
+    def _resolve_in_process_polyfill(cls, command: str | Sequence[str]) -> list[str] | None:
+        """Вернуть токены POSIX-полифилла для быстрого in-process запуска на Windows."""
+        if sys.platform != "win32":
+            return None
+        if isinstance(command, (list, tuple)):
+            parts = [str(c) for c in command]
+        elif isinstance(command, str):
+            parts = cls._tokenize_windows_posix_command(command)
+        else:
+            return None
+        if parts and parts[0].lower() in _IN_PROCESS_POLYFILL_CMDS:
+            return parts
+        return None
+
+    async def _run_in_process_polyfill(
+        self,
+        command: str | Sequence[str],
+        parts: list[str],
+        *,
+        timeout: float | None = None,
+        merge_stderr_to_stdout: bool = False,
+        kwargs: Mapping[str, Any],
+    ) -> tuple[int, bytes, bytes, float]:
+        """Запустить Windows POSIX-полифилл in-process (с выносом дискового I/O в поток)."""
+        start_time = time.monotonic()
+        raw_cmd_str = command if isinstance(command, str) else " ".join(str(c) for c in command)
+        cwd = kwargs.get("cwd")
+        env = kwargs.get("env")
+        final_env: dict[str, str] | None = {**os.environ, **env} if env else None
+        stdin_bytes = _normalize_stdin_bytes(kwargs.get("input"))
+
+        if _polyfill_needs_thread(parts):
+            coro = asyncio.to_thread(
+                _exec_in_process_polyfill_sync,
+                parts,
+                cwd=cwd,
+                env=final_env,
+                stdin_bytes=stdin_bytes,
+                merge_stderr_to_stdout=merge_stderr_to_stdout,
+            )
+            try:
+                exit_code, stdout, stderr = (
+                    await asyncio.wait_for(coro, timeout=timeout)
+                    if timeout is not None
+                    else await coro
+                )
+            except builtins.TimeoutError as exc:
+                raise TimeoutError(
+                    f"Local command timed out after {timeout}s",
+                    command=raw_cmd_str,
+                    host="localhost",
+                ) from exc
+        else:
+            exit_code, stdout, stderr = _exec_in_process_polyfill_sync(
+                parts,
+                cwd=cwd,
+                env=final_env,
+                stdin_bytes=stdin_bytes,
+                merge_stderr_to_stdout=merge_stderr_to_stdout,
+            )
+        return exit_code, stdout, stderr, time.monotonic() - start_time
+
     async def _exec_raw(
         self,
         command: str | Sequence[str],
@@ -547,6 +906,16 @@ class LocalTransport(BaseTransport):
         **kwargs: Any,
     ) -> tuple[int, bytes, bytes, float]:
         """Запустить процесс и вернуть сырые байты (exit_code, stdout, stderr, duration)."""
+        polyfill_parts = self._resolve_in_process_polyfill(command)
+        if polyfill_parts is not None:
+            return await self._run_in_process_polyfill(
+                command,
+                polyfill_parts,
+                timeout=timeout,
+                merge_stderr_to_stdout=bool(kwargs.get("merge_stderr_to_stdout", False)),
+                kwargs=kwargs,
+            )
+
         start_time = time.monotonic()
         exec_parts, cmd_to_exec, proc_kwargs, raw_cmd_str, stdin_bytes = (
             self._prepare_subprocess_call(command, **kwargs)
@@ -900,6 +1269,18 @@ class LocalTransport(BaseTransport):
         merge_stderr = bool(kwargs.pop("merge_stderr", True))
         raw_max_line = kwargs.pop("max_line_bytes", None)
         max_line_bytes = int(raw_max_line) if isinstance(raw_max_line, (int, float)) and raw_max_line > 0 else None
+        polyfill_parts = self._resolve_in_process_polyfill(command)
+        if polyfill_parts is not None:
+            _, stdout, _, _ = await self._run_in_process_polyfill(
+                command,
+                polyfill_parts,
+                timeout=timeout,
+                merge_stderr_to_stdout=merge_stderr,
+                kwargs=kwargs,
+            )
+            for raw_line in io.BytesIO(stdout):
+                yield bound_stream_line(raw_line.decode("utf-8", errors="replace").rstrip(), max_line_bytes)
+            return
         exec_parts, cmd_to_exec, proc_kwargs, raw_cmd_str, stdin_bytes = (
             self._prepare_subprocess_call(
                 command,

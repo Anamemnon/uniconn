@@ -753,5 +753,128 @@ def test_worker_runtime_glob_race_depth_cycle_and_lazy_imports(tmp_path: Path) -
     assert [it["name"] for it in items] == ["keep.txt"]
 
 
+async def test_local_worker_uses_stdin_loader_and_lazy_imports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Локальный воркер запускается через короткий stdin-loader и лениво подгружает stdlib-модули."""
+    import asyncio
+
+    orig_create = asyncio.create_subprocess_exec
+    captured_cmds: list[tuple[Any, ...]] = []
+
+    async def _spy_create(*args: Any, **kwargs: Any) -> Any:
+        captured_cmds.append(args)
+        return await orig_create(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spy_create)
+
+    src = (
+        "def _use_lazy_modules(payload):\n"
+        "    return {\n"
+        "        'sha': hashlib.sha256(payload).hexdigest()[:8],\n"
+        "        'name': str(Path('dir') / 'file.txt'),\n"
+        "        'raw': payload,\n"
+        "    }\n"
+    )
+
+    async with Connection.from_uri("local://") as conn:
+        result = await conn.run_python(src, b"hello")
+        assert result["raw"] == b"hello"
+        assert result["sha"] == "2cf24dba"
+        assert result["name"].endswith("file.txt")
+        assert len(captured_cmds) == 1
+        assert "sys.stdin.buffer.read(" in str(captured_cmds[0][3])
+        assert len(str(captured_cmds[0][3])) < 200
+
+        with pytest.raises(ExecutionError, match="boom"):
+            await conn.run_python("def _boom():\n    raise RuntimeError('boom')")
+
+
+def test_op_facts_windows_zero_wmi_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """На Windows _op_facts не вызывает platform.uname() (WMI) и корректно определяет версии ОС."""
+    import platform
+    import types
+
+    from uniconn.core._worker_runtime import WORKER_BOOTSTRAP_SCRIPT
+
+    ns: dict[str, Any] = {}
+    prefix = WORKER_BOOTSTRAP_SCRIPT.split("_REAL_STDOUT.write(_READY")[0]
+    exec(compile(prefix, "<worker_bootstrap>", "exec"), ns, ns)
+
+    def _forbid_uname() -> Any:
+        raise AssertionError("WMI platform.uname() must not be called on Windows")
+
+    monkeypatch.setattr(platform, "uname", _forbid_uname)
+    monkeypatch.setattr(ns["os"], "name", "nt")
+    monkeypatch.setenv("COMPUTERNAME", "WIN-TEST-HOST")
+    monkeypatch.setenv("PROCESSOR_ARCHITECTURE", "AMD64")
+    monkeypatch.delenv("PROCESSOR_ARCHITEW6432", raising=False)
+
+    cases = [
+        (10, 0, 26300, 1, "11"),
+        (10, 0, 19045, 1, "10"),
+        (10, 0, 26100, 3, "2025Server"),
+        (10, 0, 20348, 3, "2022Server"),
+        (6, 3, 9600, 1, "8.1"),
+    ]
+    for major, minor, build, product_type, expected_rel in cases:
+        monkeypatch.setattr(
+            ns["sys"],
+            "getwindowsversion",
+            lambda maj=major, mn=minor, bld=build, pt=product_type: types.SimpleNamespace(
+                major=maj, minor=mn, build=bld, product_type=pt
+            ),
+            raising=False,
+        )
+        facts = ns["_op_facts"]({"force_windows": True})
+        assert facts["os_family"] == "Windows"
+        assert facts["distro"] == f"Windows {expected_rel}"
+        assert facts["kernel"] == expected_rel
+        assert facts["arch"] == "AMD64"
+        assert facts["hostname"] == "WIN-TEST-HOST"
+
+    # COMPUTERNAME >= 15 chars may be NetBIOS-truncated; fall back to socket.gethostname()
+    import socket
+
+    monkeypatch.setenv("COMPUTERNAME", "VERY-LONG-NETBI")
+    monkeypatch.setattr(socket, "gethostname", lambda: "very-long-netbios-host.example")
+    monkeypatch.setattr(
+        ns["sys"],
+        "getwindowsversion",
+        lambda: types.SimpleNamespace(major=10, minor=0, build=26300, product_type=1),
+        raising=False,
+    )
+    facts_long = ns["_op_facts"]({"force_windows": True})
+    assert facts_long["hostname"] == "very-long-netbios-host.example"
+
+
+async def test_local_worker_start_times_out_on_stalled_stdin_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_start_local_worker соблюдает общий таймаут, если зависает proc.stdin.drain()."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    fake_proc = MagicMock()
+    fake_proc.returncode = None
+    fake_proc.stdin = MagicMock()
+    fake_proc.stdin.write = MagicMock()
+
+    async def _hang_drain() -> None:
+        await asyncio.sleep(5.0)
+
+    fake_proc.stdin.drain = AsyncMock(side_effect=_hang_drain)
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.readline = AsyncMock(return_value=b"")
+    fake_proc.kill = MagicMock()
+    fake_proc.wait = AsyncMock(return_value=-9)
+    fake_proc._transport = MagicMock()
+    fake_proc._transport.close = MagicMock()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_proc))
+
+    conn = Connection.from_uri("local://")
+    started = await conn.python_worker._start_local_worker(timeout=0.05)
+    assert started is False
+    assert conn.python_worker.is_unavailable is True
+    fake_proc.kill.assert_called_once()
 
 
