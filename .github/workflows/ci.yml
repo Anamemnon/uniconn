@@ -47,6 +47,9 @@ jobs:
       - name: Core Overhead SLA Check
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
         run: uv run python -m benchmarks.overhead_bench -n 100 -w 10 --check-thresholds
+      - name: Cold Import SLA Check (< 50 ms)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+        run: uv run python -m benchmarks.overhead_bench --cold-import --check-thresholds
       - name: Verify Sphinx Documentation Build (Strict -W)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
         env:

@@ -402,6 +402,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Override P95 SLA threshold for DirectorySynchronizer in µs",
     )
     parser.add_argument(
+        "--cold-import",
+        action="store_true",
+        help="Run cold `import uniconn` SLA check in a fresh subprocess (< 50 ms)",
+    )
+    parser.add_argument(
+        "--threshold-cold-import-ms",
+        type=float,
+        default=50.0,
+        help="Override P95 SLA threshold for cold `import uniconn` in ms (default: 50.0)",
+    )
+    parser.add_argument(
+        "--extended",
+        action="store_true",
+        help="Run extended benchmark suite (benchmarks/extended_bench.py)",
+    )
+    parser.add_argument(
         "--quiet",
         "-q",
         action="store_true",
@@ -409,6 +425,33 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+
+    if args.cold_import and not args.extended:
+        from .extended_bench import bench_cold_import, export_extended_json, render_extended_table
+
+        ci_res = [bench_cold_import(sla_ms=args.threshold_cold_import_ms)]
+        if not args.quiet:
+            print(render_extended_table(ci_res))
+        if args.json:
+            export_extended_json(ci_res, args.json)
+        if args.check_thresholds and not ci_res[0].passed_sla:
+            return 1
+        return 0
+
+    if args.extended:
+        from .extended_bench import main as extended_main
+
+        ext_argv: list[str] = [
+            "--threshold-cold-import-ms",
+            str(args.threshold_cold_import_ms),
+        ]
+        if args.json:
+            ext_argv.extend(["--json", args.json])
+        if args.check_thresholds:
+            ext_argv.append("--check-thresholds")
+        if args.quiet:
+            ext_argv.append("--quiet")
+        return extended_main(ext_argv)
 
     thresholds = dict(DEFAULT_THRESHOLDS_US)
     if args.threshold_pipeline is not None:
