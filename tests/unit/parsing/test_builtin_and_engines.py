@@ -321,3 +321,22 @@ def test_builtin_df_7cols_uptime_pretty_and_aliases() -> None:
     assert sys_parsed["is_active"] is True
     assert sys_parsed["unit"] == "nginx.service"
 
+
+def test_builtin_parse_kv_first_separator_and_table_multi_space_cells() -> None:
+    """parse_kv выбирает первый разделитель (`:` vs `=`), а parse_table сохраняет пробелы внутри колонок."""
+    kv_out = "FOO: bar=baz\nURL=http://example.com:8080\n"
+    kv_parsed = parse_output(kv_out, "kv")
+    assert kv_parsed["FOO"] == "bar=baz"
+    assert kv_parsed["URL"] == "http://example.com:8080"
+
+    tbl_out = (
+        "NAME              STATUS         AGE\n"
+        "web-server        Up 2 hours     3d\n"
+        "db-primary        Up 5 days      12d\n"
+    )
+    tbl_parsed = parse_output(tbl_out, "table")
+    assert tbl_parsed == [
+        {"name": "web-server", "status": "Up 2 hours", "age": "3d"},
+        {"name": "db-primary", "status": "Up 5 days", "age": "12d"},
+    ]
+

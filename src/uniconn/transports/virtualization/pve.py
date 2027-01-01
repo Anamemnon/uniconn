@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import base64
-import contextlib
+import logging
+import math
 import shlex
 import time
 from collections.abc import AsyncIterator, Callable
@@ -18,6 +19,8 @@ from ...result import Result
 from ..base import _iter_local_file_chunks
 from .guest_base import GuestAgentTransportBase, parse_qga_network_interfaces
 from .pve_client import PveFileTruncatedError, PveHttpClient, get_pve_niquests_module, niquests
+
+_logger = logging.getLogger(__name__)
 
 
 class PveTransport(GuestAgentTransportBase):
@@ -65,13 +68,23 @@ class PveTransport(GuestAgentTransportBase):
         scheme = str(opts.get("scheme", "https")).lower()
         port = config.port or 8006
         host = config.host or "localhost"
-        self.base_url = f"{scheme}://{host}:{port}"
+        host_url = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        self.base_url = f"{scheme}://{host_url}:{port}"
 
         from ...core._shell_quoting import parse_verify_ssl
 
         verify_opt = opts.get("verify_ssl", opts.get("verify", True))
         self.verify_ssl: bool | str = parse_verify_ssl(verify_opt, default=True)
-        self.poll_interval = float(opts.get("poll_interval", 0.2))
+        raw_poll = opts.get("poll_interval", 0.2)
+        if isinstance(raw_poll, bool):
+            raise ConfigurationError(f"PVE poll_interval must be a positive number, got {raw_poll!r}")
+        try:
+            poll_interval = float(raw_poll)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(f"PVE poll_interval must be a positive number, got {raw_poll!r}") from exc
+        if not math.isfinite(poll_interval) or poll_interval <= 0:
+            raise ConfigurationError(f"PVE poll_interval must be finite and positive, got {poll_interval}")
+        self.poll_interval = poll_interval
         chunk_size = int(opts.get("chunk_size", 49152))
         if chunk_size <= 0:
             raise ConfigurationError(f"PVE chunk_size must be positive, got {chunk_size}")
@@ -113,10 +126,12 @@ class PveTransport(GuestAgentTransportBase):
             self._connected = True
 
             if self.os_type == "auto":
-                with contextlib.suppress(Exception):
+                try:
                     osinfo = await self.client.agent_get("get-osinfo", timeout=5.0)
                     if isinstance(osinfo, dict):
                         self._apply_osinfo(osinfo)
+                except Exception as exc:
+                    _logger.debug("PVE get-osinfo probe failed during connect: %s", exc)
         except BaseException:
             await self.disconnect()
             raise
@@ -142,6 +157,47 @@ class PveTransport(GuestAgentTransportBase):
         if self._is_windows:
             return ["cmd.exe", "/d", "/s", "/c", command]
         return ["/bin/sh", "-c", command]
+
+    @staticmethod
+    def _parse_snapshot_create_args(tokens: list[str], raw_command: str) -> tuple[str, str, bool]:
+        """Разобрать аргументы ``pve snapshot create`` в ``(snap_name, description, vmstate)``."""
+        desc = ""
+        vmstate = False
+        snap_name: str | None = None
+        idx = 3
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--vmstate":
+                vmstate = True
+            elif tok == "--description":
+                if idx + 1 >= len(tokens):
+                    raise ExecutionError(
+                        "Missing value for '--description' in 'pve snapshot create'",
+                        command=raw_command,
+                    )
+                desc = tokens[idx + 1]
+                idx += 1
+            elif tok.startswith("--description="):
+                desc = tok.split("=", 1)[1]
+            elif tok.startswith("-"):
+                raise ExecutionError(
+                    f"Unsupported flag {tok!r} for 'pve snapshot create'",
+                    command=raw_command,
+                )
+            elif snap_name is None:
+                snap_name = tok
+            else:
+                raise ExecutionError(
+                    f"Unexpected argument {tok!r} for 'pve snapshot create'",
+                    command=raw_command,
+                )
+            idx += 1
+        if not snap_name:
+            raise ExecutionError(
+                "Snapshot name is required for 'pve snapshot create'",
+                command=raw_command,
+            )
+        return snap_name, desc, vmstate
 
     async def _handle_hypervisor_command(
         self,
@@ -175,14 +231,8 @@ class PveTransport(GuestAgentTransportBase):
                     f"Snapshot name is required for 'pve snapshot {snap_action}'",
                     command=raw_command,
                 )
-            snap_name = tokens[3]
             if snap_action == "create":
-                desc = ""
-                vmstate = "--vmstate" in tokens
-                if "--description" in tokens:
-                    idx = tokens.index("--description")
-                    if idx + 1 < len(tokens):
-                        desc = tokens[idx + 1]
+                snap_name, desc, vmstate = self._parse_snapshot_create_args(tokens, raw_command)
                 snap_res = await self.client.create_snapshot(
                     snap_name,
                     description=desc,
@@ -190,9 +240,9 @@ class PveTransport(GuestAgentTransportBase):
                     timeout=timeout,
                 )
             elif snap_action == "rollback":
-                snap_res = await self.client.rollback_snapshot(snap_name, timeout=timeout)
+                snap_res = await self.client.rollback_snapshot(tokens[3], timeout=timeout)
             elif snap_action in ("delete", "remove", "rm"):
-                snap_res = await self.client.delete_snapshot(snap_name, timeout=timeout)
+                snap_res = await self.client.delete_snapshot(tokens[3], timeout=timeout)
             else:
                 raise ExecutionError(f"Unsupported snapshot action: {snap_action!r}", command=raw_command)
 
@@ -218,7 +268,10 @@ class PveTransport(GuestAgentTransportBase):
         eff_timeout = timeout if timeout is not None else self.exec_timeout
         stripped = command.strip()
         if stripped == "pve" or stripped.startswith("pve "):
-            tokens = shlex.split(stripped)
+            try:
+                tokens = shlex.split(stripped)
+            except ValueError as exc:
+                raise ExecutionError(f"Invalid PVE command syntax: {exc}", command=command) from exc
             if tokens and tokens[0] == "pve":
                 return await self._handle_hypervisor_command(tokens, command, eff_timeout)
 
@@ -467,34 +520,42 @@ class PveTransport(GuestAgentTransportBase):
             raise ConnectionError("PVE transport is not connected", host=self.config.host)
         return await self.client.vm_power(action, wait=wait, timeout=timeout)
 
+    @staticmethod
+    def _apply_native_fact_probe(payload: dict[str, Any], endpoint: str, res: Any) -> None:
+        """Сохранить результат отдельной QGA-пробы в словарь нативных фактов."""
+        if endpoint == "get-osinfo" and isinstance(res, dict):
+            payload["osinfo"] = res
+        elif endpoint == "get-host-name" and isinstance(res, dict) and res.get("host-name"):
+            payload["hostname"] = str(res["host-name"])
+        elif endpoint == "network-get-interfaces" and isinstance(res, list):
+            payload["interfaces"] = parse_qga_network_interfaces(res)
+            payload["raw_interfaces"] = res
+        elif endpoint == "get-fsinfo" and isinstance(res, list):
+            payload["fsinfo"] = res
+        elif endpoint == "get-vcpus" and isinstance(res, list):
+            payload["vcpus"] = res
+
     async def gather_qga_native_facts(self, timeout: float = 5.0) -> dict[str, Any]:
         """Собрать нативные факты через REST-прокси агента Proxmox VE и статус ВМ."""
         if not self._connected or self.client is None:
             return {}
         payload: dict[str, Any] = {"vmid": self.vmid, "node": self.node}
-        with contextlib.suppress(Exception):
-            osinfo = await self.client.agent_get("get-osinfo", timeout=timeout)
-            if isinstance(osinfo, dict):
-                payload["osinfo"] = osinfo
-        with contextlib.suppress(Exception):
-            hn = await self.client.agent_get("get-host-name", timeout=timeout)
-            if isinstance(hn, dict) and hn.get("host-name"):
-                payload["hostname"] = str(hn["host-name"])
-        with contextlib.suppress(Exception):
-            raw_ifaces = await self.client.agent_get("network-get-interfaces", timeout=timeout)
-            if isinstance(raw_ifaces, list):
-                payload["interfaces"] = parse_qga_network_interfaces(raw_ifaces)
-                payload["raw_interfaces"] = raw_ifaces
-        with contextlib.suppress(Exception):
-            fsinfo = await self.client.agent_get("get-fsinfo", timeout=timeout)
-            if isinstance(fsinfo, list):
-                payload["fsinfo"] = fsinfo
-        with contextlib.suppress(Exception):
-            vcpus = await self.client.agent_get("get-vcpus", timeout=timeout)
-            if isinstance(vcpus, list):
-                payload["vcpus"] = vcpus
-        with contextlib.suppress(Exception):
+        for endpoint in (
+            "get-osinfo",
+            "get-host-name",
+            "network-get-interfaces",
+            "get-fsinfo",
+            "get-vcpus",
+        ):
+            try:
+                res = await self.client.agent_get(endpoint, timeout=timeout)
+                self._apply_native_fact_probe(payload, endpoint, res)
+            except Exception as exc:
+                _logger.debug("PVE native fact probe %r failed: %s", endpoint, exc)
+        try:
             payload["vm_status"] = await self.client.vm_status(timeout=timeout)
+        except Exception as exc:
+            _logger.debug("PVE vm_status probe failed: %s", exc)
         return payload
 
 

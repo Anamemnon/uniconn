@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ntpath
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -21,7 +22,6 @@ from ._risk_rules import (
     _FIND_MUTATING_FLAGS,
     _FORBIDDEN_FILE_PREFIXES,
     _FORBIDDEN_PATTERNS,
-    _FORBIDDEN_READ_EXACT,
     _GIT_RO_SUBCOMMANDS,
     _MUTATING_EXECUTABLES,
     _MUTATING_PATTERNS,
@@ -331,7 +331,11 @@ class ActionRiskClassifier:
             candidates = list(atom.arguments) + [
                 str(v) for k, v in flags_lower.items() if k in ("-path", "-literalpath") and isinstance(v, str)
             ]
-            if has_recurse and any(_PS_CRITICAL_ROOT_RE.match(str(c).strip()) for c in candidates):
+            if has_recurse and any(
+                _PS_CRITICAL_ROOT_RE.match(raw_c) or _PS_CRITICAL_ROOT_RE.match(ntpath.normpath(raw_c))
+                for c in candidates
+                if (raw_c := str(c).strip().strip("'\""))
+            ):
                 return _pick(
                     ActionRiskTier.TIER_3_FORBIDDEN,
                     "Recursive Remove-Item against system root or Windows directory is forbidden",
@@ -418,7 +422,7 @@ class ActionRiskClassifier:
         for redir in getattr(atom, "redirects", ()):
             match = _OUTPUT_REDIRECT_TARGET_RE.search(redir.strip())
             if match:
-                _check_target(match.group(1))
+                _check_target(match.group(1).strip("'\""))
 
         if atom.executable == "tee":
             for arg in atom.arguments:
@@ -478,12 +482,23 @@ class ActionRiskClassifier:
         if base_bin in _AWK_BINARIES:
             return cls._classify_awk(args, flags_dict)
         if base_bin == "ip":
+            if (
+                any(k in ("-b", "-batch", "--batch") for k in flags_dict)
+                or (sub == "netns" and "exec" in args_lower)
+            ):
+                return ActionRiskTier.TIER_2_DESTRUCTIVE, "Executing batch or netns exec command via ip"
             ip_mut = ("add", "del", "delete", "set", "flush", "change", "replace")
             if sub in ip_mut or any(a in ip_mut for a in args_lower):
                 return ActionRiskTier.TIER_2_DESTRUCTIVE, "Network interface or routing table modification via ip"
             return ActionRiskTier.TIER_0_SAFE, "Safe read-only command (ip)"
         if base_bin == "sysctl":
-            if "-w" in flags_dict or any("=" in a for a in args_lower):
+            if (
+                "-w" in flags_dict
+                or "--system" in flags_dict
+                or "--load" in flags_dict
+                or any(k == "-p" or k.startswith("-p") for k in flags_dict)
+                or any("=" in a for a in args_lower)
+            ):
                 return ActionRiskTier.TIER_1_MUTATING, "Kernel parameter modification via sysctl"
             return ActionRiskTier.TIER_0_SAFE, "Safe read-only command (sysctl)"
         if base_bin == "systemctl":
@@ -499,6 +514,10 @@ class ActionRiskClassifier:
                 return ActionRiskTier.TIER_1_MUTATING, "find with command execution or file output flags"
             return ActionRiskTier.TIER_0_SAFE, "Read-only find search"
         if base_bin == "git":
+            if any(k in flags_dict for k in ("-c", "--exec-path")):
+                return ActionRiskTier.TIER_2_DESTRUCTIVE, "Git config/exec-path override may execute arbitrary commands"
+            if any(k in flags_dict for k in ("--output", "--ext-diff")):
+                return ActionRiskTier.TIER_1_MUTATING, "Git output redirection or external diff execution"
             if sub is None or sub in _GIT_RO_SUBCOMMANDS:
                 return ActionRiskTier.TIER_0_SAFE, "Read-only git inspection"
             return ActionRiskTier.TIER_1_MUTATING, f"Git operation: {sub}"
@@ -575,8 +594,10 @@ class ActionRiskClassifier:
         ):
             return _pick(ActionRiskTier.TIER_2_DESTRUCTIVE, "Destructive firewall rule modification or flush")
 
-        if base_bin in ("passwd", "chage") and (base_bin == "chage" or "-l" in flags_dict):
-            return _pick(ActionRiskTier.TIER_2_DESTRUCTIVE, "Deleting or locking system user/group accounts")
+        if base_bin == "passwd" and flags_dict and set(flags_dict) <= {"-S", "--status"}:
+            return _pick(ActionRiskTier.TIER_0_SAFE, "Read-only password status query (passwd -S)")
+        if base_bin in ("passwd", "chpasswd", "chage"):
+            return _pick(ActionRiskTier.TIER_2_DESTRUCTIVE, "Modifying, deleting, or locking system user accounts")
 
         special = cls._classify_special_binary(base_bin, sub, atom.arguments, args_lower, flags_dict)
         if special is not None:
@@ -612,11 +633,7 @@ class ActionRiskClassifier:
         norm_path = _resolve_normalized_write_path(path)
         reasons: list[str] = []
 
-        if (
-            norm_path in ("/", "/etc/sudoers")
-            or norm_path in _FORBIDDEN_READ_EXACT
-            or norm_path.startswith((*_FORBIDDEN_FILE_PREFIXES, "/etc/sudoers.d/"))
-        ):
+        if norm_path == "/" or _match_forbidden_read_path(path) is not None:
             return RiskAssessment(
                 risk_tier=ActionRiskTier.TIER_3_FORBIDDEN,
                 reasons=(f"Writing to critical device or security file {norm_path!r} is forbidden",),

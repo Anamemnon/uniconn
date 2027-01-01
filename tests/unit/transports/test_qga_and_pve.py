@@ -684,6 +684,52 @@ class TestPveTransportAndMockServer:
             sig_res = await conn.run("echo test")
             assert sig_res.exit_code == 143
 
+    async def test_pve_ipv6_poll_interval_and_snapshot_flag_validation(self) -> None:
+        """PveTransport экранирует IPv6, валидирует poll_interval и строго парсит флаги snapshot create."""
+        from uniconn.exceptions import ExecutionError
+
+        cfg_v6 = ConnectionConfig(
+            transport="pve",
+            host="2001:db8::1",
+            port=8006,
+            options={"vmid": 105},
+        )
+        with patch("uniconn.transports.virtualization.pve.get_pve_niquests_module", return_value=MagicMock()):
+            tr_v6 = PveTransport(cfg_v6)
+        assert tr_v6.base_url == "https://[2001:db8::1]:8006"
+
+        for bad_poll in (0, -0.5, float("nan"), float("inf"), True, "abc"):
+            cfg_bad = ConnectionConfig(
+                transport="pve",
+                host="pve.local",
+                port=8006,
+                options={"vmid": 105, "poll_interval": bad_poll},
+            )
+            with (
+                patch("uniconn.transports.virtualization.pve.get_pve_niquests_module", return_value=MagicMock()),
+                pytest.raises(ConfigurationError, match="poll_interval"),
+            ):
+                PveTransport(cfg_bad)
+
+        mock_pve = MockPveServer(node="pve-node1", vmid=105)
+        conn = self._make_pve_connection(
+            "pve://root@pam!uniconn:token-secret-123@pve.local:8006/105?node=pve-node1",
+            mock_pve,
+        )
+        async with conn:
+            # Флаг --vmstate перед именем и --description=... парсятся корректно
+            res = await conn.run("pve snapshot create --vmstate --description=my-desc snap_ok")
+            assert res.json()["snapshot"] == "snap_ok"
+
+            with pytest.raises(ExecutionError, match="Invalid PVE command syntax"):
+                await conn.run('pve snapshot create "unclosed')
+
+            with pytest.raises(ExecutionError, match="Missing value for '--description'"):
+                await conn.run("pve snapshot create snap_bad --description")
+
+            with pytest.raises(ExecutionError, match="Unsupported flag"):
+                await conn.run("pve snapshot create --bogus snap_bad")
+
 
 def test_guest_base_windows_env_injection_switches_to_encoded_command() -> None:
     """GuestAgentTransportBase на Windows переключается на PowerShell EncodedCommand при спецсимволах в cwd/env."""

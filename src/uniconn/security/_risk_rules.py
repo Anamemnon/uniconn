@@ -314,8 +314,8 @@ def _match_forbidden_read_path(raw_path: str) -> str | None:
     norm_path = _resolve_normalized_write_path(raw_path)
     norm_lower = norm_path.lower()
     if (
-        norm_path in _FORBIDDEN_READ_EXACT
-        or norm_path.startswith(_FORBIDDEN_READ_PREFIXES)
+        norm_lower in _FORBIDDEN_READ_EXACT
+        or norm_lower.startswith(_FORBIDDEN_READ_PREFIXES)
         or any(pat.search(norm_lower) for pat in _FORBIDDEN_READ_REGEXES)
     ):
         return norm_path

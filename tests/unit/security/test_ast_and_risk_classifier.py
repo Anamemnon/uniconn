@@ -581,3 +581,47 @@ class TestActionRiskClassifier:
 
         nested = ActionRiskClassifier.classify_command("echo $(echo $(rm -rf /var/log/old))")
         assert nested.risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE
+
+
+def test_risk_classifier_hardened_bypass_vectors() -> None:
+    """Проверка закрытия обходов: ip netns exec/-b, sysctl -p/--system, git -c/--output, passwd, Remove-Item .., file write."""
+    # ip netns exec / batch
+    assert ActionRiskClassifier.classify_command("ip netns exec ns1 id").risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE
+    assert ActionRiskClassifier.classify_command("ip -b /tmp/cmds.txt").risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE
+    assert (
+        ActionRiskClassifier.classify_command("ip --batch=/tmp/cmds.txt").risk_tier
+        == ActionRiskTier.TIER_2_DESTRUCTIVE
+    )
+    assert ActionRiskClassifier.classify_command("ip route show").risk_tier == ActionRiskTier.TIER_0_SAFE
+
+    # sysctl -p / --system / --load
+    assert ActionRiskClassifier.classify_command("sysctl -p /tmp/evil.conf").risk_tier == ActionRiskTier.TIER_1_MUTATING
+    assert ActionRiskClassifier.classify_command("sysctl --system").risk_tier == ActionRiskTier.TIER_1_MUTATING
+    assert ActionRiskClassifier.classify_command("sysctl kernel.hostname").risk_tier == ActionRiskTier.TIER_0_SAFE
+
+    # git -c / --exec-path / --output
+    assert (
+        ActionRiskClassifier.classify_command("git -c core.sshCommand=evil status").risk_tier
+        == ActionRiskTier.TIER_2_DESTRUCTIVE
+    )
+    assert (
+        ActionRiskClassifier.classify_command("git diff --output=/tmp/out.patch").risk_tier
+        == ActionRiskTier.TIER_1_MUTATING
+    )
+    assert ActionRiskClassifier.classify_command("git status").risk_tier == ActionRiskTier.TIER_0_SAFE
+
+    # passwd / chpasswd vs read-only passwd -S
+    assert ActionRiskClassifier.classify_command("passwd root").risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE
+    assert ActionRiskClassifier.classify_command("chpasswd").risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE
+    assert ActionRiskClassifier.classify_command("passwd -S deploy").risk_tier == ActionRiskTier.TIER_0_SAFE
+    assert ActionRiskClassifier.classify_command("passwd -S -l deploy").risk_tier == ActionRiskTier.TIER_2_DESTRUCTIVE
+
+    # PowerShell Remove-Item with .. traversal to drive root
+    assert (
+        ActionRiskClassifier.classify_command("Remove-Item -Recurse -Force C:\\Temp\\..\\..\\").risk_tier
+        == ActionRiskTier.TIER_3_FORBIDDEN
+    )
+
+    # classify_file_write catches case-insensitive and regex forbidden paths
+    assert ActionRiskClassifier.classify_file_write("/ETC/SHADOW").risk_tier == ActionRiskTier.TIER_3_FORBIDDEN
+    assert ActionRiskClassifier.classify_file_write("/home/user/.ssh/id_rsa").risk_tier == ActionRiskTier.TIER_3_FORBIDDEN

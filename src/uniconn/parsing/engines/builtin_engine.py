@@ -434,9 +434,16 @@ def parse_kv(text: str) -> dict[str, Any]:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        sep = "=" if "=" in line else (":" if ":" in line else None)
-        if sep is None:
+        eq_idx = line.find("=")
+        colon_idx = line.find(":")
+        if eq_idx == -1 and colon_idx == -1:
             continue
+        if eq_idx == -1:
+            sep = ":"
+        elif colon_idx == -1:
+            sep = "="
+        else:
+            sep = "=" if eq_idx < colon_idx else ":"
         k, v = line.split(sep, 1)
         key = k.strip()
         val_str = v.strip().strip("'\"")
@@ -458,8 +465,10 @@ def parse_table(text: str) -> list[dict[str, Any]]:
         data_lines = data_lines[1:]
 
     # Если колонки разделены двумя и более пробелами, используем выравнивание по колонкам
-    multi_space_cols = [c.strip() for c in re.split(r"\s{2,}", header_line.strip()) if c.strip()]
-    if len(multi_space_cols) >= 2:
+    multi_space_re = re.compile(r"\s{2,}")
+    multi_space_cols = [c.strip() for c in multi_space_re.split(header_line.strip()) if c.strip()]
+    used_multi_space = len(multi_space_cols) >= 2
+    if used_multi_space:
         headers = [_normalize_header(h) for h in multi_space_cols]
     else:
         headers = [_normalize_header(h) for h in header_line.split()]
@@ -473,11 +482,15 @@ def parse_table(text: str) -> list[dict[str, Any]]:
         stripped = line.strip()
         if not stripped or all(c in "-=+ \t" for c in stripped):
             continue
-        parts = stripped.split(None, num_cols - 1)
-        if len(parts) < num_cols:
-            multi_parts = [p.strip() for p in re.split(r"\s{2,}", stripped) if p.strip()]
-            if len(multi_parts) == num_cols:
-                parts = multi_parts
+        if used_multi_space:
+            multi_parts = [p.strip() for p in multi_space_re.split(stripped) if p.strip()]
+            parts = multi_parts if len(multi_parts) == num_cols else stripped.split(None, num_cols - 1)
+        else:
+            parts = stripped.split(None, num_cols - 1)
+            if len(parts) < num_cols:
+                multi_parts = [p.strip() for p in multi_space_re.split(stripped) if p.strip()]
+                if len(multi_parts) == num_cols:
+                    parts = multi_parts
         row_dict: dict[str, Any] = {}
         for idx, hdr in enumerate(headers):
             val = parts[idx] if idx < len(parts) else ""
