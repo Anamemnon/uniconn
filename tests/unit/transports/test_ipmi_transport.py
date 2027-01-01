@@ -749,3 +749,35 @@ class TestIPMISessionReuse:
             assert result.exit_code == 0
             mock_ipmi_cmd.get_power.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_sensor_errors_logged_and_zero_timeout_respected(
+        self, ipmi_config: ConnectionConfig, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Сбои SDR логируются на DEBUG, а timeout=0.0 не подменяется значением config.timeout."""
+        from uniconn.exceptions import TimeoutError as UniconnTimeoutError
+        from uniconn.transports.bmc._ipmi import _collect_detailed_sensors
+
+        mock_cmd = MagicMock()
+        mock_cmd.get_sensor_descriptions.side_effect = RuntimeError("desc boom")
+        mock_cmd.get_sensor_data.side_effect = RuntimeError("sdata boom")
+        mock_cmd.get_health.return_value = {"health": "OK"}
+
+        with caplog.at_level("DEBUG"):
+            out = _collect_detailed_sensors(mock_cmd)
+        assert out["health"] == "OK"
+        msgs = [r.message for r in caplog.records]
+        assert any("desc boom" in m for m in msgs)
+        assert any("sdata boom" in m for m in msgs)
+
+        mock_cmd.get_power.return_value = {"powerstate": "on"}
+        mock_ipmi_module = MagicMock()
+        mock_ipmi_module.Command = MagicMock(return_value=mock_cmd)
+        with patch("uniconn.transports.bmc._ipmi.ipmi_cmd", mock_ipmi_module):
+            from uniconn.transports.bmc._ipmi import IPMITransport
+
+            transport = IPMITransport(ipmi_config)
+            await transport.connect()
+            with pytest.raises(UniconnTimeoutError):
+                await transport.run("power status", timeout=0.0)
+            await transport.disconnect()
+

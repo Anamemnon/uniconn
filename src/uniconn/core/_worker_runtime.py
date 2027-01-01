@@ -27,8 +27,8 @@ _SERIALIZED_CODE_CACHE: weakref.WeakKeyDictionary[Any, tuple[str, str, bool]] = 
 
 # Компактный самодостаточный bootstrap-скрипт удалённого Python 3 воркера (только stdlib)
 WORKER_BOOTSTRAP_SCRIPT = r"""
-import asyncio, base64, contextlib, difflib, fnmatch, glob, hashlib, inspect
-import io, json, os, pathlib, platform, re, shutil, socket, stat, struct, sys, time, traceback
+import base64, contextlib, fnmatch, glob, hashlib
+import io, json, os, pathlib, re, shutil, socket, stat, struct, sys, time, traceback
 try:
     import fcntl, pwd, grp
 except ImportError:
@@ -37,36 +37,64 @@ except ImportError:
 _REAL_STDOUT = sys.stdout
 _READY = "__UNICONN_PYWORKER_READY__"
 _PREFIX = "__UNICONN_PYRPC__:"
+_MAX_RPC_DEPTH = 64
 
 _BASE_NS = {
     "os": os, "sys": sys, "json": json, "re": re, "pathlib": pathlib, "Path": pathlib.Path,
-    "platform": platform, "shutil": shutil, "socket": socket, "stat": stat, "time": time,
-    "hashlib": hashlib, "fnmatch": fnmatch, "glob": glob, "difflib": difflib,
-    "pwd": pwd, "grp": grp, "asyncio": asyncio,
+    "shutil": shutil, "socket": socket, "stat": stat, "time": time,
+    "hashlib": hashlib, "fnmatch": fnmatch, "glob": glob,
+    "pwd": pwd, "grp": grp,
 }
 
-def _decode_input(val):
+_LAZY_MOD_PATTERNS = {
+    "platform": re.compile(r"\bplatform\b"),
+    "difflib": re.compile(r"\bdifflib\b"),
+    "asyncio": re.compile(r"\basyncio\b"),
+}
+
+def _build_exec_ns(source):
+    ns = dict(_BASE_NS)
+    for mod_name, pat in _LAZY_MOD_PATTERNS.items():
+        if pat.search(source):
+            ns[mod_name] = __import__(mod_name)
+    return ns
+
+def _decode_input(val, _depth=0):
+    if _depth > _MAX_RPC_DEPTH:
+        raise ValueError(f"RPC input nesting exceeds max depth {_MAX_RPC_DEPTH}")
     if isinstance(val, dict):
         if len(val) == 1 and "__bytes_b64__" in val:
             return base64.b64decode(val["__bytes_b64__"])
-        return {k: _decode_input(v) for k, v in val.items()}
+        return {k: _decode_input(v, _depth + 1) for k, v in val.items()}
     if isinstance(val, list):
-        return [_decode_input(x) for x in val]
+        return [_decode_input(x, _depth + 1) for x in val]
     return val
 
-def _normalize_value(val):
+def _normalize_value(val, _depth=0, _seen=None):
     if val is None or isinstance(val, (bool, int, float, str)):
         return val
+    if _depth > _MAX_RPC_DEPTH:
+        raise ValueError(f"RPC output nesting exceeds max depth {_MAX_RPC_DEPTH}")
     if isinstance(val, bytes):
         return {"__bytes_b64__": base64.b64encode(val).decode("ascii")}
     if isinstance(val, pathlib.PurePath):
         return str(val)
-    if isinstance(val, (list, tuple, set, frozenset)):
-        return [_normalize_value(x) for x in val]
-    if isinstance(val, dict):
-        return {str(k): _normalize_value(v) for k, v in val.items()}
-    if hasattr(val, "to_dict") and callable(val.to_dict):
-        return _normalize_value(val.to_dict())
+    if isinstance(val, (list, tuple, set, frozenset, dict)) or (
+        hasattr(val, "to_dict") and callable(val.to_dict)
+    ):
+        seen = set() if _seen is None else _seen
+        obj_id = id(val)
+        if obj_id in seen:
+            return "<circular>"
+        seen.add(obj_id)
+        try:
+            if isinstance(val, dict):
+                return {str(k): _normalize_value(v, _depth + 1, seen) for k, v in val.items()}
+            if isinstance(val, (list, tuple, set, frozenset)):
+                return [_normalize_value(x, _depth + 1, seen) for x in val]
+            return _normalize_value(val.to_dict(), _depth + 1, seen)
+        finally:
+            seen.discard(obj_id)
     return repr(val)
 
 def _stat_dict(st, is_link=False):
@@ -100,8 +128,11 @@ def _op_glob(req):
                     is_lnk = entry.is_symlink()
                     st = entry.stat(follow_symlinks=True)
                 except OSError:
-                    st = entry.stat(follow_symlinks=False)
-                    is_lnk = True
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        is_lnk = True
+                    except OSError:
+                        continue
                 items.append({
                     "path": entry.path,
                     "rel_path": entry.name,
@@ -133,6 +164,7 @@ def _op_glob(req):
     return items
 
 def _op_facts(req):
+    import platform
     is_win = os.name == "nt" or bool(req.get("force_windows", False))
     uname = platform.uname()
     os_family = "Windows" if is_win else (uname.system or "Linux")
@@ -495,7 +527,8 @@ def _handle_request(req):
             if env:
                 for k, v in env.items():
                     os.environ[str(k)] = str(v)
-            ns = dict(_BASE_NS)
+            ns = _build_exec_ns(source)
+            base_keys = frozenset(ns)
             if is_expr:
                 val = eval(source, ns, ns)
                 res = val(*args, **kwargs) if callable(val) else val
@@ -503,15 +536,18 @@ def _handle_request(req):
                 exec(compile(source, "<uniconn_run_python>", "exec"), ns, ns)
                 target_fn = ns.get(func_name)
                 if not callable(target_fn):
-                    for v in reversed(list(ns.values())):
-                        if callable(v) and v not in _BASE_NS.values():
+                    for k, v in reversed(list(ns.items())):
+                        if k not in base_keys and callable(v):
                             target_fn = v
                             break
                 if not callable(target_fn):
                     raise ValueError(f"Callable {func_name!r} not found in source")
                 res = target_fn(*args, **kwargs)
-            if inspect.iscoroutine(res):
-                res = asyncio.run(res)
+            if hasattr(res, "__await__"):
+                import asyncio as _asyncio
+                import inspect as _inspect
+                if _inspect.iscoroutine(res):
+                    res = _asyncio.run(res)
             return _normalize_value(res)
         finally:
             if cwd:

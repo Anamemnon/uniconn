@@ -7,6 +7,7 @@ import ctypes
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -578,7 +579,6 @@ class TestProvisioningPackageDecomposition:
     @pytest.mark.asyncio
     async def test_ensure_file_sudo_remote_delegates_to_safe_atomic_staging(self, tmp_path: Path) -> None:
         """ensure_file(..., sudo=True, backup=False) использует безопасный _stage_and_sudo_move (umask 077, chown 0:0)."""
-        from typing import Any
 
         conn = Connection.from_uri("ssh://ops@app-node", dry_run=True)
         conn._transport._connected = True
@@ -615,7 +615,6 @@ class TestProvisioningPackageDecomposition:
     @pytest.mark.asyncio
     async def test_write_file_sudo_dry_run_false_creates_real_temp_dir(self) -> None:
         """write_file(..., sudo=True, dry_run=False) на dry_run=True создаёт реальный staging temp_dir."""
-        from typing import Any
 
         conn = Connection.from_uri("ssh://ops@app-node", dry_run=True)
         conn._transport._connected = True
@@ -735,6 +734,64 @@ async def test_external_tool_runner_blocks_unsafe_artifact_glob() -> None:
         assert isinstance(res, dict)
         assert res["ok"] is False
         assert "Unsafe characters in artifact_glob" in res["error"]
+
+        for extra_bad in ("/tmp/a\x00b.tar.gz", "-exec rm -rf /"):
+            res_extra = await runner.run_tool(
+                ExternalToolSpec(
+                    name="bad2",
+                    command="echo ok",
+                    output_mode="artifact",
+                    artifact_glob=extra_bad,
+                )
+            )
+            assert res_extra["ok"] is False
+            assert "Unsafe characters in artifact_glob" in res_extra["error"]
+
+
+@pytest.mark.asyncio
+async def test_external_tool_runner_forwards_sudo_to_glob_and_matches_windows_path(
+    tmp_path: Path,
+) -> None:
+    """ExternalToolRunner прокидывает sudo/sudo_user в glob_cmd с `--` и матчит Windows-пути."""
+    from uniconn.services.facts import _ARTIFACT_PATH_RE, ExternalToolRunner
+    from uniconn.services.facts_models import ExternalToolSpec
+
+    m = _ARTIFACT_PATH_RE.search("Saved report to C:\\Temp\\diag_01.tar.gz")
+    assert m is not None and m.group(1) == "C:\\Temp\\diag_01.tar.gz"
+    m_list = _ARTIFACT_PATH_RE.search("[/tmp/a.log,/tmp/b.log]")
+    assert m_list is not None and m_list.group(1) == "/tmp/a.log"
+    m_amp = _ARTIFACT_PATH_RE.search("path=/tmp/a.txt&x=/tmp/b.txt")
+    assert m_amp is not None and m_amp.group(1) == "/tmp/a.txt"
+    assert _ARTIFACT_PATH_RE.search("Downloaded from http://host/file.json") is None
+
+    conn = Connection.from_uri("ssh://ops@host")
+    recorded: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_run(cmd: str, **kwargs: Any) -> Result:
+        recorded.append((cmd, kwargs))
+        if cmd.startswith("ls -1td -- "):
+            return Result(exit_code=0, stdout="/root/sos.tar.xz\n", stderr="", duration=0.0, command=cmd)
+        return Result(exit_code=0, stdout="", stderr="", duration=0.0, command=cmd)
+
+    conn.run = AsyncMock(side_effect=fake_run)  # type: ignore[method-assign]
+    conn.files.download = AsyncMock()  # type: ignore[method-assign]
+
+    runner = ExternalToolRunner(conn)
+    spec = ExternalToolSpec(
+        name="sos",
+        command="sosreport --batch",
+        output_mode="artifact",
+        artifact_glob="/root/sos*.tar.xz",
+        sudo=True,
+        sudo_user="root",
+        local_dir=str(tmp_path),
+    )
+    out = await runner.run_tool(spec)
+    assert out["ok"] is True
+    glob_calls = [(c, kw) for c, kw in recorded if c.startswith("ls -1td -- ")]
+    assert len(glob_calls) == 1
+    assert glob_calls[0][1].get("sudo") is True
+    assert glob_calls[0][1].get("sudo_user") == "root"
 
 
 @pytest.mark.asyncio

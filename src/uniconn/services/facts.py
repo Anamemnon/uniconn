@@ -42,8 +42,24 @@ if TYPE_CHECKING:
 _logger = get_logger("uniconn.services.facts")
 
 _ARTIFACT_PATH_RE = re.compile(
-    r"(/[A-Za-z0-9._/-]+\.(?:tar\.xz|tar\.gz|tgz|tar\.bz2|zip|log|json|txt))"
+    r"(?<![A-Za-z0-9:/])((?:[A-Za-z]:\\[A-Za-z0-9._\\-]+|/[A-Za-z0-9._/-]+)"
+    r"\.(?:tar\.xz|tar\.gz|tgz|tar\.bz2|zip|log|json|txt))\b"
 )
+
+
+def _is_conn_run_mocked(conn: Connection) -> bool:
+    """Проверить, переопределён ли метод ``run`` у подключения или транспорта (для тестов/моков)."""
+    conn_run = getattr(conn, "run", None)
+    conn_type_run = getattr(type(conn), "run", None)
+    if getattr(conn_run, "__func__", None) is not conn_type_run:
+        return True
+    tr = getattr(conn, "transport", None)
+    if tr is not None:
+        tr_run = getattr(tr, "run", None)
+        tr_type_run = getattr(type(tr), "run", None)
+        if getattr(tr_run, "__func__", None) is not tr_type_run:
+            return True
+    return False
 
 
 def _mask_fact_text(value: str, *, enabled: bool) -> str:
@@ -131,7 +147,10 @@ class ExternalToolRunner:
         if (
             tool.output_mode == "artifact"
             and tool.artifact_glob
-            and re.search(r"[;|&`$><\n\r]", tool.artifact_glob)
+            and (
+                re.search(r"[;|&`$><\n\r\x00]", tool.artifact_glob)
+                or tool.artifact_glob.lstrip().startswith("-")
+            )
         ):
             return {
                 "ok": False,
@@ -139,13 +158,14 @@ class ExternalToolRunner:
                 "error": f"Unsafe characters in artifact_glob: {tool.artifact_glob!r}",
             }
 
+        probe_kw: dict[str, Any] = {"raise_on_error": False}
+        if tool.sudo:
+            probe_kw["sudo"] = True
+            if tool.sudo_user is not None:
+                probe_kw["sudo_user"] = tool.sudo_user
+
         binary = tool.resolved_binary()
         if binary:
-            probe_kw: dict[str, Any] = {"raise_on_error": False}
-            if tool.sudo:
-                probe_kw["sudo"] = True
-                if tool.sudo_user is not None:
-                    probe_kw["sudo_user"] = tool.sudo_user
             if _is_windows_remote_connection(self._conn):
                 ps_bin = "'" + binary.replace("'", "''") + "'"
                 probe = f"if (Get-Command {ps_bin} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
@@ -154,7 +174,7 @@ class ExternalToolRunner:
             elif (
                 self._conn.config.transport == "local"
                 and sys.platform == "win32"
-                and not FactCollector(self._conn)._is_run_mocked()
+                and not _is_conn_run_mocked(self._conn)
             ):
                 import shutil
 
@@ -201,10 +221,10 @@ class ExternalToolRunner:
                         "Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName"
                     )
                 else:
-                    glob_cmd = f"ls -1td {tool.artifact_glob} 2>/dev/null | head -n 1"
+                    glob_cmd = f"ls -1td -- {tool.artifact_glob} 2>/dev/null | head -n 1"
                 glob_res = await self._conn.run(
                     glob_cmd,
-                    raise_on_error=False,
+                    **probe_kw,
                 )
                 if glob_res.ok and glob_res.stdout.strip():
                     remote_artifact = glob_res.stdout.strip().splitlines()[0].strip()
@@ -268,17 +288,7 @@ class FactCollector:
 
     def _is_run_mocked(self) -> bool:
         """Проверить, переопределен ли метод run у подключения или транспорта (для тестов/моков)."""
-        conn_run = getattr(self._conn, "run", None)
-        conn_type_run = getattr(type(self._conn), "run", None)
-        if getattr(conn_run, "__func__", None) is not conn_type_run:
-            return True
-        tr = getattr(self._conn, "transport", None)
-        if tr is not None:
-            tr_run = getattr(tr, "run", None)
-            tr_type_run = getattr(type(tr), "run", None)
-            if getattr(tr_run, "__func__", None) is not tr_type_run:
-                return True
-        return False
+        return _is_conn_run_mocked(self._conn)
 
     def _is_redfish_connection(self) -> bool:
         """Проверить, является ли целевое соединение Redfish BMC (включая Cassette/Replay)."""

@@ -64,6 +64,13 @@ _handlers_logger = logging.getLogger(__name__)
 
 def join_remote_path(base_dir: str, rel_name: str, *, is_windows: bool) -> str:
     """Объединить базовый путь и относительное имя для POSIX или Windows."""
+    if "\x00" in base_dir or "\x00" in rel_name:
+        bad = base_dir if "\x00" in base_dir else rel_name
+        raise ValueError(f"Null byte is not allowed in remote path: {bad!r}")
+    norm_rel = rel_name.replace("\\", "/")
+    rel_parts = [p for p in norm_rel.split("/") if p]
+    if ".." in rel_parts:
+        raise ValueError(f"Path traversal ('..') is not allowed in remote path: {rel_name!r}")
     if is_windows:
         cleaned_base = base_dir.rstrip("\\/")
         cleaned_rel = rel_name.lstrip("\\/").replace("/", "\\")
@@ -424,6 +431,10 @@ class LocalFileHandler(LogHandler):
 class ForwardHandler(LogHandler):
     """Пересылка логов на резервный хост (поддерживает POSIX/Windows и неблокирующую очередь)."""
 
+    _POSIX_MAX_QUOTED_BYTES = 32 * 1024
+    # 1280 raw -> ~1708 b64 -> ~2173 ps -> ~5850 cmdline chars after UTF-16LE+b64 (cmd.exe limit: 8191)
+    _WIN_MAX_B64_CHUNK_BYTES = 1280
+
     def __init__(
         self,
         connection: Connection,
@@ -480,6 +491,19 @@ class ForwardHandler(LogHandler):
         await ensure_remote_dir(self._connection, parent)
         self._ensured_dirs.add(parent)
 
+    def _log_send_failure(self, session_id: str, target_path: str, res: Any) -> bool:
+        """Залогировать ненулевой код возврата пересылки; вернуть ``True`` при ошибке."""
+        if res is not None and not getattr(res, "ok", True):
+            self._logger.warning(
+                "Forward логов сессии %s на %s завершился с кодом %s: %s",
+                session_id,
+                target_path,
+                getattr(res, "exit_code", "?"),
+                getattr(res, "stderr", "") or getattr(res, "stdout", ""),
+            )
+            return True
+        return False
+
     async def _send(self, session_id: str, lines: list[str]) -> None:
         """Отправить накопленные строки в файл на удалённом хосте."""
         if not lines:
@@ -490,29 +514,38 @@ class ForwardHandler(LogHandler):
             if self._ensure_remote_dir:
                 await self._ensure_remote_parent(target_path)
             if is_windows_background_conn(self._connection):
-                b64 = base64.b64encode(text.encode("utf-8", errors="replace")).decode("ascii")
+                raw_bytes = text.encode("utf-8", errors="replace")
                 ps_path = WindowsJobBackend._ps_quote(target_path)
-                ps_script = (
-                    f"$bytes = [Convert]::FromBase64String('{b64}'); "
-                    f"$fs = [System.IO.File]::Open({ps_path}, [System.IO.FileMode]::Append, "
-                    "[System.IO.FileAccess]::Write, [System.IO.FileShare]::Read); "
-                    f"try {{ $fs.Write($bytes, 0, $bytes.Length); "
-                    f"{'$fs.Flush($true)' if self._sync_remote else '$fs.Flush()'} }} "
-                    "finally { $fs.Dispose() }"
-                )
-                await self._connection.run(WindowsJobBackend._wrap_ps(ps_script), raise_on_error=False)
+                flush_expr = "$fs.Flush($true)" if self._sync_remote else "$fs.Flush()"
+                for offset in range(0, len(raw_bytes), self._WIN_MAX_B64_CHUNK_BYTES):
+                    chunk_bytes = raw_bytes[offset : offset + self._WIN_MAX_B64_CHUNK_BYTES]
+                    b64 = base64.b64encode(chunk_bytes).decode("ascii")
+                    ps_script = (
+                        f"$bytes = [Convert]::FromBase64String('{b64}'); "
+                        f"$fs = [System.IO.File]::Open({ps_path}, [System.IO.FileMode]::Append, "
+                        "[System.IO.FileAccess]::Write, [System.IO.FileShare]::Read); "
+                        f"try {{ $fs.Write($bytes, 0, $bytes.Length); {flush_expr} }} "
+                        "finally { $fs.Dispose() }"
+                    )
+                    res = await self._connection.run(WindowsJobBackend._wrap_ps(ps_script), raise_on_error=False)
+                    if self._log_send_failure(session_id, target_path, res):
+                        break
                 return
 
             sync_suffix = f" && sync {shlex.quote(target_path)} 2>/dev/null || true" if self._sync_remote else ""
-            if len(text) > 65536:
-                await self._connection.run(
+            quoted_text = shlex.quote(text)
+            if len(quoted_text.encode("utf-8")) > self._POSIX_MAX_QUOTED_BYTES:
+                res = await self._connection.run(
                     f"cat >> {shlex.quote(target_path)}{sync_suffix}",
                     input=text,
+                    raise_on_error=False,
                 )
             else:
-                await self._connection.run(
-                    f"printf '%s' {shlex.quote(text)} >> {shlex.quote(target_path)}{sync_suffix}"
+                res = await self._connection.run(
+                    f"printf '%s' {quoted_text} >> {shlex.quote(target_path)}{sync_suffix}",
+                    raise_on_error=False,
                 )
+            self._log_send_failure(session_id, target_path, res)
         except Exception as exc:
             self._logger.warning(
                 f"Forward логов сессии {session_id} на {target_path} не удался: {exc}"
@@ -901,16 +934,32 @@ class ArchiveHandler(LogHandler):
         if write_sha256:
             digest = cls.compute_sha256(dest)
             sha_path = dest.with_name(f"{dest.name}.sha256")
-            sha_path.write_text(f"{digest}  {dest.name}\n", encoding="utf-8")
+            tmp_sha = sha_path.with_name(f".{sha_path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+            try:
+                tmp_sha.write_text(f"{digest}  {dest.name}\n", encoding="utf-8")
+                os.replace(tmp_sha, sha_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    tmp_sha.unlink(missing_ok=True)
+                raise
         return dest
 
+    _SEVENZIP_TIMEOUT_SECONDS = 300.0
+
     @classmethod
-    def _write_7z(cls, items: Sequence[tuple[Path, str]], dest: Path) -> None:
+    def _write_7z(
+        cls,
+        items: Sequence[tuple[Path, str]],
+        dest: Path,
+        *,
+        timeout: float = _SEVENZIP_TIMEOUT_SECONDS,
+    ) -> None:
         """Создать ``.7z`` архив через ``py7zr`` или системный CLI ``7z``/``7za``."""
+        dest_abs = dest.resolve()
         if cls._has_py7zr():
             import py7zr  # type: ignore[import-not-found]
 
-            with py7zr.SevenZipFile(dest, "w") as szf:
+            with py7zr.SevenZipFile(dest_abs, "w") as szf:
                 for item, arcname in items:
                     szf.write(item, arcname=arcname)
             return
@@ -921,7 +970,6 @@ class ArchiveHandler(LogHandler):
                 "Archive format '7z' requires py7zr (pip install uniconn[archive]) "
                 "or '7z'/'7za' CLI binary in PATH"
             )
-        # Если пути внутри одного корня — пакуем с относительными именами, иначе по очереди
         import tempfile
 
         with tempfile.TemporaryDirectory(prefix="uniconn_7z_") as stage_dir:
@@ -929,14 +977,26 @@ class ArchiveHandler(LogHandler):
             for item, arcname in items:
                 target = stage_root / arcname
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(item, target)
-            proc = subprocess.run(
-                [cli_bin, "a", "-t7z", "-y", str(dest), "."],
-                cwd=stage_root,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+                if item.is_symlink():
+                    shutil.copy2(item, target)
+                else:
+                    try:
+                        os.link(item, target)
+                    except OSError:
+                        shutil.copy2(item, target)
+            try:
+                proc = subprocess.run(
+                    [cli_bin, "a", "-t7z", "-y", str(dest_abs), "."],
+                    cwd=stage_root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ConfigurationError(
+                    f"7z CLI timed out after {timeout}s while creating {dest_abs}"
+                ) from exc
             if proc.returncode != 0:
                 raise ConfigurationError(
                     f"7z CLI failed with code {proc.returncode}: {proc.stderr or proc.stdout}"

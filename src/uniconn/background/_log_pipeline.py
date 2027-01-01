@@ -197,10 +197,7 @@ class DirectStreamCollector:
             kwargs["env"] = self._env
         if self._cwd is not None:
             kwargs["cwd"] = self._cwd
-        if self._merge_stderr is not True:
-            kwargs["merge_stderr"] = self._merge_stderr
-        else:
-            kwargs["merge_stderr"] = True
+        kwargs["merge_stderr"] = self._merge_stderr
         if self._pty:
             kwargs["pty"] = True
         if self._max_line_bytes is not None:

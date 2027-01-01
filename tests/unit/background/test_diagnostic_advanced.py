@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from tests.helpers import make_result
-from uniconn import Connection, PingResult
+from uniconn import Connection, PingResult, Result
 from uniconn._utils import bound_stream_line
 from uniconn.background import (
     ARCHIVE_EXTENSIONS,
@@ -711,4 +711,198 @@ async def test_sftp_collector_truncation_reset() -> None:
     assert new_off == 0
     assert collector.get_offset("sftp_rot") == 0
     assert "sftp_rot" not in collector._decoders
+
+
+def test_join_remote_path_rejects_traversal_and_null() -> None:
+    """``join_remote_path`` отклоняет ``..`` и null-байты на POSIX и Windows."""
+    from uniconn.background._log_handlers import join_remote_path
+
+    assert join_remote_path("/var/log", "app/out.log", is_windows=False) == "/var/log/app/out.log"
+    assert join_remote_path("C:\\Logs\\", "app/out.log", is_windows=True) == "C:\\Logs\\app\\out.log"
+
+    for bad in ("../etc/passwd", "a/../../b", "..\\..\\win.ini", "ok\x00bad.log"):
+        with pytest.raises(ValueError):
+            join_remote_path("/var/log", bad, is_windows=False)
+        with pytest.raises(ValueError):
+            join_remote_path("C:\\Logs", bad, is_windows=True)
+
+    with pytest.raises(ValueError, match="bad_base"):
+        join_remote_path("/var/bad_base\x00dir", "ok.log", is_windows=False)
+
+
+def test_archive_handler_7z_relative_path_timeout_and_hardlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``ArchiveHandler._write_7z`` резолвит относительный путь, передаёт timeout и пробует hardlink."""
+    import os
+    import subprocess
+
+    from uniconn.exceptions import ConfigurationError
+
+    monkeypatch.chdir(tmp_path)
+    src_dir = tmp_path / "src7z_rel"
+    src_dir.mkdir()
+    (src_dir / "sys.log").write_text("line\n", encoding="utf-8")
+    rel_dest = Path("nested/bundle.7z")
+
+    captured: dict[str, Any] = {}
+
+    def fake_subproc(cmd_args: list[str], **kw: Any) -> Any:
+        captured["cmd"] = cmd_args
+        captured["cwd"] = kw.get("cwd")
+        captured["timeout"] = kw.get("timeout")
+        # Проверяем, что 7z получает абсолютный путь, а не относительный (который улетел бы в stage_root)
+        out_arg = Path(cmd_args[-2])
+        assert out_arg.is_absolute()
+        assert out_arg.parent == (tmp_path / "nested").resolve()
+        out_arg.write_bytes(b"7z_REL")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    link_calls: list[tuple[Path, Path]] = []
+    real_link = os.link
+
+    def spy_link(src: Any, dst: Any) -> None:
+        link_calls.append((Path(src), Path(dst)))
+        real_link(src, dst)
+
+    with (
+        patch.dict(sys.modules, {"py7zr": None}),
+        patch.object(ArchiveHandler, "_find_7z_cli", return_value="7z"),
+        patch.object(subprocess, "run", side_effect=fake_subproc),
+        patch.object(os, "link", side_effect=spy_link),
+    ):
+        built = ArchiveHandler.build_archive(src_dir, rel_dest, fmt="7z", write_sha256=True)
+
+    assert built == rel_dest
+    assert (tmp_path / rel_dest).read_bytes() == b"7z_REL"
+    assert (tmp_path / "nested" / "bundle.7z.sha256").exists()
+    assert captured["timeout"] == ArchiveHandler._SEVENZIP_TIMEOUT_SECONDS
+    assert len(link_calls) == 1
+
+    # Symlink-файлы не хардлинкаются напрямую, а копируются (dereference) через shutil.copy2
+    real_is_symlink = Path.is_symlink
+    sym_link_calls: list[Any] = []
+    sym_copy_calls: list[Any] = []
+    with (
+        patch.dict(sys.modules, {"py7zr": None}),
+        patch.object(ArchiveHandler, "_find_7z_cli", return_value="7z"),
+        patch.object(subprocess, "run", side_effect=fake_subproc),
+        patch.object(Path, "is_symlink", lambda self: self.name == "sys.log" or real_is_symlink(self)),
+        patch.object(os, "link", side_effect=lambda s, d: sym_link_calls.append((s, d))),
+        patch.object(shutil, "copy2", side_effect=lambda s, d: sym_copy_calls.append((s, d))),
+    ):
+        ArchiveHandler._write_7z([(src_dir / "sys.log", "sys.log")], tmp_path / "nested" / "sym.7z")
+    assert sym_link_calls == []
+    assert len(sym_copy_calls) == 1
+
+    # TimeoutExpired конвертируется в ConfigurationError
+    with (
+        patch.dict(sys.modules, {"py7zr": None}),
+        patch.object(ArchiveHandler, "_find_7z_cli", return_value="7z"),
+        patch.object(
+            subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd="7z", timeout=1.0),
+        ),
+    ):
+        with pytest.raises(ConfigurationError, match="timed out"):
+            ArchiveHandler._write_7z([(src_dir / "sys.log", "sys.log")], tmp_path / "to.7z", timeout=1.0)
+
+
+async def test_forward_handler_windows_chunking_and_posix_quoted_limit(caplog: Any) -> None:
+    """``ForwardHandler._send`` режет большие чанки на Windows и считает байты после shlex.quote на POSIX."""
+    # Windows: 5200 байт UTF-8 с длинным путём уходят чанками по 1280 байт и строго < 8191 симв. (лимит cmd.exe)
+    win_cmds: list[str] = []
+    win_conn = Connection.from_config(ConnectionConfig(host="win-bak", transport="winrm"))
+
+    async def fake_win_run(cmd: str, **kwargs: Any) -> Any:
+        del kwargs
+        win_cmds.append(cmd)
+        return make_result("", command=cmd)
+
+    win_conn.run = AsyncMock(side_effect=fake_win_run)  # type: ignore[method-assign]
+    long_win_path = "C:\\" + "a" * 100 + "\\" + "b" * 100 + "\\{session_id}.log"
+    fh_win = ForwardHandler(win_conn, long_win_path)
+    await fh_win._send("s1", ["Ж" * 2600])  # ~5200 UTF-8 байт -> 5 чанков по 1280 байт
+    assert len(win_cmds) == 5
+    assert all("EncodedCommand" in c for c in win_cmds)
+    assert all(len(c) < 8191 for c in win_cmds)
+
+    # Windows: ненулевой exit_code логирует warning и прерывает отправку следующих чанков
+    win_fail_cmds: list[str] = []
+
+    async def fake_win_fail(cmd: str, **kwargs: Any) -> Any:
+        del kwargs
+        win_fail_cmds.append(cmd)
+        return Result(exit_code=1, stdout="", stderr="access denied", duration=0.0, command=cmd)
+
+    win_conn.run = AsyncMock(side_effect=fake_win_fail)  # type: ignore[method-assign]
+    with caplog.at_level("WARNING"):
+        await fh_win._send("s1", ["A" * 5000])
+    assert len(win_fail_cmds) == 1
+    assert any("кодом 1" in rec.message for rec in caplog.records)
+
+    # POSIX: 12000 одинарных кавычек (< 65536 символов, но > 32 KiB после shlex.quote) -> cat >> ... с input=
+    posix_calls: list[tuple[str, dict[str, Any]]] = []
+    posix_conn = Connection.from_uri("ssh://bak.example.com")
+
+    async def fake_posix_run(cmd: str, **kwargs: Any) -> Any:
+        posix_calls.append((cmd, kwargs))
+        return make_result("", command=cmd)
+
+    posix_conn.run = AsyncMock(side_effect=fake_posix_run)  # type: ignore[method-assign]
+    fh_posix = ForwardHandler(posix_conn, "/var/log/{session_id}.log")
+    payload = "'" * 12000
+    await fh_posix._send("s1", [payload])
+    assert len(posix_calls) == 1
+    assert posix_calls[0][0].startswith("cat >> ")
+    assert posix_calls[0][1].get("input") == payload
+
+    # POSIX: ненулевой exit_code логирует warning
+    async def fake_posix_fail(cmd: str, **kwargs: Any) -> Any:
+        del kwargs
+        return Result(exit_code=2, stdout="", stderr="disk full", duration=0.0, command=cmd)
+
+    posix_conn.run = AsyncMock(side_effect=fake_posix_fail)  # type: ignore[method-assign]
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        await fh_posix._send("s1", ["short\n"])
+    assert any("кодом 2" in rec.message for rec in caplog.records)
+
+
+async def test_wait_for_host_reboot_single_reconnect_per_poll_and_logs_debug(
+    tmp_path: Path, caplog: Any
+) -> None:
+    """``_wait_for_host_reboot`` делает не более одной попытки reconnect за итерацию и логирует ошибки."""
+    conn = Connection.from_uri("ssh://reboot-node")
+    connect_calls = 0
+
+    async def fail_ping(**kw: Any) -> Any:
+        del kw
+        raise OSError("host down")
+
+    async def count_aenter() -> Any:
+        nonlocal connect_calls
+        connect_calls += 1
+        return conn
+
+    conn.ping = AsyncMock(side_effect=fail_ping)  # type: ignore[method-assign]
+    conn.is_alive = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    conn.close = AsyncMock()  # type: ignore[method-assign]
+    conn.__aenter__ = AsyncMock(side_effect=count_aenter)  # type: ignore[method-assign]
+
+    cfg = DiagnosticConfig(
+        local_dir=tmp_path / "diag_reboot",
+        gather_pre_facts=False,
+        gather_post_facts=False,
+        wait_for_reboot_seconds=0.12,
+        reboot_poll_interval=0.2,
+    )
+    async with conn.diagnostic_session(config=cfg) as diag:
+        with caplog.at_level("DEBUG"):
+            ok = await diag._wait_for_host_reboot()
+    assert ok is False
+    # За одну итерацию при падении ping() не должно запускаться второе дублирующее _reconnect()
+    assert connect_calls == 0
+    assert any("Reboot poll attempt 1 failed" in r.message for r in caplog.records)
 

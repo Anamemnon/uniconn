@@ -1121,27 +1121,28 @@ class DiagnosticSession:
             except Exception:
                 await self._conn.transport.connect()
 
+        async def _probe_alive(probe_timeout: float) -> bool:
+            ping_res = await self._conn.ping(timeout=probe_timeout)
+            return ping_res.alive and (is_local or await self._conn.is_alive(timeout=probe_timeout))
+
+        attempt = 0
         while time.monotonic() < deadline:
+            attempt += 1
             await asyncio.sleep(min(poll_dt, max(0.05, deadline - time.monotonic())))
+            step_timeout = min(3.0, max(0.2, deadline - time.monotonic()))
             try:
-                ping_res = await self._conn.ping(timeout=3.0)
-                if ping_res.alive:
-                    if is_local:
-                        return True
-                    if await self._conn.is_alive(timeout=3.0):
-                        return True
-                    await _reconnect()
-                    if await self._conn.is_alive(timeout=3.0):
-                        return True
-            except Exception:
-                pass
-            try:
-                await _reconnect()
-                ping_res = await self._conn.ping(timeout=3.0)
-                if ping_res.alive and (is_local or await self._conn.is_alive(timeout=3.0)):
+                if await _probe_alive(step_timeout):
                     return True
-            except Exception:
-                pass
+                await _reconnect()
+                if await _probe_alive(min(3.0, max(0.2, deadline - time.monotonic()))):
+                    return True
+            except Exception as exc:
+                logger.debug(
+                    "Reboot poll attempt %d failed for %s: %s",
+                    attempt,
+                    self._conn.config.host,
+                    exc,
+                )
         return False
 
     async def wait_until_stopped(

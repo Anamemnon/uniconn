@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -26,6 +27,8 @@ try:
     from pyghmi.ipmi import command as ipmi_cmd  # type: ignore[import-untyped]
 except ImportError:
     ipmi_cmd = None
+
+_logger = logging.getLogger(__name__)
 
 _BOOT_DEVICE_MAP: dict[str, tuple[str, str]] = {
     "pxe": ("pxe", "network"),
@@ -320,8 +323,8 @@ def _collect_detailed_sensors(cmd: Any) -> dict[str, Any]:
                             desc_by_name[str(d["name"])] = d
                     elif hasattr(d, "name") and hasattr(d, "__dict__"):
                         desc_by_name[str(d.name)] = vars(d)
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.debug("IPMI get_sensor_descriptions failed: %s", exc)
 
     raw_readings: list[Any] = []
     get_sdata = getattr(cmd, "get_sensor_data", None)
@@ -332,7 +335,8 @@ def _collect_detailed_sensors(cmd: Any) -> dict[str, Any]:
                 sdata_iter, (Mapping, str, bytes)
             ):
                 raw_readings = list(sdata_iter)
-        except Exception:
+        except Exception as exc:
+            _logger.debug("IPMI get_sensor_data failed, falling back to get_health: %s", exc)
             raw_readings = []
 
     if raw_readings:
@@ -826,7 +830,7 @@ class IPMITransport(BaseTransport):
         """Выполнить IPMI-команду в пуле потоков с переиспользованием RMCP+ сессии."""
         _ = kwargs
         start_time = time.monotonic()
-        eff_timeout = timeout or self.config.timeout
+        eff_timeout = timeout if timeout is not None else self.config.timeout
 
         async with self._session_lock:
             start_epoch = self._disconnect_epoch
@@ -854,7 +858,6 @@ class IPMITransport(BaseTransport):
                     "aborted": False,
                     "finished": False,
                 }
-                timed_out = False
                 try:
                     result = await asyncio.wait_for(
                         asyncio.to_thread(
@@ -863,7 +866,6 @@ class IPMITransport(BaseTransport):
                         timeout=eff_timeout,
                     )
                 except TimeoutError as exc:
-                    timed_out = True
                     await self._finalize_reused_client(
                         state_lock, state, start_epoch, force_abort=True
                     )
@@ -873,10 +875,9 @@ class IPMITransport(BaseTransport):
                         host=self.config.host,
                     ) from exc
                 except BaseException:
-                    if not timed_out:
-                        await self._finalize_reused_client(
-                            state_lock, state, start_epoch, force_abort=False
-                        )
+                    await self._finalize_reused_client(
+                        state_lock, state, start_epoch, force_abort=False
+                    )
                     raise
                 else:
                     await self._finalize_reused_client(

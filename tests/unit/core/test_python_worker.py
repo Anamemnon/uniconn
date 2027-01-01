@@ -677,5 +677,81 @@ async def test_python_worker_session_nonce_and_id_matching() -> None:
     await worker._reset_worker()
 
 
+def test_worker_runtime_glob_race_depth_cycle_and_lazy_imports(tmp_path: Path) -> None:
+    """_op_glob skips vanished files, RPC codecs guard cycles/depth, and heavy modules stay lazy."""
+    import os
+    from unittest.mock import patch
+
+    from uniconn.core._worker_runtime import WORKER_BOOTSTRAP_SCRIPT
+
+    ns: dict[str, Any] = {}
+    prefix = WORKER_BOOTSTRAP_SCRIPT.split("_REAL_STDOUT.write(_READY")[0]
+    exec(compile(prefix, "<worker_bootstrap>", "exec"), ns, ns)
+
+    # Heavy stdlib modules are not eagerly placed into _BASE_NS, and substrings don't trigger imports
+    for heavy in ("asyncio", "platform", "difflib"):
+        assert heavy not in ns["_BASE_NS"]
+        assert heavy not in ns["_build_exec_ns"](f"return 'my_{heavy}_app'")
+        exec_ns = ns["_build_exec_ns"](f"return {heavy}.__name__")
+        assert heavy in exec_ns
+
+    # _op_facts works with lazily imported platform module
+    facts = ns["_op_facts"]({})
+    assert isinstance(facts, dict) and "hostname" in facts
+
+    # Shared non-cyclic objects (DAG) are preserved, while true cycles become "<circular>"
+    shared = {"k": 1}
+    assert ns["_normalize_value"]([shared, shared]) == [{"k": 1}, {"k": 1}]
+
+    # _decode_input guards against deeply nested payloads
+    nested: Any = "leaf"
+    for _ in range(80):
+        nested = [nested]
+    with pytest.raises(ValueError, match="max depth"):
+        ns["_decode_input"](nested)
+
+    # _normalize_value guards against circular references without RecursionError
+    cyc: list[Any] = []
+    cyc.append(cyc)
+    assert ns["_normalize_value"](cyc) == ["<circular>"]
+
+    cyc_dict: dict[str, Any] = {}
+    cyc_dict["self"] = cyc_dict
+    assert ns["_normalize_value"](cyc_dict) == {"self": "<circular>"}
+
+    # _op_glob(iterdir_only=True) skips entries that vanish before fallback lstat
+    (tmp_path / "keep.txt").write_text("ok", encoding="utf-8")
+    (tmp_path / "ghost.txt").write_text("bye", encoding="utf-8")
+    orig_scandir = os.scandir
+
+    class _VanishingEntry:
+        def __init__(self, inner: os.DirEntry[str]) -> None:
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
+
+        def is_symlink(self) -> bool:
+            return self._inner.is_symlink()
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            if self.name == "ghost.txt":
+                raise FileNotFoundError("vanished")
+            return self._inner.stat(follow_symlinks=follow_symlinks)
+
+    class _ScandirCtx:
+        def __init__(self, p: Any) -> None:
+            self._ctx = orig_scandir(p)
+
+        def __enter__(self) -> Any:
+            return (_VanishingEntry(e) for e in self._ctx.__enter__())
+
+        def __exit__(self, *args: Any) -> Any:
+            return self._ctx.__exit__(*args)
+
+    with patch("os.scandir", side_effect=lambda p: _ScandirCtx(p)):
+        items = ns["_op_glob"]({"path": str(tmp_path), "iterdir_only": True})
+    assert [it["name"] for it in items] == ["keep.txt"]
+
+
 
 

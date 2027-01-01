@@ -214,8 +214,12 @@ class MockTelnetServer:
                     else:
                         self._write_text(writer, f"{stripped}\r\n$ \r\n")
                 await writer.drain()
-        except Exception:
+        except (OSError, EOFError):
             pass
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).debug("MockTelnetServer client handler error: %s", exc)
         finally:
             self._active_writers.discard(writer)
             with contextlib.suppress(Exception):

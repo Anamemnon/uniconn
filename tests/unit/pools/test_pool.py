@@ -806,5 +806,23 @@ async def test_pool_stream_mux_cancels_cleanly_when_queue_full() -> None:
     assert len(got) == 1
 
 
+@pytest.mark.asyncio
+async def test_pool_map_safe_captures_semaphore_error() -> None:
+    """map_safe перехватывает ошибки внутри acquire семафора и сохраняет их в results[key]."""
+    pool = ConnectionPool(["local://node-1"])
+
+    class _BrokenSem:
+        async def __aenter__(self) -> None:
+            raise RuntimeError("sem failure")
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    pool._semaphore = _BrokenSem()  # type: ignore[assignment]
+    res = await pool.map_safe("echo ok")
+    assert isinstance(res["local://node-1"], RuntimeError)
+    assert "sem failure" in str(res["local://node-1"])
+
+
 
 

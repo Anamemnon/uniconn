@@ -437,34 +437,33 @@ class DirectorySynchronizer:
     ) -> tuple[dict[str, tuple[Path, int, float, int]], set[str]]:
         local_files: dict[str, tuple[Path, int, float, int]] = {}
         local_rel_dirs: set[str] = {""}
-        for root, dirs, files in os.walk(src_root):
-            rel_dir_path = Path(root).relative_to(src_root)
-            rel_dir = "" if str(rel_dir_path) == "." else rel_dir_path.as_posix()
+        exclude_re = compiled_exclude if patterns else None
+        if patterns and exclude_re is None:
+            exclude_re = _compile_exclude_regex(patterns)
+        exclude_match = exclude_re.match if exclude_re is not None else None
 
-            kept_dirs: list[str] = []
-            for d in dirs:
-                if (Path(root) / d).is_symlink():
-                    continue
-                d_rel = f"{rel_dir}/{d}" if rel_dir else d
-                if not self.is_excluded(d_rel, d, patterns, compiled_exclude):
-                    kept_dirs.append(d)
-                    local_rel_dirs.add(d_rel)
-            dirs[:] = kept_dirs
-
-            for fname in files:
-                full_local = Path(root) / fname
-                if full_local.is_symlink():
-                    continue
-                f_rel = f"{rel_dir}/{fname}" if rel_dir else fname
-                if self.is_excluded(f_rel, fname, patterns, compiled_exclude):
-                    continue
-                st = full_local.stat()
-                local_files[f_rel] = (
-                    full_local,
-                    int(st.st_size),
-                    float(st.st_mtime),
-                    int(st.st_mode) & 0o777,
-                )
+        stack: list[tuple[str, str]] = [(str(src_root), "")]
+        while stack:
+            dir_path, rel_dir = stack.pop()
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    name = entry.name
+                    rel_path = f"{rel_dir}/{name}" if rel_dir else name
+                    if exclude_match is not None and (exclude_match(name) or exclude_match(rel_path)):
+                        continue
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        local_rel_dirs.add(rel_path)
+                        stack.append((entry.path, rel_path))
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    local_files[rel_path] = (
+                        Path(entry.path),
+                        int(st.st_size),
+                        float(st.st_mtime),
+                        int(st.st_mode) & 0o777,
+                    )
         return local_files, local_rel_dirs
 
     async def _delete_stale_from_batch(

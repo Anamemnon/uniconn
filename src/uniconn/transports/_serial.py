@@ -60,6 +60,8 @@ from ._serial_transfer import _SerialTransferMixin
 from .base import BaseTransport
 from .serial_protocols import ZmodemSubprocessAdapter
 
+_logger = logging.getLogger(__name__)
+
 # Импорт опциональный (extra dependency)
 try:
     import serial as pyserial
@@ -150,8 +152,8 @@ class SerialTransport(_SerialTransferMixin, BaseTransport):
                 res = get_extra("serial")
                 if res is not None and not asyncio.iscoroutine(res):
                     return res
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.debug("Failed to read serial instance from writer: %s", exc)
         transport = getattr(self._writer, "transport", None)
         if transport is not None and type(transport).__name__ != "AsyncMock":
             res = getattr(transport, "serial", None) or getattr(transport, "_serial", None)

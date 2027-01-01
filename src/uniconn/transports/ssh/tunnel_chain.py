@@ -169,8 +169,10 @@ class SSHJumpChainManager:
                 cls._kill_proc_sync(proc)
                 with contextlib.suppress(Exception, TimeoutError):
                     waited_cleanly = await cls._await_proc_wait(proc, timeout=wait_timeout)
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).debug("ProxyCommand process wait failed: %s", exc)
         finally:
             if not waited_cleanly and not kill_attempted:
                 cls._kill_proc_sync(proc)

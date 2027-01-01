@@ -149,8 +149,10 @@ class _SerialShellProcess:
                 res = is_closing_fn()
                 if not inspect.isawaitable(res):
                     return bool(res)
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).debug("Failed to query serial writer.is_closing(): %s", exc)
         return False
 
 

@@ -990,23 +990,24 @@ class ConnectionPool:
 
         async def _run_single(idx: int, target: PoolTarget) -> None:
             key = self._key_for_index(idx, target)
-            async with self._semaphore:
-                try:
-                    async with self._use_conn(
-                        idx, target, with_defaults=True
-                    ) as conn:
-                        results[key] = await conn.run(
-                            command, timeout=timeout, **kwargs
-                        )
-                except Exception as e:
-                    results[key] = e
+            try:
+                async with (
+                    self._semaphore,
+                    self._use_conn(idx, target, with_defaults=True) as conn,
+                ):
+                    results[key] = await conn.run(
+                        command, timeout=timeout, **kwargs
+                    )
+            except Exception as e:
+                results[key] = e
 
         try:
             async with asyncio.TaskGroup() as tg:
                 for idx, target in enumerate(self._uris):
                     tg.create_task(_run_single(idx, target))
-        except* Exception:
-            pass
+        except* Exception as eg:
+            for exc in eg.exceptions:
+                logger.warning("Unexpected pool.map_safe error outside host guard: %s", exc)
 
         return results
 

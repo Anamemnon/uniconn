@@ -268,8 +268,10 @@ async def await_task_gracefully(task: asyncio.Task[Any]) -> None:
     except asyncio.CancelledError:
         if is_current_task_cancelling():
             raise
-    except Exception:
-        pass
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).debug("Suppressed error during graceful task teardown: %s", exc)
 
 
 class IncrementalUTF8Decoder:

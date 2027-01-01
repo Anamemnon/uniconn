@@ -754,3 +754,21 @@ async def test_shell_marker_ansi_buffer_limit_and_sensitive_timeout() -> None:
         await session.expect("login", patterns={"pw:": "x"}, timeout=0.05, sensitive=True)
     assert "SECRET_TAIL_999" not in str(exc_info.value)
 
+
+@pytest.mark.asyncio
+async def test_shell_resync_keeps_flag_when_alive_and_logs_debug(caplog: pytest.LogCaptureFixture) -> None:
+    """_resync_after_timeout оставляет _needs_resync=True при живом PTY и сбое drain, сбрасывает при мёртвом."""
+    proc = FakeShellProcess()
+    session = ShellSession(proc, host="h-resync")
+    session._needs_resync = True
+    session._drain_sync_marker = AsyncMock(side_effect=OSError("drain failed"))  # type: ignore[method-assign]
+
+    with caplog.at_level("DEBUG"):
+        await session._resync_after_timeout()
+    assert session._needs_resync is True
+    assert any("Shell resync after timeout failed" in r.message for r in caplog.records)
+
+    proc.returncode = 1
+    await session._resync_after_timeout()
+    assert session._needs_resync is False
+

@@ -7,6 +7,7 @@ import asyncio
 import builtins
 import contextlib
 import inspect
+import logging
 import re
 import shlex
 import time
@@ -23,6 +24,8 @@ from .marker_protocol import PosixMarkerProtocol
 
 if TYPE_CHECKING:
     from ..core.connection import OperationObserver
+
+_logger = logging.getLogger(__name__)
 
 
 class ShellSession:
@@ -221,12 +224,20 @@ class ShellSession:
             return
         try:
             await self._drain_sync_marker(0.3, prefix="\n")
+            self._needs_resync = False
         except asyncio.CancelledError:
             raise
-        except Exception:
-            pass
-        self._needs_resync = False
-        self._buffer = ""
+        except Exception as exc:
+            _logger.debug(
+                "Shell resync after timeout failed for %s: %s",
+                self._host,
+                exc,
+            )
+            # Keep _needs_resync=True while the shell is still alive so the next command retries sync
+            self._needs_resync = self.is_alive
+        finally:
+            self._buffer = ""
+            self._utf8_decoder.reset()
 
     async def _raw_execute(
         self,

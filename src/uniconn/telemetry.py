@@ -209,8 +209,10 @@ def _set_span_status(span: Any, *, ok: bool, description: str | None = None) -> 
             else:
                 span.set_status(code, description)
             return
-    except Exception:
-        pass
+    except (ImportError, AttributeError, TypeError) as exc:
+        import logging
+
+        logging.getLogger(__name__).debug("Falling back to string span status: %s", exc)
     span.set_status("OK" if ok else "ERROR", description)
 
 

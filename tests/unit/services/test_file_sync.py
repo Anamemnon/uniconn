@@ -916,14 +916,37 @@ class TestFileSyncSymlinksAndChecksumFallback:
         (src / "link_dir").mkdir()
         (src / "link_dir" / "inner.txt").write_text("hidden", encoding="utf-8")
 
-        orig_is_symlink = Path.is_symlink
+        orig_scandir = os.scandir
 
-        def fake_is_symlink(self: Path) -> bool:
-            if self.name in ("bad_link", "link_dir"):
-                return True
-            return orig_is_symlink(self)
+        class _FakeEntry:
+            def __init__(self, inner: os.DirEntry[str]) -> None:
+                self._inner = inner
+                self.name = inner.name
+                self.path = inner.path
 
-        monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+            def is_symlink(self) -> bool:
+                if self.name in ("bad_link", "link_dir"):
+                    return True
+                return self._inner.is_symlink()
+
+            def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                return self._inner.stat(follow_symlinks=follow_symlinks)
+
+        class _FakeScandirCtx:
+            def __init__(self, path: str | os.PathLike[str]) -> None:
+                self._ctx = orig_scandir(path)
+
+            def __enter__(self) -> Any:
+                it = self._ctx.__enter__()
+                return (_FakeEntry(e) for e in it)
+
+            def __exit__(self, *args: Any) -> Any:
+                return self._ctx.__exit__(*args)
+
+        monkeypatch.setattr(os, "scandir", lambda p: _FakeScandirCtx(p))
 
         conn = Connection.from_uri("local://")
         files_map, dirs_set = conn.files._synchronizer._scan_local_tree(src, [], None)
@@ -1016,3 +1039,50 @@ def test_file_methods_accept_pathlib_path(tmp_path: Path) -> None:
         conn.files.chmod(target_file, 0o644)
         conn.files.remove_file(target_file)
         assert not conn.files.exists(target_file)
+
+
+def test_scan_local_tree_scandir_excludes_and_skips_symlinks(tmp_path: Path) -> None:
+    """_scan_local_tree на os.scandir() отсекает exclude-каталоги до обхода и пропускает симлинки."""
+    from uniconn.services._dir_sync import DirectorySynchronizer
+
+    src = tmp_path / "tree"
+    (src / "sub" / "nested").mkdir(parents=True)
+    (src / ".git" / "objects").mkdir(parents=True)
+    (src / "keep.txt").write_text("ok", encoding="utf-8")
+    (src / "skip.pyc").write_bytes(b"\x00")
+    (src / "sub" / "nested" / "deep.py").write_text("x = 1\n", encoding="utf-8")
+    (src / ".git" / "objects" / "abc").write_bytes(b"blob")
+
+    # Проверяем, что excluded-директории даже не открываются через os.scandir
+    real_scandir = os.scandir
+    scanned_dirs: list[str] = []
+
+    def spy_scandir(path: str) -> Any:
+        scanned_dirs.append(Path(path).name)
+        return real_scandir(path)
+
+    conn = Connection.from_uri("local://")
+    sync = DirectorySynchronizer(conn)
+    patterns = [".git", "*.pyc"]
+    compiled = sync._compile_exclude_regex(patterns)
+
+    # Попытка создать симлинк (на Windows может требовать привилегий — пропускаем если OSError)
+    link_target = tmp_path / "outside.txt"
+    link_target.write_text("outside", encoding="utf-8")
+    symlink_created = False
+    try:
+        (src / "link.txt").symlink_to(link_target)
+        symlink_created = True
+    except OSError:
+        pass
+
+    with patch("uniconn.services._dir_sync.os.scandir", side_effect=spy_scandir):
+        local_files, local_rel_dirs = sync._scan_local_tree(src, patterns, compiled)
+
+    assert sorted(local_files) == ["keep.txt", "sub/nested/deep.py"]
+    assert local_rel_dirs == {"", "sub", "sub/nested"}
+    assert ".git" not in scanned_dirs
+    assert "objects" not in scanned_dirs
+    if symlink_created:
+        assert "link.txt" not in local_files
+    assert local_files["keep.txt"][1] == 2

@@ -185,8 +185,12 @@ class MockQgaServer:
                 prefix = b"\xff" if has_sentinel else b""
                 writer.write(prefix + json.dumps(resp_obj).encode("utf-8") + b"\n")
                 await writer.drain()
-        except Exception:
+        except (ConnectionError, OSError, asyncio.IncompleteReadError):
             pass
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).debug("MockQgaServer client handler error: %s", exc)
         finally:
             self._active_writers.discard(writer)
             with contextlib.suppress(Exception):
