@@ -106,21 +106,21 @@ with SyncConnection.from_uri("local://") as conn:
 
 | Возможность | `uniconn` | `Ansible` | `Fabric` | `Pyinfra` | `Nornir` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Основная парадигма** | **Python SDK** | YAML Playbooks | CLI Runner | Python Deploy | Network SDK |
-| **Async + Sync паритет** | **✅ 100%** | ❌ Process | ❌ Только Sync | ❌ Threads | ⚠️ Только Scrapli |
-| **13 транспортов / 16 URI-схем** | **✅ Unified** | ⚠️ Плагины | ❌ Только SSH | ⚠️ Linux/SSH | ❌ Network CLI |
-| **Идемпотентный стейт (`ensure_*`)** | **✅ Встроено** | ✅ YAML | ❌ Нет | ✅ Python ops | ❌ Нет |
-| **DAG-оркестрация задач (`@task`)** | **✅ Встроено** | ✅ Playbooks | ❌ Нет | ⚠️ Линейная | ⚠️ Раннеры |
-| **Zero-Fork RPC (`run_python`)** | **✅ < 2 мс** | ⚠️ Плагин Mitogen | ❌ Нет | ⚠️ Коннектор | ❌ Нет |
-| **Автопарсинг вывода (`auto`)** | **✅ Встроено** | ⚠️ Фильтры | ❌ Нет | ❌ Нет | ✅ TextFSM |
-| **Аппаратные BMC и UART** | **✅ Из коробки** | ⚠️ Роли | ❌ Нет | ❌ Нет | ⚠️ Только Serial |
-| **Офлайн кассеты и контрактные тесты** | **✅ Встроено** | ❌ Нет | ❌ Нет | ❌ Нет | ❌ Нет |
-| **MCP-сервер для AI-агентов** | **✅ Встроено** | ❌ Нет | ❌ Нет | ❌ Нет | ❌ Нет |
-| **Отказоустойчивость (CircuitBreaker)** | **✅ Встроено** | ⚠️ `max_fail` | ❌ Нет | ❌ Нет | ❌ Нет |
-| **Холодный старт (`import`)** | **⚡ ~11 мс** | ~ 400–900 мс | ~ 80–150 мс | ~ 150–300 мс | ~ 100–200 мс |
-| **Накладные расходы ядра** | **⚡ < 0.3 мс** | ~ 500–2000 мс | ~ 3–8 мс | ~ 5–15 мс | ~ 1–5 мс |
+| **Основная парадигма** | **Python SDK** | YAML Playbooks | SSH / CLI Runner | Python Deploy | Network SDK |
+| **Async + Sync паритет** | **✅ Высокоуровневый фасад** | ❌ Process (fork) | ❌ Только Sync | ❌ Sync (`gevent`) | ❌ Sync-раннер (threads) |
+| **Транспорты / коннекторы** | **✅ 13 (16 URI-схем)** | ⚠️ Плагины (`network_cli`, WinRM) | ⚠️ SSH (`+ Invoke local`) | ⚠️ SSH / Local / Docker (`+ плагины`) | ⚠️ Плагины (SSH / Telnet / NETCONF / API) |
+| **Идемпотентный стейт (`ensure_*`)** | **✅ Встроено** | ✅ YAML-модули | ❌ Нет | ✅ Python ops | ❌ Нет |
+| **DAG-оркестрация задач (`@task`)** | **✅ Встроено** | ⚠️ Playbooks / role deps | ❌ Нет | ⚠️ Lock-step | ⚠️ Раннеры |
+| **Zero-Fork RPC (`run_python`)** | **✅ ~0.2 мс (warm)** | ⚠️ Плагин Mitogen | ❌ Нет | ❌ Только локально | ❌ Нет |
+| **Автопарсинг вывода** | **✅ Built-in + extras** | ⚠️ Фильтры / плагины | ❌ Нет | ❌ Нет | ⚠️ Плагины (NAPALM / TextFSM) |
+| **Аппаратные BMC и UART** | **✅ Через extras** | ⚠️ Коллекции (Redfish / IPMI) | ❌ Нет | ❌ Нет | ⚠️ Через плагины (Serial) |
+| **Офлайн кассеты (Cassettes)** | **✅ Встроено** | ❌ Нет (`Molecule` для VM/Docker) | ❌ Нет | ❌ Нет | ❌ Нет |
+| **MCP-сервер для AI-агентов** | **✅ Встроено** | ⚠️ Отдельно (AAP / DevTools MCP) | ❌ Нет | ❌ Нет | ❌ Нет |
+| **Отказоустойчивость (CircuitBreaker)** | **✅ Встроено** | ⚠️ `retries` / `max_fail_percentage` | ❌ Нет | ❌ Нет | ❌ Нет |
+| **Холодный старт (`import`)** | **⚡ ~11 мс** | *Не замерялось* | *Не замерялось* | *Не замерялось* | *Не замерялось* |
+| **Накладные расходы диспетчеризации** | **⚡ < 0.05 мс** | *N/A (out-of-proc)* | *Не замерялось* | *Не замерялось* | *Не замерялось* |
 
-> 📊 *Показатели `uniconn` получены воспроизводимым бенчмарком (`uv run poe bench` / [`benchmarks/overhead_bench.py`](benchmarks/overhead_bench.py)); диапазоны для остальных инструментов — ориентировочные оценки порядка величин в типовом окружении Python.*
+> 📊 *Показатели `uniconn` получены воспроизводимым бенчмарком (`uv run python -m benchmarks.overhead_bench --check-thresholds` / `--cold-import` / `benchmarks/extended_bench.py` на Windows Python 3.13: холодный импорт P95 **11.25 мс**, `CommandPipeline` avg **8.4 µs**, `EventLoopPortal` avg **29.5 µs**, прогретый `run_python` **0.17 мс/вызов**). Низкоуровневые примитивы `uniconn` (`CommandPipeline`, `OperationObserver`, `BackgroundPool`, `LogPipeline`, `PoolStreamMultiplexer`) остаются строго асинхронными. Цифры для остальных инструментов намеренно не приводятся, так как в репозитории нет кросс-инструментального бенчмарка.*
 
 ---
 

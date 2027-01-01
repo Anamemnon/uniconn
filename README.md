@@ -106,21 +106,21 @@ Traditionally, teams maintain a fragmented stack: `AsyncSSH` or `Paramiko` for S
 
 | Feature | `uniconn` | `Ansible` | `Fabric` | `Pyinfra` | `Nornir` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Core Paradigm** | **Python SDK** | YAML Playbooks | CLI Runner | Python Deploy | Network SDK |
-| **Async + Sync Parity** | **✅ 100%** | ❌ Process | ❌ Sync only | ❌ Threads | ⚠️ Scrapli only |
-| **13 Transports (16 URI Schemes)** | **✅ Unified** | ⚠️ Plugins | ❌ SSH only | ⚠️ Linux/SSH | ❌ Network CLI |
-| **Idempotent State (`ensure_*`)** | **✅ Built-in** | ✅ YAML | ❌ None | ✅ Python ops | ❌ None |
-| **DAG Orchestration (`@task`)** | **✅ Built-in** | ✅ Playbooks | ❌ None | ⚠️ Linear | ⚠️ Runners |
-| **Zero-Fork RPC (`run_python`)** | **✅ < 2 ms** | ⚠️ Mitogen plugin | ❌ None | ⚠️ Connector | ❌ None |
-| **Structured Output Parsing** | **✅ `auto`** | ⚠️ Filters | ❌ None | ❌ None | ✅ TextFSM |
-| **Hardware BMC & UART** | **✅ Out-of-box** | ⚠️ Roles | ❌ None | ❌ None | ⚠️ Serial only |
-| **Offline Testing (Cassettes)** | **✅ Built-in** | ❌ None | ❌ None | ❌ None | ❌ None |
-| **MCP Server for AI Agents** | **✅ Built-in** | ❌ None | ❌ None | ❌ None | ❌ None |
-| **Resilience (CircuitBreaker)** | **✅ Built-in** | ⚠️ `max_fail` | ❌ None | ❌ None | ❌ None |
-| **Cold Import Startup** | **⚡ ~11 ms** | ~ 400–900 ms | ~ 80–150 ms | ~ 150–300 ms | ~ 100–200 ms |
-| **Task Overhead** | **⚡ < 0.3 ms** | ~ 500–2000 ms | ~ 3–8 ms | ~ 5–15 ms | ~ 1–5 ms |
+| **Core Paradigm** | **Python SDK** | YAML Playbooks | SSH / CLI Runner | Python Deploy | Network SDK |
+| **Async + Sync Parity** | **✅ High-level facade** | ❌ Process (fork) | ❌ Sync only | ❌ Sync (`gevent`) | ❌ Sync runner (threads) |
+| **Transports / Connectors** | **✅ 13 (16 URI schemes)** | ⚠️ Plugins (`network_cli`, WinRM) | ⚠️ SSH (`+ Invoke local`) | ⚠️ SSH / Local / Docker (`+ plugins`) | ⚠️ Plugins (SSH / Telnet / NETCONF / API) |
+| **Idempotent State (`ensure_*`)** | **✅ Built-in** | ✅ YAML modules | ❌ None | ✅ Python ops | ❌ None |
+| **DAG Orchestration (`@task`)** | **✅ Built-in** | ⚠️ Playbooks / role deps | ❌ None | ⚠️ Lock-step | ⚠️ Runners |
+| **Zero-Fork RPC (`run_python`)** | **✅ ~0.2 ms warm** | ⚠️ Mitogen plugin | ❌ None | ❌ Local only | ❌ None |
+| **Structured Output Parsing** | **✅ Built-in + extras** | ⚠️ Filters / plugins | ❌ None | ❌ None | ⚠️ Plugins (NAPALM / TextFSM) |
+| **Hardware BMC & UART** | **✅ Via extras** | ⚠️ Collections (Redfish / IPMI) | ❌ None | ❌ None | ⚠️ Via plugins (Serial) |
+| **Offline Testing (Cassettes)** | **✅ Built-in** | ❌ None (`Molecule` for VMs/Docker) | ❌ None | ❌ None | ❌ None |
+| **MCP Server for AI Agents** | **✅ Built-in** | ⚠️ Separate (AAP / DevTools MCP) | ❌ None | ❌ None | ❌ None |
+| **Resilience (CircuitBreaker)** | **✅ Built-in** | ⚠️ `retries` / `max_fail_percentage` | ❌ None | ❌ None | ❌ None |
+| **Cold Import Startup** | **⚡ ~11 ms** | *Not benchmarked* | *Not benchmarked* | *Not benchmarked* | *Not benchmarked* |
+| **Core Dispatch Overhead** | **⚡ < 0.05 ms** | *N/A (out-of-proc)* | *Not benchmarked* | *Not benchmarked* | *Not benchmarked* |
 
-> 📊 *`uniconn` latency figures are measured via the reproducible benchmark suite (`uv run poe bench` / [`benchmarks/overhead_bench.py`](benchmarks/overhead_bench.py)); competitor ranges are approximate order-of-magnitude estimates on a typical Python environment.*
+> 📊 *`uniconn` latency figures are measured by the reproducible benchmark suite (`uv run python -m benchmarks.overhead_bench --check-thresholds` / `--cold-import` / `benchmarks/extended_bench.py` on Windows Python 3.13: cold import P95 **11.25 ms**, `CommandPipeline` avg **8.4 µs**, `EventLoopPortal` avg **29.5 µs**, warm `run_python` **0.17 ms/call**). Low-level `uniconn` primitives (`CommandPipeline`, `OperationObserver`, `BackgroundPool`, `LogPipeline`, `PoolStreamMultiplexer`) remain strictly async. Competitor timings are intentionally omitted because no cross-tool benchmark is run in this repository.*
 
 ---
 
