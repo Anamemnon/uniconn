@@ -5,6 +5,29 @@ All notable changes to `uniconn` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.1] - 2027-01-01
+
+### Security
+- Hardened `ErrorClassifier` / `_build_hint_and_actions()` recommendations with `shlex.quote()` (`systemctl stop/status/cat`, `fuser -v`), bounded single-line regexes (`[^\n]{0,200}` / `[^\n]{0,120}`) against ReDoS, and skipped `sudo`/`env` value-taking flags in `extract_missing_command()`.
+- Hardened `BackgroundCleanupManager.generate_cleanup_script()` to match tmux sessions via exact `case` prefix and screen sessions via `grep -F -- ".uniconn_${POOL_ID}_"` (eliminating regex wildcard over-matching) and validate positive PIDs (`''|*[!0-9]*|0*`) before `pkill`/`kill`.
+- Redacted `command` and recorded lines in `CassetteTransportProxy.stream(sensitive=True)` to match `run()` and `run_bytes()`.
+- Hardened `OPAPolicyEngine` to reject `bool`, non-finite (`NaN`/`Inf`), and non-positive (`<= 0`) timeouts, wrap non-`Mapping` sender responses as fail-closed `DENY`, and normalize `deny`/`violations`/`reasons` via `_as_item_list()`.
+- Hardened `OpenSSHConfigParser` (`expand_proxy_command()` rejects `bool`/`float`/non-numeric ports; `parse_file()` handles tab-separated lines with `=` and validates ASCII `Port` in `1..65535`).
+
+### Fixed
+- Made `PluginLoader` thread-safe with `threading.RLock()` (running imports and `entry_points()` outside the lock), invalidated `_cache` and `_ep_cache` before cache lookup when `entry_points` changes, and prevented stale loads from overwriting newer cache entries.
+- Fixed `_sanitize_lines()` and diagnostic strategies for `max_lines <= 0` (avoiding Python `[-0:]` slicing), matched EOL/newline paths in `_PATH_EXTRACT_RE`, validated `math.isfinite()` for Linux `loadavg`, and isolated Windows JSON parsing via `_parse_int()`.
+- Prevented `logging.warning()` deadlocks inside `BackgroundCleanupManager._on_signal()` (including `cleanup_all()`) and guarded `cleanup_stale()` against non-dict and malformed sentinel JSON.
+- Hardened CLI commands: validated TCP port (`1..65535`, ASCII digits), `--state`, and `--check-from` in `wait-for`, rejected conflicting `--content` + `--file` in `ensure-unit`, returned non-zero exit codes with `markup=False` stderr in `bmc`, normalized case-insensitive `--format JSON`, and formatted `uniconn mcp` runtime errors via `renderer.print_error_and_exit()`.
+- Added `Members@odata.nextLink` pagination (cycle-guarded, 20-page cap) to Redfish collectors, preserved `0W` PSU output and `0°C` `UpperCritical.Reading`, rejected `bool`/non-finite numbers, normalized `EthernetInterfaces` `@odata.id`, and guarded against non-dict OEM payloads across `collectors.py` and `tasks.py` (including `_validate_task_timeout()` on direct `wait_for_task()` calls).
+- Fixed `CassetteTransportProxy.disconnect()` resetting `_connected = False` in `finally:` and normalized `"0"`/`"no"`/`"false"` options in `ReplayTransport`.
+- Fixed `ThreadedSerialWriter._rx_loop()` skipping `feed_eof()` after `set_exception()` and enforced a shared deadline across TX/RX joins in `wait_closed()` (updating `_closed` under `_close_lock`).
+- Fixed `SyncConnection` filtering `bool` timeout before `float(...)`, closed temporary `sync_conn._portal` in `SyncConnectionPool.apply()`, validated `timeout` in `SyncDiagnosticSession.wait_until_stopped()`, and rejected `bool`/`NaN`/`Inf`/negative `ttl` in `CachedInventoryProvider`.
+- Fixed `DiagnosticSummary.from_dict()` rejecting non-list/tuple strings for log/action lists, `BackgroundLogCollector` using `-LiteralPath`, `validate=True` base64 decoding, debug-logging SFTP fallback, and chunking Windows non-binary reads above `max_chunk_bytes`.
+- Fixed `SignalStopGuard.install()` rolling back partially installed loop and sync signal handlers on `(ValueError, OSError)`.
+- Fixed `ParsingRegistry` unified callable exception wrapping (`_invoke_callable_parser()`), `detector.py` quote-aware `_first_statement()` (`;`, `&&`, `||`), `jsonpath` exclusion, nested `sh -c` depth limit (`_MAX_TOKENIZE_DEPTH = 8`), and `TextFSMEngine`/`TTPEngine` template path/read error handling.
+- Fixed `MCPFlowRegistry` deterministic SHA-256 module names (with sanitized stem) and stale `_flows_by_tool` cleanup on re-registration; rejected unknown `mode` in `orchestration.scheduler.coerce_to_flow()`.
+
 ## [0.26.0] - 2027-01-01
 
 ### Security
