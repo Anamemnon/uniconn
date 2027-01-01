@@ -6,11 +6,13 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import math
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, ParamSpec, TypeVar, overload
 
+from .._utils import short_host_name
 from ..core.bridge import _SHARED_LOOP_MANAGER
 from ..exceptions import ConfigurationError
 from .context import FlowContext, normalize_host_id
@@ -276,10 +278,30 @@ class Task(Generic[P, R]):
         """Инициализировать задачу ``Task`` с функцией и параметрами ``TaskOptions``."""
         if not callable(fn):
             raise ConfigurationError(f"Task target {fn!r} must be callable.")
-        if options.retries < 0:
+        if isinstance(options.retries, bool) or options.retries < 0:
             raise ConfigurationError("Task retries must be >= 0.")
-        if options.concurrency is not None and options.concurrency <= 0:
+        if options.concurrency is not None and (
+            isinstance(options.concurrency, bool) or options.concurrency <= 0
+        ):
             raise ConfigurationError("Task concurrency must be > 0.")
+        if (
+            isinstance(options.retry_delay, bool)
+            or not math.isfinite(options.retry_delay)
+            or options.retry_delay < 0
+        ):
+            raise ConfigurationError("Task retry_delay must be finite and >= 0.")
+        if (
+            isinstance(options.retry_backoff, bool)
+            or not math.isfinite(options.retry_backoff)
+            or options.retry_backoff <= 0
+        ):
+            raise ConfigurationError("Task retry_backoff must be finite and > 0.")
+        if options.timeout is not None and (
+            isinstance(options.timeout, bool)
+            or not math.isfinite(options.timeout)
+            or options.timeout <= 0
+        ):
+            raise ConfigurationError("Task timeout must be finite and > 0.")
         if options.compensate is not None and not callable(options.compensate):
             raise ConfigurationError(
                 f"Task compensate handler {options.compensate!r} must be callable."
@@ -331,8 +353,11 @@ class Task(Generic[P, R]):
             return True
 
         primary, short = normalize_host_id(conn if conn is not None else host_key)
-        key_short = host_key.split("://", 1)[-1].rsplit("@", 1)[-1].split(":", 1)[0]
-        candidates = {host_key, primary, short, key_short}
+        key_short = short_host_name(host_key)
+        raw_candidates = (host_key, primary, short, key_short)
+        candidates = {c for c in raw_candidates if c} | {
+            c.strip("[]") for c in raw_candidates if c and c.startswith("[") and c.endswith("]")
+        }
 
         if callable(hosts_spec):
             return any(bool(hosts_spec(c)) for c in candidates if c)

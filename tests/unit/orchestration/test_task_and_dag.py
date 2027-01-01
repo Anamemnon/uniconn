@@ -236,3 +236,36 @@ async def test_task_missing_required_parameter_raises_clear_error() -> None:
     assert len(host_res) == 1
     assert host_res[0].status == "failed"
     assert "missing required flow variable 'version'" in (host_res[0].error or "")
+
+
+def test_flow_and_task_reject_bool_and_non_finite_options_and_match_ipv6() -> None:
+    """Flow/Task отклоняют bool и NaN/Inf в числовых лимитах, а Task.matches_host поддерживает IPv6."""
+    from uniconn.exceptions import ConfigurationError
+
+    @task(name="ok_step")
+    async def ok_step(conn: Connection) -> str:
+        return "ok"
+
+    with pytest.raises(ConfigurationError, match="max_fail_ratio"):
+        Flow(name="f1", tasks=[ok_step], max_fail_ratio=True)  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError, match="batch_size"):
+        Flow(name="f2", tasks=[ok_step], batch_size=True)
+    with pytest.raises(ConfigurationError, match="connection_window"):
+        Flow(name="f3", tasks=[ok_step], connection_window=True)
+
+    with pytest.raises(ConfigurationError, match="retries"):
+        task(ok_step.fn, retries=True)
+    with pytest.raises(ConfigurationError, match="concurrency"):
+        task(ok_step.fn, concurrency=True)
+    with pytest.raises(ConfigurationError, match="retry_delay"):
+        task(ok_step.fn, retry_delay=-1.0)
+    with pytest.raises(ConfigurationError, match="retry_backoff"):
+        task(ok_step.fn, retry_backoff=float("inf"))
+    with pytest.raises(ConfigurationError, match="timeout"):
+        task(ok_step.fn, timeout=float("nan"))
+
+    ipv6_task = task(ok_step.fn, hosts=["2001:db8::1"])
+    assert ipv6_task.matches_host("ssh://ops@[2001:db8::1]:22") is True
+    assert ipv6_task.matches_host("ssh://ops@[2001:db8::2]:22") is False
+    ipv6_bracketed = task(ok_step.fn, hosts=["[2001:db8::1]"])
+    assert ipv6_bracketed.matches_host("ssh://ops@[2001:db8::1]:22") is True

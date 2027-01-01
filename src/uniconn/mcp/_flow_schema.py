@@ -115,6 +115,27 @@ def _unwrap_annotated(tp: Any) -> tuple[Any, dict[str, Any]]:
     return tp, extra
 
 
+def _infer_enum_json_schema(values: list[Any], annotated_extra: dict[str, Any]) -> dict[str, Any]:
+    """Сформировать JSON Schema для ``enum``-значений ``Literal`` или ``Enum`` с корректным ``type``."""
+    type_names: set[str] = set()
+    for val in values:
+        t = type(val)
+        if t is bool:
+            type_names.add("boolean")
+        elif t is int:
+            type_names.add("integer")
+        elif t is float:
+            type_names.add("number")
+        elif t is str:
+            type_names.add("string")
+        elif val is None:
+            type_names.add("null")
+    schema: dict[str, Any] = {"enum": values}
+    if len(type_names) == 1:
+        schema["type"] = next(iter(type_names))
+    return {**schema, **annotated_extra}
+
+
 def _python_type_to_json_schema(tp: Any) -> dict[str, Any]:
     """Преобразовать аннотацию типа Python в фрагмент JSON Schema."""
     if tp is inspect.Parameter.empty or tp is Any:
@@ -158,19 +179,11 @@ def _python_type_to_json_schema(tp: Any) -> dict[str, Any]:
     if origin is Literal:
         literals = [a for a in args if isinstance(a, (str, int, float, bool))]
         if literals:
-            first_type = type(literals[0])
-            json_t = "string"
-            if first_type is bool:
-                json_t = "boolean"
-            elif first_type is int:
-                json_t = "integer"
-            elif first_type is float:
-                json_t = "number"
-            return {"type": json_t, "enum": literals, **annotated_extra}
+            return _infer_enum_json_schema(literals, annotated_extra)
 
     if isinstance(tp, type) and issubclass(tp, enum.Enum):
         vals = [item.value for item in tp]
-        return {"type": "string", "enum": vals, **annotated_extra}
+        return _infer_enum_json_schema(vals, annotated_extra)
 
     if tp is str or tp is Path:
         return {"type": "string", **annotated_extra}
@@ -198,7 +211,7 @@ def _is_optional_annotation(tp: Any) -> bool:
     if origin in (Union, types.UnionType):
         return type(None) in get_args(tp)
     if isinstance(tp, str):
-        return "none" in tp.lower()
+        return bool(re.search(r"\bnone\b", tp.lower()))
     return False
 
 
@@ -552,10 +565,11 @@ class FlowSchemaGenerator:
                         dumped = dump_fn()
                         if isinstance(dumped, dict):
                             merged.update(dumped)
-            elif dataclasses.is_dataclass(model) and isinstance(model, type):
-                dc_field_names = {f.name for f in dataclasses.fields(model)}
+            elif dataclasses.is_dataclass(model):
+                dc_cls = model if isinstance(model, type) else type(model)
+                dc_field_names = {f.name for f in dataclasses.fields(dc_cls)}
                 dc_kwargs = {k: v for k, v in merged.items() if k in dc_field_names}
-                instance = model(**dc_kwargs)
+                instance = dc_cls(**dc_kwargs)
                 merged.update(dataclasses.asdict(instance))
 
         missing = [req for req in required_user if req not in merged or merged[req] is None]

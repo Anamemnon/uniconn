@@ -1062,4 +1062,41 @@ async def test_evicted_plan_hash_preserves_valid_approval(
     assert req.status == ApprovalStatus.APPROVED
 
 
+def test_flow_schema_enum_literal_optional_and_dataclass_instance() -> None:
+    """FlowSchemaGenerator корректно маппит IntEnum, смешанный Literal, forward-ref без false-optional и dataclass-экземпляр."""
+    import dataclasses
+    import enum
+    from typing import Literal
+
+    from uniconn.mcp._flow_schema import _is_optional_annotation, _python_type_to_json_schema
+
+    class Priority(enum.IntEnum):
+        LOW = 1
+        HIGH = 2
+
+    class Mode(enum.StrEnum):
+        FAST = "fast"
+        SAFE = "safe"
+
+    assert _python_type_to_json_schema(Priority) == {"enum": [1, 2], "type": "integer"}
+    assert _python_type_to_json_schema(Mode) == {"enum": ["fast", "safe"], "type": "string"}
+    assert _python_type_to_json_schema(Literal["a", 1]) == {"enum": ["a", 1]}
+    assert _is_optional_annotation("NoneStrategy") is False
+    assert _is_optional_annotation("str | None") is True
+
+    @dataclasses.dataclass
+    class _Params:
+        env: str
+        retries: int = 1
+
+    @task(name="noop")
+    async def noop(conn: Connection) -> str:
+        return "ok"
+
+    flow = Flow(name="dc_inst_flow", tasks=[noop], params_model=_Params(env="prod"))
+    merged = FlowSchemaGenerator.extract_and_validate_vars(flow, {"env": "staging"})
+    assert merged["env"] == "staging"
+    assert merged["retries"] == 1
+
+
 

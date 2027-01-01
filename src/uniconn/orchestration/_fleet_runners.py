@@ -155,7 +155,9 @@ async def run_barrier_fleet(
     connection_window: int | None = None,
 ) -> tuple[dict[str, list[TaskResult]], dict[str, list[str]]]:
     """Исполнить DAG в барьерном режиме (по топологическим слоям и батчам хостов) с LRU-окном соединений."""
-    if connection_window is not None and connection_window < 1:
+    if connection_window is not None and (
+        isinstance(connection_window, bool) or connection_window < 1
+    ):
         raise ConfigurationError(f"connection_window must be >= 1, got {connection_window}")
 
     uris = pool.targets
@@ -184,7 +186,7 @@ async def run_barrier_fleet(
 
     resolved_window = connection_window if connection_window is not None else flow.connection_window
     if resolved_window is not None:
-        if resolved_window < 1:
+        if isinstance(resolved_window, bool) or resolved_window < 1:
             raise ConfigurationError(f"connection_window must be >= 1, got {resolved_window}")
         eff_window = resolved_window
     elif eff_batch is not None and eff_batch > 0:

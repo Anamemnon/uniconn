@@ -53,13 +53,15 @@ class Flow:
             raise ConfigurationError(
                 f"Invalid flow mode {mode!r}: expected 'barrier' or 'independent'."
             )
-        if not (0.0 <= max_fail_ratio <= 1.0):
+        if isinstance(max_fail_ratio, bool) or not (0.0 <= max_fail_ratio <= 1.0):
             raise ConfigurationError(
                 f"max_fail_ratio must be between 0.0 and 1.0, got {max_fail_ratio}"
             )
-        if batch_size is not None and batch_size <= 0:
+        if batch_size is not None and (isinstance(batch_size, bool) or batch_size <= 0):
             raise ConfigurationError(f"batch_size must be > 0, got {batch_size}")
-        if connection_window is not None and connection_window < 1:
+        if connection_window is not None and (
+            isinstance(connection_window, bool) or connection_window < 1
+        ):
             raise ConfigurationError(f"connection_window must be >= 1, got {connection_window}")
 
         self.name = name
