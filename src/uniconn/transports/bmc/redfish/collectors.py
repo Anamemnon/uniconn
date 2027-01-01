@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -17,6 +18,72 @@ from .models import (
 )
 
 RequestJsonFn = Callable[..., Awaitable[tuple[int, dict[str, Any]]]]
+_MAX_COLLECTION_PAGES = 20
+
+
+def _extract_health(obj: dict[str, Any]) -> str:
+    """Безопасно извлечь ``Status.Health`` (устойчиво к не-dict OEM ответам)."""
+    status = obj.get("Status")
+    if isinstance(status, dict):
+        return str(status.get("Health") or "OK")
+    return "OK"
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Безопасно привести значение к ``int``, отклоняя ``bool``, нефинитные числа и некорректные строки."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    try:
+        return int(value)
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Безопасно привести значение к ``float``, отклоняя ``bool``, нефинитные числа и некорректные строки."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+async def _fetch_collection_members(
+    uri: str,
+    request_json: RequestJsonFn,
+    timeout: float | None = None,
+    *,
+    max_pages: int = _MAX_COLLECTION_PAGES,
+) -> tuple[int, list[Any]]:
+    """Собрать ``Members`` со всех страниц Redfish-коллекции (``Members@odata.nextLink``)."""
+    first_status, data = await request_json("GET", uri, timeout=timeout)
+    if not (200 <= first_status < 300) or not isinstance(data, dict):
+        return first_status, []
+
+    raw_members = data.get("Members")
+    members: list[Any] = list(raw_members) if isinstance(raw_members, list) else []
+    seen_pages: set[str] = {normalize_redfish_path(uri)}
+    next_link = data.get("Members@odata.nextLink")
+    pages = 1
+    while isinstance(next_link, str) and next_link.strip() and pages < max_pages:
+        next_uri = normalize_redfish_path(next_link.strip())
+        if next_uri in seen_pages:
+            break
+        seen_pages.add(next_uri)
+        nst, ndata = await request_json("GET", next_uri, timeout=timeout)
+        if not (200 <= nst < 300) or not isinstance(ndata, dict):
+            break
+        raw_page_members = ndata.get("Members")
+        if isinstance(raw_page_members, list):
+            members.extend(raw_page_members)
+        next_link = ndata.get("Members@odata.nextLink")
+        pages += 1
+
+    return first_status, members
 
 
 async def collect_sensors(
@@ -45,7 +112,7 @@ async def collect_sensors(
             {
                 "name": str(temp.get("Name") or temp.get("MemberId") or "Temp"),
                 "reading_celsius": reading,
-                "status": str((temp.get("Status") or {}).get("Health", "OK")),
+                "status": _extract_health(temp),
                 "upper_threshold_critical": temp.get("UpperThresholdCritical"),
             }
         )
@@ -59,7 +126,7 @@ async def collect_sensors(
                 "name": str(fan.get("Name") or fan.get("FanName") or "Fan"),
                 "reading": fan.get("Reading"),
                 "units": str(fan.get("ReadingUnits", "RPM")),
-                "status": str((fan.get("Status") or {}).get("Health", "OK")),
+                "status": _extract_health(fan),
             }
         )
 
@@ -77,13 +144,17 @@ async def collect_sensors(
     for psu in power.get("PowerSupplies", []) or []:
         if not isinstance(psu, dict):
             continue
+        p_out = (
+            psu.get("PowerOutputWatts")
+            if psu.get("PowerOutputWatts") is not None
+            else psu.get("LastPowerOutputWatts")
+        )
         power_supplies.append(
             {
                 "name": str(psu.get("Name") or psu.get("MemberId") or "PSU"),
                 "model": psu.get("Model"),
-                "power_output_watts": psu.get("PowerOutputWatts")
-                or psu.get("LastPowerOutputWatts"),
-                "status": str((psu.get("Status") or {}).get("Health", "OK")),
+                "power_output_watts": p_out,
+                "status": _extract_health(psu),
             }
         )
 
@@ -94,11 +165,10 @@ async def collect_sensors(
 
     # Fallback на современную коллекцию /Sensors (DMTF DSP0268) при 404 или пустых данных
     if not legacy_ok or not has_any_readings:
-        sens_status, sens_col = await request_json(
-            "GET", f"{chassis_path}/Sensors", timeout=timeout
+        sens_status, members = await _fetch_collection_members(
+            f"{chassis_path}/Sensors", request_json, timeout=timeout
         )
         if 200 <= sens_status < 300:
-            members = sens_col.get("Members") or []
             sensor_objs: list[dict[str, Any]] = []
             to_fetch: list[str] = []
             for m in members:
@@ -121,14 +191,18 @@ async def collect_sensors(
                 rtype = str(sdata.get("ReadingType") or "").lower()
                 runits = str(sdata.get("ReadingUnits") or "")
                 sname = str(sdata.get("Name") or sdata.get("Id") or "Sensor")
-                shealth = str((sdata.get("Status") or {}).get("Health") or "OK")
+                shealth = _extract_health(sdata)
                 sreading = sdata.get("Reading")
 
                 if rtype == "temperature" or runits.lower() in ("cel", "c", "degc"):
-                    thresholds = sdata.get("Thresholds") or {}
-                    upper_crit = (thresholds.get("UpperCritical") or {}).get(
-                        "Reading"
-                    ) or sdata.get("UpperThresholdCritical")
+                    thresholds = sdata.get("Thresholds")
+                    upper_obj = thresholds.get("UpperCritical") if isinstance(thresholds, dict) else None
+                    upper_reading = upper_obj.get("Reading") if isinstance(upper_obj, dict) else None
+                    upper_crit = (
+                        upper_reading
+                        if upper_reading is not None
+                        else sdata.get("UpperThresholdCritical")
+                    )
                     temperatures.append(
                         {
                             "name": sname,
@@ -154,6 +228,7 @@ async def collect_sensors(
                     (rtype == "power" or runits == "W")
                     and power_watts is None
                     and isinstance(sreading, (int, float))
+                    and not isinstance(sreading, bool)
                 ):
                     power_watts = sreading
 
@@ -178,13 +253,10 @@ def _parse_drive(ddata: dict[str, Any], index: int) -> StorageDriveDict:
     dname = str(ddata.get("Name") or did)
     model = str(ddata.get("Model") or ddata.get("Manufacturer") or "").strip()
     serial = str(ddata.get("SerialNumber") or "").strip()
-    try:
-        cap_bytes = int(ddata.get("CapacityBytes") or 0)
-    except (ValueError, TypeError):
-        cap_bytes = 0
+    cap_bytes = _safe_int(ddata.get("CapacityBytes"), 0)
     media_type = str(ddata.get("MediaType") or "Unknown")
     protocol = str(ddata.get("Protocol") or "")
-    health = str((ddata.get("Status") or {}).get("Health") or "OK")
+    health = _extract_health(ddata)
     life_left = ddata.get("PredictedMediaLifeLeftPercent")
     return {
         "id": did,
@@ -205,8 +277,8 @@ async def collect_storage(
     timeout: float | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Собрать инвентаризацию дисковой подсистемы и RAID-томов (``/Storage`` и ``/SimpleStorage``)."""
-    st, storage_col = await request_json(
-        "GET", f"{sys_path}/Storage", timeout=timeout
+    st, members = await _fetch_collection_members(
+        f"{sys_path}/Storage", request_json, timeout=timeout
     )
     controllers: list[dict[str, Any]] = []
     drives: list[StorageDriveDict] = []
@@ -214,7 +286,6 @@ async def collect_storage(
     seen_drive_uris: set[str] = set()
 
     if 200 <= st < 300:
-        members = storage_col.get("Members") or []
         ctrl_uris = [
             normalize_redfish_path(str(m["@odata.id"]))
             for m in members
@@ -239,7 +310,7 @@ async def collect_storage(
                     "id": str(cdata.get("Id") or ctrl_uri.rsplit("/", 1)[-1]),
                     "name": str(cdata.get("Name") or first_ctrl.get("Name") or "Storage Controller"),
                     "model": str(first_ctrl.get("Model") or cdata.get("Description") or ""),
-                    "health": str((cdata.get("Status") or {}).get("Health") or "OK"),
+                    "health": _extract_health(cdata),
                 }
             )
 
@@ -269,9 +340,10 @@ async def collect_storage(
             vols_ref = cdata.get("Volumes")
             if isinstance(vols_ref, dict) and "@odata.id" in vols_ref:
                 vols_col_uri = normalize_redfish_path(str(vols_ref["@odata.id"]))
-                vst, vcol = await request_json("GET", vols_col_uri, timeout=timeout)
+                vst, v_members = await _fetch_collection_members(
+                    vols_col_uri, request_json, timeout=timeout
+                )
                 if 200 <= vst < 300:
-                    v_members = vcol.get("Members") or []
                     v_uris = [
                         normalize_redfish_path(str(vm["@odata.id"]))
                         for vm in v_members
@@ -283,10 +355,7 @@ async def collect_storage(
                         )
                         for _, (ivst, vdata) in zip(v_uris, v_resps, strict=False):
                             if 200 <= ivst < 300 and isinstance(vdata, dict):
-                                try:
-                                    vcap = int(vdata.get("CapacityBytes") or 0)
-                                except (ValueError, TypeError):
-                                    vcap = 0
+                                vcap = _safe_int(vdata.get("CapacityBytes"), 0)
                                 volumes.append(
                                     {
                                         "id": str(vdata.get("Id") or f"Volume.{len(volumes)}"),
@@ -297,18 +366,18 @@ async def collect_storage(
                                             or "Unknown"
                                         ),
                                         "capacity_bytes": vcap,
-                                        "health": str((vdata.get("Status") or {}).get("Health") or "OK"),
+                                        "health": _extract_health(vdata),
                                     }
                                 )
 
     # Fallback на SimpleStorage, если коллекция /Storage недоступна (404)
     if not (200 <= st < 300):
-        sst, simple_col = await request_json(
-            "GET", f"{sys_path}/SimpleStorage", timeout=timeout
+        sst, simple_members = await _fetch_collection_members(
+            f"{sys_path}/SimpleStorage", request_json, timeout=timeout
         )
         if 200 <= sst < 300:
             st = sst
-            for sm in simple_col.get("Members") or []:
+            for sm in simple_members:
                 if not isinstance(sm, dict) or "@odata.id" not in sm:
                     continue
                 s_uri = normalize_redfish_path(str(sm["@odata.id"]))
@@ -335,19 +404,18 @@ async def collect_ethernet_interfaces(
     """Собрать сетевые интерфейсы системы или контроллера BMC."""
     interfaces: list[dict[str, Any]] = []
     for base_path in (sys_path, mgr_path):
-        st, col = await request_json(
-            "GET", f"{base_path}/EthernetInterfaces", timeout=timeout
+        st, members = await _fetch_collection_members(
+            f"{base_path}/EthernetInterfaces", request_json, timeout=timeout
         )
         if not (200 <= st < 300):
             continue
-        members = col.get("Members") or []
         for member in members:
             if not isinstance(member, dict) or "@odata.id" not in member:
                 continue
             ist, idata = await request_json(
-                "GET", str(member["@odata.id"]), timeout=timeout
+                "GET", normalize_redfish_path(str(member["@odata.id"])), timeout=timeout
             )
-            if not (200 <= ist < 300):
+            if not (200 <= ist < 300) or not isinstance(idata, dict):
                 continue
             ipv4_list = [
                 str(addr["Address"])
@@ -371,7 +439,7 @@ async def collect_ethernet_interfaces(
                     if idata.get("LinkStatus") in ("LinkUp", None)
                     and idata.get("InterfaceEnabled", True)
                     else "DOWN",
-                    "mtu": int(idata.get("MTUSize") or 1500),
+                    "mtu": _safe_int(idata.get("MTUSize"), 1500) or 1500,
                 }
             )
         if interfaces:
@@ -395,9 +463,10 @@ async def collect_inventory(
         collect_sensors(chassis_path, request_json, timeout=timeout),
     )
 
-    proc_summary = sys_data.get("ProcessorSummary") or {}
-    mem_summary = sys_data.get("MemorySummary") or {}
-    sys_status_obj = sys_data.get("Status") or {}
+    proc_raw = sys_data.get("ProcessorSummary")
+    proc_summary = proc_raw if isinstance(proc_raw, dict) else {}
+    mem_raw = sys_data.get("MemorySummary")
+    mem_summary = mem_raw if isinstance(mem_raw, dict) else {}
 
     interfaces, (_, storage_data) = await asyncio.gather(
         collect_ethernet_interfaces(sys_path, mgr_path, request_json, timeout=timeout),
@@ -414,19 +483,19 @@ async def collect_inventory(
         "uuid": sys_data.get("UUID") or "",
         "hostname": sys_data.get("HostName") or default_host or "localhost",
         "power_state": sys_data.get("PowerState") or "Unknown",
-        "health": sys_status_obj.get("Health") or "OK",
+        "health": _extract_health(sys_data),
         "bios_version": sys_data.get("BiosVersion") or "",
         "bmc_firmware_version": mgr_data.get("FirmwareVersion") or "",
         "processor_summary": {
-            "count": int(proc_summary.get("Count") or 1),
+            "count": _safe_int(proc_summary.get("Count"), 1) or 1,
             "model": proc_summary.get("Model") or "",
             "arch": proc_summary.get("InstructionSet") or "x86_64",
         },
         "memory_summary": {
-            "total_system_memory_gib": float(
-                mem_summary.get("TotalSystemMemoryGiB") or 0.0
+            "total_system_memory_gib": _safe_float(
+                mem_summary.get("TotalSystemMemoryGiB"), 0.0
             ),
-            "health": (mem_summary.get("Status") or {}).get("Health", "OK"),
+            "health": _extract_health(mem_summary),
         },
         "power_consumed_watts": sensors_data.get("power_consumed_watts"),
         "power_capacity_watts": sensors_data.get("power_capacity_watts"),

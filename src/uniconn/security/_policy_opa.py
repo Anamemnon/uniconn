@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import time
 import urllib.request
 from collections.abc import Awaitable, Callable, Mapping
@@ -20,6 +21,17 @@ if TYPE_CHECKING:
     from .engine import EmbeddedPolicyEngine
 
 OPASenderCallable = Callable[[str, dict[str, Any], float], Awaitable[dict[str, Any]] | dict[str, Any]]
+
+
+def _as_item_list(raw: Any) -> list[Any]:
+    """Нормализовать поле ``deny`` / ``violations`` / ``reasons`` из ответа OPA в список."""
+    if raw is None or raw is False or raw == "":
+        return []
+    if isinstance(raw, (str, Mapping)):
+        return [raw]
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return list(raw)
+    return [raw]
 
 
 class OPAPolicyEngine:
@@ -46,7 +58,15 @@ class OPAPolicyEngine:
             resolve_dns=False,
         )
         eff_timeout = timeout if timeout is not None else timeout_seconds
-        self.timeout_seconds = max(0.05, float(eff_timeout))
+        if isinstance(eff_timeout, bool):
+            raise ConfigurationError("OPA timeout must be a finite number, not bool")
+        try:
+            timeout_val = float(eff_timeout)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(f"Invalid OPA timeout: {eff_timeout!r}") from exc
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise ConfigurationError(f"OPA timeout must be positive and finite, got {eff_timeout!r}")
+        self.timeout_seconds = max(0.05, timeout_val)
         self.fail_closed = fail_closed
         self.allow_safe_on_failure = allow_safe_on_failure
         self._cache = _PolicyTTLCache(ttl_seconds=cache_ttl_seconds)
@@ -79,7 +99,8 @@ class OPAPolicyEngine:
         t0: float,
     ) -> PolicyEvaluationResult:
         dur_ms = (time.perf_counter() - t0) * 1000.0
-        result = self._parse_opa_response(resp_data, context, dur_ms)
+        normalized: Mapping[str, Any] = resp_data if isinstance(resp_data, Mapping) else {"result": resp_data}
+        result = self._parse_opa_response(normalized, context, dur_ms)
         self._cache.put(ckey, result)
         return result
 
@@ -222,10 +243,8 @@ class OPAPolicyEngine:
         raw_hint = reg_res.get("remediation_hint")
         top_hint = str(raw_hint) if raw_hint else None
 
-        raw_deny_items: Any = reg_res.get("deny") or reg_res.get("violations") or []
-        deny_items: list[Any] = [raw_deny_items] if isinstance(raw_deny_items, str) else list(raw_deny_items)
-        raw_reasons: Any = reg_res.get("reasons") or []
-        reason_items: list[Any] = [raw_reasons] if isinstance(raw_reasons, str) else list(raw_reasons)
+        deny_items = _as_item_list(reg_res.get("deny") or reg_res.get("violations"))
+        reason_items = _as_item_list(reg_res.get("reasons"))
         for r_str in reason_items:
             if str(r_str) not in reasons:
                 reasons.append(str(r_str))

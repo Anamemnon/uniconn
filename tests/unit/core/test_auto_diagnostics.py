@@ -550,3 +550,72 @@ async def test_cassette_and_raw_password_scrubbing_and_sync_parity() -> None:
         assert sync_res.diagnostic.category == ErrorCategory.COMMAND_NOT_FOUND
 
     await asyncio.to_thread(_check_sync_diag)
+
+
+@pytest.mark.asyncio
+async def test_diag_classifier_and_strategies_edge_cases() -> None:
+    """Проверки max_lines=0, EOL path, sudo -u missing cmd, quoting actions и устойчивости parse_int/float."""
+    from uniconn.core._diag_classifier import ClassificationMatch, _build_hint_and_actions, _sanitize_lines
+
+    assert _sanitize_lines(["line1", "line2"], max_lines=0) == []
+    assert ErrorClassifier.extract_path("cannot open /etc/secret.conf") == "/etc/secret.conf"
+    assert ErrorClassifier.extract_path("cannot open /etc/secret.conf\nnext line") == "/etc/secret.conf"
+    assert ErrorClassifier.extract_path("cannot access /var/log/app.log: Permission denied") == "/var/log/app.log"
+    assert ErrorClassifier.extract_missing_command("", "sudo -u root htop -d 10") == "htop"
+
+    # Quoting в рекомендуемых действиях при спецсимволах
+    _, svc_actions = _build_hint_and_actions(
+        ClassificationMatch(category=ErrorCategory.SERVICE_CRASH, service_unit="my svc;id"),
+        SystemVitals(),
+        None,
+        [],
+        "systemctl start app",
+    )
+    assert "systemctl status 'my svc;id' --no-pager" in svc_actions[0]
+
+    _, lock_actions = _build_hint_and_actions(
+        ClassificationMatch(category=ErrorCategory.PACKAGE_LOCK_CONFLICT, target_path="/var/lib/dpkg/lock;rm"),
+        SystemVitals(),
+        None,
+        [],
+        "apt install x",
+    )
+    assert "fuser -v '/var/lib/dpkg/lock;rm'" in lock_actions[0]
+
+    # Linux parse_vitals отвергает NaN/Inf в loadavg
+    vitals_nan = LinuxDiagnosticStrategy.parse_vitals("NaN 0.0 0.0 1/1 1\n---MEM---\n---DF---\n---INODE---\n")
+    assert vitals_nan.cpu_load_1m is None
+
+    # Windows стратегия устойчива к bool/float/мусорным полям в JSON и не падает при max_log_lines=0
+    bad_vitals_json = '{"FreeMemKB": "2048000.0", "TotalMemKB": true, "FreeDiskBytes": 10737418240}'
+    bad_port_json = '{"Port": 443, "Pid": true, "Process": "svc;evil", "Addr": "0.0.0.0"}'
+
+    async def fake_probe(cmd: str) -> Result:
+        if "Win32_OperatingSystem" in cmd:
+            return Result(exit_code=0, stdout=bad_vitals_json, stderr="", duration=0.01, command=cmd)
+        if "Get-NetTCPConnection" in cmd:
+            return Result(exit_code=0, stdout=bad_port_json, stderr="", duration=0.01, command=cmd)
+        return Result(exit_code=0, stdout="evt\n", stderr="", duration=0.01, command=cmd)
+
+    win_summary = await WindowsDiagnosticStrategy().collect(
+        "start",
+        "",
+        "bind() to 0.0.0.0:443 failed: Address already in use",
+        1,
+        fake_probe,
+        max_log_lines=0,
+    )
+    assert win_summary.vitals.memory_total_mb is None
+    assert win_summary.vitals.memory_available_mb == 2000
+    assert win_summary.vitals.disk_root_free_mb == 10240
+    assert win_summary.port_conflict is not None
+    assert win_summary.port_conflict.conflicting_pid is None
+    assert any("systemctl stop 'svc;evil'" in act for act in win_summary.suggested_actions)
+    assert win_summary.relevant_logs == []
+
+    # PassiveDiagnosticStrategy с max_log_lines=0 возвращает пустой список логов
+    passive_summary = await PassiveDiagnosticStrategy().collect(
+        "cmd", "", "line1\nline2", 1, fake_probe, max_log_lines=0
+    )
+    assert passive_summary.relevant_logs == []
+

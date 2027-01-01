@@ -38,7 +38,7 @@ class ErrorClassifier:
         r"|only one usage of each socket address"
         r"|bind\(\) to [^\s]+ failed"
         r"|port \d+ is already in use"
-        r"|cannot assign requested address.*bind"
+        r"|cannot assign requested address[^\n]{0,200}bind"
         r")",
         re.IGNORECASE,
     )
@@ -49,7 +49,7 @@ class ErrorClassifier:
         r"|\benospc\b"
         r"|write error:\s*no space"
         r"|not enough space on the disk"
-        r"|filesystem .* is full"
+        r"|filesystem [^\n]{0,200} is full"
         r")",
         re.IGNORECASE,
     )
@@ -78,13 +78,13 @@ class ErrorClassifier:
     )
     _CONFIG_SYNTAX_RE = re.compile(
         r"(?:"
-        r"configuration file .* test failed"
+        r"configuration file [^\n]{0,200} test failed"
         r"|syntax error on line \d+"
-        r"|nginx:\s*\[emerg\].*in /"
-        r"|sshd_config.*bad configuration"
+        r"|nginx:\s*\[emerg\][^\n]{0,200}in /"
+        r"|sshd_config[^\n]{0,200}bad configuration"
         r"|failed to parse (?:config|configuration)"
         r"|configtest failed"
-        r"|unexpected token .* in configuration"
+        r"|unexpected token [^\n]{0,200} in configuration"
         r")",
         re.IGNORECASE,
     )
@@ -109,7 +109,7 @@ class ErrorClassifier:
         r"|must be root"
         r"|are you root\?"
         r"|interactive authentication required"
-        r"|sudo:\s*(?:a password is required|.*incorrect password|.*not in the sudoers)"
+        r"|sudo:\s*(?:a password is required|[^\n]{0,120}incorrect password|[^\n]{0,120}not in the sudoers)"
         r"|authentication failure"
         r")",
         re.IGNORECASE,
@@ -119,7 +119,7 @@ class ErrorClassifier:
         r"command not found"
         r"|is not recognized as an internal or external command"
         r"|the term ['\"][^'\"]+['\"] is not recognized"
-        r"|no such file or directory.*exec"
+        r"|no such file or directory[^\n]{0,200}exec"
         r")",
         re.IGNORECASE,
     )
@@ -171,9 +171,10 @@ class ErrorClassifier:
         re.IGNORECASE,
     )
     _LOCK_PATH_RE = re.compile(r"(/var/(?:lib|run)/[\w./-]+lock[\w.-]*)", re.IGNORECASE)
+    _SUDO_VALUE_OPTS = frozenset({"-u", "-g", "-h", "-p", "-C", "-U", "-D", "-r", "-t"})
     _PATH_EXTRACT_RE = re.compile(
         r"(?:cannot (?:open|access|create directory|remove|stat)|open|stat|chdir|permission denied:)\s*"
-        r"['\"]?(/[^\s'\"]+)[ '\":]",
+        r"['\"]?(/[^\s'\"]+)(?:[\s'\":]|$)",
         re.IGNORECASE,
     )
     _FALLBACK_PATH_RE = re.compile(r"(?<![:\w/])(/(?:[\w.-]+/)*[\w.-]+)")
@@ -209,7 +210,9 @@ class ErrorClassifier:
         """Извлечь путь к файлу или директории из текста ошибки или команды (игнорируя URL)."""
         match = cls._PATH_EXTRACT_RE.search(text)
         if match:
-            return match.group(1)
+            candidate = match.group(1).rstrip(":,;'\"")
+            if len(candidate) > 1 and not candidate.startswith("//"):
+                return candidate
         for source in (text, command):
             for fallback in cls._FALLBACK_PATH_RE.finditer(source):
                 candidate = fallback.group(1).rstrip(":,;'\"")
@@ -234,10 +237,21 @@ class ErrorClassifier:
                         "env",
                     ):
                         return candidate
+        skip_next = False
+        seen_wrapper = False
         for token in command.strip().split():
+            if skip_next:
+                skip_next = False
+                continue
             if "=" in token and not token.startswith("-"):
                 continue
-            if token in ("sudo", "env", "nohup", "time", "exec") or token.startswith("-"):
+            if seen_wrapper and token in cls._SUDO_VALUE_OPTS:
+                skip_next = True
+                continue
+            if token in ("sudo", "env", "nohup", "time", "exec"):
+                seen_wrapper = token in ("sudo", "env")
+                continue
+            if token.startswith("-"):
                 continue
             return token.strip("'\"")
         return "binary"
@@ -341,6 +355,8 @@ class ErrorClassifier:
 
 def _sanitize_lines(lines: list[str], max_lines: int = 25) -> list[str]:
     """Очистить список строк от пустых значений и замаскировать секреты."""
+    if max_lines <= 0:
+        return []
     cleaned: list[str] = []
     for raw in lines:
         stripped = raw.strip()
@@ -382,7 +398,7 @@ def _build_hint_and_actions(
             )
             if port_conflict.conflicting_process:
                 actions.append(
-                    f"Stop conflicting service: systemctl stop {port_conflict.conflicting_process}"
+                    f"Stop conflicting service: systemctl stop {shlex.quote(port_conflict.conflicting_process)}"
                 )
             if port_conflict.conflicting_pid:
                 actions.append(f"Terminate process holding port: kill -9 {port_conflict.conflicting_pid}")
@@ -448,7 +464,7 @@ def _build_hint_and_actions(
             actions.append(f"Wait for PID {match.conflicting_pid} to finish or inspect: ps -fp {match.conflicting_pid}")
         actions.extend(
             [
-                f"Check processes holding lock: fuser -v {lock_file}",
+                f"Check processes holding lock: fuser -v {shlex.quote(lock_file)}",
                 "If no package manager is running, repair dpkg state: dpkg --configure -a",
             ]
         )
@@ -478,10 +494,11 @@ def _build_hint_and_actions(
         hint = f"Service unit {unit!r} failed to start or exited with non-zero status"
         if relevant_logs:
             hint = f"{hint}: {relevant_logs[-1][:140]}"
+        q_unit = shlex.quote(unit)
         actions.extend(
             [
-                f"Inspect unit status and logs: systemctl status {unit} --no-pager",
-                f"Verify service unit configuration: systemctl cat {unit}",
+                f"Inspect unit status and logs: systemctl status {q_unit} --no-pager",
+                f"Verify service unit configuration: systemctl cat {q_unit}",
             ]
         )
         return SecretMaskingFilter._mask_string(hint), actions

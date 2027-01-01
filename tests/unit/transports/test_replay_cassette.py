@@ -540,3 +540,51 @@ def test_scrub_known_secrets_short_boundary_and_py_rpc_match() -> None:
     assert matched.result == "ok"
 
 
+@pytest.mark.asyncio
+async def test_cassette_proxy_disconnect_resets_connected_and_stream_redacts_sensitive(
+    tmp_path: Path,
+) -> None:
+    """disconnect() сбрасывает is_connected при сбое, а stream(sensitive=True) маскирует команду и строки."""
+    from uniconn.transports.replay.proxy import CassetteTransportProxy
+
+    class _BoomStreamTransport(LocalTransport):
+        async def disconnect(self) -> None:
+            raise OSError("close failed")
+
+        async def stream(self, command: str, timeout: float | None = None, **kwargs):
+            _ = (command, timeout, kwargs)
+            yield "secret-line-1\n"
+
+    cfg = ConnectionConfig(transport="local", host="localhost")
+    real = _BoomStreamTransport(cfg)
+    real._connected = True
+    cassette = Cassette(transport="local", host="localhost")
+    proxy = CassetteTransportProxy(cfg, cassette, wrapped=real, mode=RecordMode.ALL)
+    await proxy.connect()
+
+    lines = [ln async for ln in proxy.stream("cat /etc/secret", sensitive=True)]
+    assert lines == ["secret-line-1\n"]
+    rec = cassette.interactions[0]
+    assert isinstance(rec, RecordedStreamInteraction)
+    assert rec.command == "***REDACTED***"
+    assert rec.lines == ["***REDACTED***"]
+
+    with pytest.raises(OSError, match="close failed"):
+        await proxy.disconnect()
+    assert proxy.is_connected is False
+
+    # ReplayTransport трактует "0" и "no" как False для опций нормализации и повторов
+    cfile = tmp_path / "opts.yaml"
+    Cassette(transport="replay", host="h").save(cfile)
+    rt = ReplayTransport(
+        ConnectionConfig(
+            transport="replay",
+            host="h",
+            options={"cassette": str(cfile), "normalize_temp": "0", "allow_playback_repeats": "no"},
+        )
+    )
+    assert rt._normalize_temp is False
+    assert rt._allow_playback_repeats is False
+
+
+

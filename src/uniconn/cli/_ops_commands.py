@@ -276,6 +276,8 @@ def register_provisioning_and_wait_commands(
         async def _execute() -> None:
             logger = get_logger("uniconn.cli", level="DEBUG" if verbose else "INFO")
             try:
+                if unit_file and content is not None:
+                    raise ValueError("Specify either --content or --file, not both")
                 unit_content = Path(unit_file).read_text(encoding="utf-8") if unit_file else content
                 pool = build_cli_pool(
                     cli_pkg,
@@ -473,7 +475,7 @@ def register_provisioning_and_wait_commands(
         ] = False,
     ) -> None:
         """Wait for host connection, TCP port state, or filesystem path/content across hosts."""
-        kind_lower = kind.lower()
+        kind_lower = kind.strip().lower()
         if kind_lower not in ("connection", "port", "path"):
             console.print(
                 f"[red]ERROR:[/red] unknown wait-for kind {kind!r}, expected connection, port, or path"

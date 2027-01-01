@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import re
 import shlex
 import time
@@ -54,7 +55,7 @@ class PassiveDiagnosticStrategy:
         _ = probe
         t0 = time.monotonic()
         match = ErrorClassifier.classify(command, stdout, stderr, exit_code)
-        raw_lines = (stderr.splitlines() or stdout.splitlines())[-max_log_lines:]
+        raw_lines = (stderr.splitlines() or stdout.splitlines())[-max_log_lines:] if max_log_lines > 0 else []
         relevant_logs = _sanitize_lines(raw_lines, max_lines=max_log_lines)
         port_conflict = (
             PortConflictInfo(port=match.port) if match.port is not None else None
@@ -109,7 +110,9 @@ class LinuxDiagnosticStrategy:
             tokens = load_part.split()
             if tokens:
                 with contextlib.suppress(ValueError):
-                    cpu_load_1m = float(tokens[0])
+                    parsed_load = float(tokens[0])
+                    if math.isfinite(parsed_load):
+                        cpu_load_1m = parsed_load
 
         rest = sections[1] if len(sections) > 1 else ""
         mem_and_df = rest.split("---DF---")
@@ -249,9 +252,10 @@ class LinuxDiagnosticStrategy:
             ErrorCategory.GENERIC_FAILURE,
         ):
             quoted_unit = shlex.quote(match.service_unit)
+            log_count = max(1, max_log_lines)
             j_cmd = (
-                f"journalctl -u {quoted_unit} -n {max_log_lines} --no-pager --output=short-iso 2>/dev/null "
-                f"|| systemctl status {quoted_unit} --no-pager -n {max_log_lines} 2>/dev/null"
+                f"journalctl -u {quoted_unit} -n {log_count} --no-pager --output=short-iso 2>/dev/null "
+                f"|| systemctl status {quoted_unit} --no-pager -n {log_count} 2>/dev/null"
             )
             j_res = await probe(j_cmd)
             if j_res.stdout.strip():
@@ -310,7 +314,7 @@ class LinuxDiagnosticStrategy:
                     [*relevant_logs, *perm_lines], max_lines=max_log_lines
                 )
 
-        if not relevant_logs:
+        if not relevant_logs and max_log_lines > 0:
             fallback_lines = (stderr.splitlines() or stdout.splitlines())[-max_log_lines:]
             relevant_logs = _sanitize_lines(fallback_lines, max_lines=max_log_lines)
 
@@ -327,6 +331,27 @@ class LinuxDiagnosticStrategy:
             suggested_actions=actions,
             collection_duration_ms=(time.monotonic() - t0) * 1000.0,
         )
+
+
+def _parse_int(value: object) -> int | None:
+    """Безопасно преобразовать JSON-значение в ``int`` (отклоняет ``bool``, ``NaN``, ``Inf``)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+        return int(parsed) if math.isfinite(parsed) else None
 
 
 def _extract_json_dict(stdout: str) -> dict[str, object] | None:
@@ -373,28 +398,23 @@ class WindowsDiagnosticStrategy:
         v_res = await probe(self._WIN_VITALS_PS)
         data = _extract_json_dict(v_res.stdout)
         if data is not None:
-            with contextlib.suppress(ValueError, TypeError):
-                total_kb = data.get("TotalMemKB")
-                free_kb = data.get("FreeMemKB")
-                free_disk = data.get("FreeDiskBytes")
-                mem_total = int(str(total_kb)) // 1024 if total_kb is not None else None
-                mem_avail = int(str(free_kb)) // 1024 if free_kb is not None else None
-                ratio = (
-                    round(mem_avail / mem_total, 4)
-                    if mem_total and mem_avail is not None
-                    else None
-                )
-                disk_mb = (
-                    int(str(free_disk)) // (1024 * 1024)
-                    if free_disk is not None
-                    else None
-                )
-                vitals = SystemVitals(
-                    memory_total_mb=mem_total,
-                    memory_available_mb=mem_avail,
-                    memory_free_ratio=ratio,
-                    disk_root_free_mb=disk_mb,
-                )
+            total_val = _parse_int(data.get("TotalMemKB"))
+            free_val = _parse_int(data.get("FreeMemKB"))
+            free_disk_val = _parse_int(data.get("FreeDiskBytes"))
+            mem_total = total_val // 1024 if total_val is not None else None
+            mem_avail = free_val // 1024 if free_val is not None else None
+            ratio = (
+                round(mem_avail / mem_total, 4)
+                if mem_total and mem_total > 0 and mem_avail is not None
+                else None
+            )
+            disk_mb = free_disk_val // (1024 * 1024) if free_disk_val is not None else None
+            vitals = SystemVitals(
+                memory_total_mb=mem_total,
+                memory_available_mb=mem_avail,
+                memory_free_ratio=ratio,
+                disk_root_free_mb=disk_mb,
+            )
 
         port_conflict: PortConflictInfo | None = None
         if match.category == ErrorCategory.PORT_CONFLICT and match.port is not None:
@@ -409,24 +429,20 @@ class WindowsDiagnosticStrategy:
             p_res = await probe(ps_port)
             p_data = _extract_json_dict(p_res.stdout)
             if p_data is not None:
-                try:
-                    raw_pid = p_data.get("Pid")
-                    port_conflict = PortConflictInfo(
-                        port=match.port,
-                        protocol="tcp",
-                        conflicting_pid=int(str(raw_pid)) if raw_pid is not None else None,
-                        conflicting_process=(
-                            str(p_data["Process"]) if p_data.get("Process") else None
-                        ),
-                        listen_address=str(p_data.get("Addr") or "0.0.0.0"),
-                    )
-                except (ValueError, TypeError):
-                    port_conflict = PortConflictInfo(port=match.port)
+                port_conflict = PortConflictInfo(
+                    port=match.port,
+                    protocol="tcp",
+                    conflicting_pid=_parse_int(p_data.get("Pid")),
+                    conflicting_process=(
+                        str(p_data["Process"]) if p_data.get("Process") else None
+                    ),
+                    listen_address=str(p_data.get("Addr") or "0.0.0.0"),
+                )
             else:
                 port_conflict = PortConflictInfo(port=match.port)
 
         relevant_logs: list[str] = []
-        if match.category in (ErrorCategory.SERVICE_CRASH, ErrorCategory.GENERIC_FAILURE):
+        if max_log_lines > 0 and match.category in (ErrorCategory.SERVICE_CRASH, ErrorCategory.GENERIC_FAILURE):
             ps_evt = (
                 "powershell -NoProfile -NonInteractive -Command \""
                 "Get-WinEvent -FilterHashtable @{LogName='System','Application'; Level=1,2} "
@@ -437,7 +453,7 @@ class WindowsDiagnosticStrategy:
             if e_res.stdout.strip():
                 relevant_logs = _sanitize_lines(e_res.stdout.splitlines(), max_lines=max_log_lines)
 
-        if not relevant_logs:
+        if not relevant_logs and max_log_lines > 0:
             fallback_lines = (stderr.splitlines() or stdout.splitlines())[-max_log_lines:]
             relevant_logs = _sanitize_lines(fallback_lines, max_lines=max_log_lines)
 

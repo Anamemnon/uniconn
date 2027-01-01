@@ -1602,3 +1602,117 @@ async def test_redfish_try_create_session_maps_timeout_error() -> None:
     with pytest.raises(UniconnTimeoutError, match="timed out"):
         await client.try_create_redfish_session(fake_session, "admin", "secret", timeout=2.0)
 
+
+@pytest.mark.asyncio
+async def test_redfish_collectors_pagination_cycle_guard_and_oem_quirks() -> None:
+    """Коллекторы Redfish обходят nextLink (с защитой от циклов), сохраняют 0W и терпят не-dict OEM поля."""
+    from uniconn.transports.bmc.redfish.collectors import (
+        collect_ethernet_interfaces,
+        collect_inventory,
+        collect_sensors,
+    )
+
+    routes: dict[str, tuple[int, dict[str, Any]]] = {
+        "/redfish/v1/Chassis/1/Thermal": (404, {}),
+        "/redfish/v1/Chassis/1/Power": (
+            200,
+            {
+                "PowerSupplies": [
+                    {
+                        "Name": "PSU1",
+                        "PowerOutputWatts": 0,
+                        "LastPowerOutputWatts": 450,
+                        "Status": "OK",
+                    }
+                ]
+            },
+        ),
+        "/redfish/v1/Chassis/2/Thermal": (404, {}),
+        "/redfish/v1/Chassis/2/Power": (404, {}),
+        "/redfish/v1/Chassis/2/Sensors": (
+            200,
+            {
+                "Members": [
+                    {
+                        "Name": "T1",
+                        "ReadingType": "Temperature",
+                        "Reading": 31,
+                        "Status": "OK",
+                        "Thresholds": {"UpperCritical": {"Reading": 0}},
+                        "UpperThresholdCritical": 85,
+                    },
+                ],
+                "Members@odata.nextLink": "/redfish/v1/Chassis/2/Sensors?$skip=1",
+            },
+        ),
+        "/redfish/v1/Chassis/2/Sensors?$skip=1": (
+            200,
+            {
+                "Members": [
+                    {"Name": "BadPower", "ReadingType": "Power", "Reading": True},
+                ],
+                # Цикл на первую страницу должен безопасно остановиться
+                "Members@odata.nextLink": "/redfish/v1/Chassis/2/Sensors",
+            },
+        ),
+        "/redfish/v1/Systems/1": (
+            200,
+            {
+                "Manufacturer": "OEM",
+                "Status": "OK",
+                "ProcessorSummary": {"Count": float("inf")},
+                "MemorySummary": {"TotalSystemMemoryGiB": float("nan"), "Status": "OK"},
+            },
+        ),
+        "/redfish/v1/Managers/1": (200, {"FirmwareVersion": "1.0"}),
+        "/redfish/v1/Systems/1/EthernetInterfaces": (
+            200,
+            {
+                "Members": [{"@odata.id": "/redfish/v1/Systems/1/EthernetInterfaces/eth0"}],
+                "Members@odata.nextLink": "/redfish/v1/Systems/1/EthernetInterfaces?$skip=1",
+            },
+        ),
+        "/redfish/v1/Systems/1/EthernetInterfaces?$skip=1": (
+            200,
+            {
+                "Members": [{"@odata.id": "/redfish/v1/Systems/1/EthernetInterfaces/eth1"}],
+            },
+        ),
+        "/redfish/v1/Systems/1/EthernetInterfaces/eth0": (200, {"Id": "eth0", "MTUSize": "bad"}),
+        "/redfish/v1/Systems/1/EthernetInterfaces/eth1": (200, {"Id": "eth1", "MTUSize": 9000}),
+        "/redfish/v1/Systems/1/Storage": (200, {"Members": "malformed"}),
+        "/redfish/v1/Systems/1/SimpleStorage": (404, {}),
+    }
+
+    async def fake_req(method: str, path: str, timeout: float | None = None) -> tuple[int, dict[str, Any]]:
+        _ = (method, timeout)
+        return routes.get(path, (404, {}))
+
+    _, sensors = await collect_sensors("/redfish/v1/Chassis/1", fake_req)
+    assert sensors["power_supplies"][0]["power_output_watts"] == 0
+    assert sensors["power_supplies"][0]["status"] == "OK"
+
+    _, modern_sensors = await collect_sensors("/redfish/v1/Chassis/2", fake_req)
+    assert len(modern_sensors["temperatures"]) == 1
+    assert modern_sensors["temperatures"][0]["upper_threshold_critical"] == 0
+    assert modern_sensors["temperatures"][0]["status"] == "OK"
+    assert modern_sensors["power_consumed_watts"] is None
+
+    nics = await collect_ethernet_interfaces("/redfish/v1/Systems/1", "/redfish/v1/Managers/1", fake_req)
+    assert [n["name"] for n in nics] == ["eth0", "eth1"]
+    assert nics[0]["mtu"] == 1500
+    assert nics[1]["mtu"] == 9000
+
+    status, inv = await collect_inventory(
+        sys_path="/redfish/v1/Systems/1",
+        mgr_path="/redfish/v1/Managers/1",
+        chassis_path="/redfish/v1/Chassis/1",
+        default_host="bmc-oem",
+        request_json=fake_req,
+    )
+    assert status == 200
+    assert inv["health"] == "OK"
+    assert inv["processor_summary"]["count"] == 1
+    assert inv["memory_summary"]["total_system_memory_gib"] == 0.0
+
+

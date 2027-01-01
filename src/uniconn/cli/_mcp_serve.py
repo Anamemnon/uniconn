@@ -553,5 +553,10 @@ def _register_mcp_serve_command(app: Any, console: Any, renderer: CLIOutputRende
             finally:
                 await server.close()
 
-        with contextlib.suppress(KeyboardInterrupt):
-            asyncio.run(_serve_and_close())
+        try:
+            with contextlib.suppress(KeyboardInterrupt):
+                asyncio.run(_serve_and_close())
+        except SystemExit:
+            raise
+        except Exception as exc:
+            renderer.print_error_and_exit(exc, title="MCP Server Error")

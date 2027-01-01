@@ -566,4 +566,22 @@ def test_build_mcp_client_config_masks_query_even_with_secret_scheme_in_userinfo
     assert "***REDACTED***" in joined
 
 
+def test_cli_mcp_serve_runtime_error_exits_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ошибка запуска MCP-сервера (напр. OSError) форматируется через renderer и завершается с кодом 1."""
+    monkeypatch.setattr(
+        "uniconn.mcp.server.MCPServer.serve_stdio",
+        AsyncMock(side_effect=OSError("bind failed")),
+    )
+    app = create_cli_app()
+    with pytest.raises(SystemExit) as exc_info:
+        app.meta(["mcp", "--local"])
+    assert exc_info.value.code == 1
+    captured = capsys.readouterr()
+    assert "bind failed" in captured.err
+    assert "MCP Server Error" in captured.err
+
+
 

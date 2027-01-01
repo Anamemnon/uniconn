@@ -852,5 +852,32 @@ async def test_policy_gate_covers_oversized_script_sync_dir_and_sensitive_expect
     assert res.risk_tier == "DESTRUCTIVE"
 
 
+@pytest.mark.asyncio
+async def test_opa_engine_rejects_bad_timeout_and_handles_malformed_payloads() -> None:
+    """OPAPolicyEngine отклоняет bool/NaN/Inf timeout и fail-closed обрабатывает некорректные deny/reasons/result."""
+    for bad_timeout in (True, 0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ConfigurationError, match="timeout"):
+            OPAPolicyEngine("http://127.0.0.1:8181/v1/data/test", timeout=bad_timeout)  # type: ignore[arg-type]
+
+    ctx = build_auth_context(command="uptime", ast=CommandASTParser.parse("uptime"), risk_tier="SAFE")
+
+    # deny в виде dict (не должен итерироваться по ключам), нечисловой reasons, и non-dict ответ от sender
+    for payload in (
+        {"result": {"allow": True, "deny": {"message": "custom block"}}},
+        {"result": {"allow": True, "deny": 123, "reasons": 42}},
+        ["not-a-dict"],
+    ):
+        opa = OPAPolicyEngine(
+            "http://127.0.0.1:8181/v1/data/test",
+            sender=lambda url, body, timeout, _p=payload: _p,  # type: ignore[misc,return-value]
+            cache_ttl_seconds=0.0,
+        )
+        res = await opa.evaluate(ctx)
+        assert res.decision == PolicyDecision.DENY
+        if isinstance(payload, dict) and isinstance(payload["result"].get("deny"), dict):
+            assert "custom block" in res.reasons
+
+
+
 
 

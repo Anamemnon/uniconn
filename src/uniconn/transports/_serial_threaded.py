@@ -237,6 +237,7 @@ class ThreadedSerialWriter:
 
     def _rx_loop(self) -> None:
         """Фоновый цикл чтения байт из ``serial.Serial`` в ``asyncio.StreamReader``."""
+        failed = False
         try:
             while not self._stop_event.is_set():
                 if hasattr(self._serial, "is_open") and not self._serial.is_open:
@@ -260,10 +261,11 @@ class ThreadedSerialWriter:
                         self._stop_event.wait(0.005)
         except Exception as exc:
             if not self._stop_event.is_set():
+                failed = True
                 self._safe_call_soon(self._reader.set_exception, exc)
-                return
         finally:
-            self._safe_call_soon(self._reader.feed_eof)
+            if not failed:
+                self._safe_call_soon(self._reader.feed_eof)
 
     def _fail_remaining_tx_futures(self, exc: Exception) -> None:
         """Завершить все оставшиеся в очереди ``drain()`` future ошибкой при закрытии потока."""
@@ -357,14 +359,16 @@ class ThreadedSerialWriter:
         self.close()
 
         def _join_and_close() -> None:
+            deadline = time.monotonic() + max(0.0, timeout)
             if self._tx_thread.is_alive() and threading.current_thread() is not self._tx_thread:
-                self._tx_thread.join(timeout=timeout)
+                self._tx_thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if self._rx_thread.is_alive() and threading.current_thread() is not self._rx_thread:
-                self._rx_thread.join(timeout=timeout)
+                self._rx_thread.join(timeout=max(0.0, deadline - time.monotonic()))
             with contextlib.suppress(Exception):
                 if getattr(self._serial, "is_open", True):
                     self._serial.close()
-            self._closed = True
+            with self._close_lock:
+                self._closed = True
 
         await asyncio.to_thread(_join_and_close)
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import threading
 from dataclasses import dataclass
 from importlib import import_module
 from importlib.metadata import EntryPoint, entry_points
@@ -32,6 +33,7 @@ PLUGIN_GROUPS: dict[str, str] = {
 }
 
 _CANONICAL_GROUPS: tuple[str, ...] = tuple(PLUGIN_GROUPS.values())
+_MISSING = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +171,7 @@ def _validate_protocol(obj: Any, protocol: type[Any], *, group: str, name: str) 
 class PluginLoader:
     """Унифицированный реестр и динамический загрузчик плагинов через ``entry_points``."""
 
+    _lock: threading.RLock = threading.RLock()
     _cache: dict[str, dict[str, Any]] = {g: {} for g in _CANONICAL_GROUPS}
     _registered: dict[str, dict[str, Any]] = {g: {} for g in _CANONICAL_GROUPS}
     _ep_cache: dict[str, dict[str, EntryPoint]] = {}
@@ -216,33 +219,47 @@ class PluginLoader:
     def cache_version(cls, group: str) -> int:
         """Вернуть монотонный счётчик изменений кэша и регистраций для указанной группы."""
         canonical_group = cls.normalize_group(group)
-        return cls._group_versions.get(canonical_group, 0)
+        with cls._lock:
+            return cls._group_versions.get(canonical_group, 0)
 
     @classmethod
     def _bump_version(cls, canonical_group: str) -> None:
         cls._group_versions[canonical_group] = cls._group_versions.get(canonical_group, 0) + 1
 
     @classmethod
-    def _get_entry_points(cls, canonical_group: str) -> dict[str, EntryPoint]:
-        """Вернуть карту ``{normalized_name: EntryPoint}`` для группы с авто-сбросом при подмене ``entry_points``."""
+    def _sync_entry_points_ref_locked(cls) -> None:
+        """Сбросить кэши плагинов и entry_points, если ссылка на ``entry_points`` изменилась."""
         if cls._ep_func_ref is not entry_points:
             cls._ep_cache.clear()
+            for bucket in cls._cache.values():
+                bucket.clear()
             cls._ep_func_ref = entry_points
             for grp in tuple(cls._group_versions):
                 cls._bump_version(grp)
 
-        cached = cls._ep_cache.get(canonical_group)
-        if cached is not None:
-            return cached
+    @classmethod
+    def _get_entry_points(cls, canonical_group: str) -> dict[str, EntryPoint]:
+        """Вернуть карту ``{normalized_name: EntryPoint}`` для группы с авто-сбросом при подмене ``entry_points``."""
+        with cls._lock:
+            cls._sync_entry_points_ref_locked()
 
-        eps = entry_points(group=canonical_group)
+            cached = cls._ep_cache.get(canonical_group)
+            if cached is not None:
+                return dict(cached)
+
+            ep_fn = entry_points
+
+        eps = ep_fn(group=canonical_group)
         mapping: dict[str, EntryPoint] = {}
         for ep in eps:
             key = ep.name.strip().lower()
             if key:
                 mapping.setdefault(key, ep)
-        cls._ep_cache[canonical_group] = mapping
-        return mapping
+
+        with cls._lock:
+            if cls._ep_func_ref is ep_fn:
+                cls._ep_cache[canonical_group] = mapping
+        return dict(mapping)
 
     @classmethod
     def validate_contract(cls, obj: Any, protocol: type[Any], *, group: str, name: str) -> None:
@@ -254,19 +271,21 @@ class PluginLoader:
         """Программно зарегистрировать плагин в указанной группе (имеет приоритет над ``entry_points``)."""
         canonical_group = cls.normalize_group(group)
         norm_name = cls.normalize_name(name, group=canonical_group)
-        cls._group_registered(canonical_group)[norm_name] = plugin
-        cls._group_cache(canonical_group).pop(norm_name, None)
-        cls._bump_version(canonical_group)
+        with cls._lock:
+            cls._group_registered(canonical_group)[norm_name] = plugin
+            cls._group_cache(canonical_group).pop(norm_name, None)
+            cls._bump_version(canonical_group)
 
     @classmethod
     def unregister(cls, group: str, name: str) -> bool:
         """Удалить программно зарегистрированный плагин и сбросить его запись в кэше."""
         canonical_group = cls.normalize_group(group)
         norm_name = cls.normalize_name(name, group=canonical_group)
-        cls._group_cache(canonical_group).pop(norm_name, None)
-        removed = cls._group_registered(canonical_group).pop(norm_name, None) is not None
-        cls._bump_version(canonical_group)
-        return removed
+        with cls._lock:
+            cls._group_cache(canonical_group).pop(norm_name, None)
+            removed = cls._group_registered(canonical_group).pop(norm_name, None) is not None
+            cls._bump_version(canonical_group)
+            return removed
 
     @classmethod
     def load(
@@ -295,19 +314,18 @@ class PluginLoader:
         canonical_group = cls.normalize_group(group)
         norm_name = cls.normalize_name(name, group=canonical_group)
 
-        registered = cls._group_registered(canonical_group)
-        if norm_name in registered:
-            obj = registered[norm_name]
-            if protocol is not None:
-                _validate_protocol(obj, protocol, group=canonical_group, name=norm_name)
-            return obj
+        with cls._lock:
+            cls._sync_entry_points_ref_locked()
+            ep_ref = cls._ep_func_ref
+            registered = cls._group_registered(canonical_group)
+            cached_obj = registered.get(norm_name, _MISSING)
+            if cached_obj is _MISSING:
+                cached_obj = cls._group_cache(canonical_group).get(norm_name, _MISSING)
 
-        cache = cls._group_cache(canonical_group)
-        if norm_name in cache:
-            obj = cache[norm_name]
+        if cached_obj is not _MISSING:
             if protocol is not None:
-                _validate_protocol(obj, protocol, group=canonical_group, name=norm_name)
-            return obj
+                _validate_protocol(cached_obj, protocol, group=canonical_group, name=norm_name)
+            return cached_obj
 
         eps = cls._get_entry_points(canonical_group)
         builtins_map = _BUILTIN_FALLBACKS.get(canonical_group, {})
@@ -361,7 +379,16 @@ class PluginLoader:
         if protocol is not None:
             _validate_protocol(loaded, protocol, group=canonical_group, name=norm_name)
 
-        cache[norm_name] = loaded
+        with cls._lock:
+            cls._sync_entry_points_ref_locked()
+            registered = cls._group_registered(canonical_group)
+            reg_obj = registered.get(norm_name, _MISSING)
+            if reg_obj is _MISSING and cls._ep_func_ref is ep_ref:
+                cls._group_cache(canonical_group)[norm_name] = loaded
+        if reg_obj is not _MISSING:
+            if protocol is not None:
+                _validate_protocol(reg_obj, protocol, group=canonical_group, name=norm_name)
+            return reg_obj
         logger.debug("Loaded plugin: %s[%s] -> %s", canonical_group, norm_name, loaded)
         return loaded
 
@@ -404,8 +431,10 @@ class PluginLoader:
     def list_available(cls, group: str) -> list[str]:
         """Вернуть отсортированный список имён всех доступных плагинов в указанной группе."""
         canonical_group = cls.normalize_group(group)
-        names: set[str] = set(cls._group_registered(canonical_group).keys())
-        names.update(cls._get_entry_points(canonical_group).keys())
+        eps = cls._get_entry_points(canonical_group)
+        with cls._lock:
+            names: set[str] = set(cls._group_registered(canonical_group).keys())
+        names.update(eps.keys())
         names.update(_BUILTIN_FALLBACKS.get(canonical_group, {}).keys())
         return sorted(names)
 
@@ -415,6 +444,9 @@ class PluginLoader:
         groups = [cls.normalize_group(group)] if group is not None else list(_CANONICAL_GROUPS)
         discovered: list[PluginInfo] = []
         for canonical_group in groups:
+            eps = cls._get_entry_points(canonical_group)
+            with cls._lock:
+                registered_snapshot = dict(cls._group_registered(canonical_group))
             seen: dict[str, PluginInfo] = {}
             for name, (mod_path, attr_name) in _BUILTIN_FALLBACKS.get(canonical_group, {}).items():
                 seen[name] = PluginInfo(
@@ -423,14 +455,14 @@ class PluginLoader:
                     source="builtin",
                     target=f"{mod_path}:{attr_name}",
                 )
-            for name, ep in cls._get_entry_points(canonical_group).items():
+            for name, ep in eps.items():
                 seen[name] = PluginInfo(
                     group=canonical_group,
                     name=name,
                     source="entry_point",
                     target=ep.value,
                 )
-            for name, obj in cls._group_registered(canonical_group).items():
+            for name, obj in registered_snapshot.items():
                 seen[name] = PluginInfo(
                     group=canonical_group,
                     name=name,
@@ -449,23 +481,24 @@ class PluginLoader:
         include_registered: bool = False,
     ) -> None:
         """Очистить кэш загруженных плагинов и ``entry_points`` (для тестирования)."""
-        if group is None:
-            for bucket in cls._cache.values():
-                bucket.clear()
-            cls._ep_cache.clear()
-            if include_registered:
-                for bucket in cls._registered.values():
+        with cls._lock:
+            if group is None:
+                for bucket in cls._cache.values():
                     bucket.clear()
-            for grp in set(cls._group_versions) | set(cls._cache) | set(cls._registered):
-                cls._bump_version(grp)
-            return
+                cls._ep_cache.clear()
+                if include_registered:
+                    for bucket in cls._registered.values():
+                        bucket.clear()
+                for grp in set(cls._group_versions) | set(cls._cache) | set(cls._registered):
+                    cls._bump_version(grp)
+                return
 
-        canonical_group = cls.normalize_group(group)
-        cls._group_cache(canonical_group).clear()
-        cls._ep_cache.pop(canonical_group, None)
-        if include_registered:
-            cls._group_registered(canonical_group).clear()
-        cls._bump_version(canonical_group)
+            canonical_group = cls.normalize_group(group)
+            cls._group_cache(canonical_group).clear()
+            cls._ep_cache.pop(canonical_group, None)
+            if include_registered:
+                cls._group_registered(canonical_group).clear()
+            cls._bump_version(canonical_group)
 
 
 class TransportLoader:

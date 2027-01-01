@@ -660,3 +660,48 @@ def test_secret_backends_error_paths_and_recursive_resolution(tmp_path: Path) ->
     assert resolved["b"] == ["val", "plain"]
     assert resolved["c"] == ("val", 42)
     assert NetconfFrameCodec.encode_frame(b"", version="1.1") == NETCONF_END_CHUNKS_11
+
+
+def test_plugin_loader_thread_safety_and_ep_reset_clears_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PluginLoader потокобезопасен и сбрасывает _cache при подмене функции entry_points."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    class StoreA(InMemoryStateStore):
+        pass
+
+    class StoreB(InMemoryStateStore):
+        pass
+
+    monkeypatch.setattr(
+        "uniconn.plugins._loader.entry_points",
+        lambda *, group: (
+            [_FakeEntryPoint("kv", "pkg:StoreA", StoreA)] if group == "uniconn.storage" else []
+        ),
+    )
+    assert PluginLoader.load("storage", "kv", protocol=StateStore) is StoreA
+
+    # Повторная подмена entry_points должна сбросить и _ep_cache, и _cache (сохраняя ссылку TransportLoader._cache)
+    old_transport_cache_ref = TransportLoader._cache
+    monkeypatch.setattr(
+        "uniconn.plugins._loader.entry_points",
+        lambda *, group: (
+            [_FakeEntryPoint("kv", "pkg:StoreB", StoreB)] if group == "uniconn.storage" else []
+        ),
+    )
+    assert TransportLoader._cache is old_transport_cache_ref
+    assert PluginLoader.load("storage", "kv", protocol=StateStore) is StoreB
+
+    def _worker(idx: int) -> None:
+        name = f"dyn_{idx}"
+        PluginLoader.register("storage", name, StoreA)
+        assert PluginLoader.load("storage", name, protocol=StateStore) is StoreA
+        _ = PluginLoader.list_available("storage")
+        _ = PluginLoader.discover("storage")
+        _ = PluginLoader.cache_version("storage")
+        assert PluginLoader.unregister("storage", name) is True
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_worker, range(40)))
+

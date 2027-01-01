@@ -87,9 +87,11 @@ class CassetteTransportProxy(_CassetteFsMixin, _CassetteAdvancedMixin, BaseTrans
 
     async def disconnect(self) -> None:
         """Закрыть подключение."""
-        if self._wrapped is not None and self._wrapped.is_connected:
-            await self._wrapped.disconnect()
-        self._connected = False
+        try:
+            if self._wrapped is not None and self._wrapped.is_connected:
+                await self._wrapped.disconnect()
+        finally:
+            self._connected = False
 
     async def _ensure_real_connected(self) -> BaseTransport:
         if self._wrapped is None:
@@ -369,13 +371,14 @@ class CassetteTransportProxy(_CassetteFsMixin, _CassetteAdvancedMixin, BaseTrans
                 )
 
         real = await self._ensure_real_connected()
+        sensitive = bool(kwargs.get("sensitive", False))
         recorded_lines: list[str] = []
-        sanitized_cmd = self._sanitize_text(command, normalize=True)
+        sanitized_cmd = "***REDACTED***" if sensitive else self._sanitize_text(command, normalize=True)
         sanitized_cwd = self._sanitize_text(str(cwd), normalize=True) if cwd else None
 
         try:
             async for line in real.stream(command, timeout=timeout, **kwargs):
-                recorded_lines.append(self._sanitize_text(line))
+                recorded_lines.append("***REDACTED***" if sensitive else self._sanitize_text(line))
                 yield line
         except Exception as exc:
             self._cassette.interactions.append(
@@ -400,6 +403,13 @@ class CassetteTransportProxy(_CassetteFsMixin, _CassetteAdvancedMixin, BaseTrans
             self._dirty = True
 
 
+def _parse_bool_option(value: Any, *, default: bool = True) -> bool:
+    """Преобразовать строковое/булево значение опции URI в ``bool``."""
+    if value is None:
+        return default
+    return str(value).strip().lower() not in ("false", "0", "no")
+
+
 class ReplayTransport(CassetteTransportProxy):
     """Автономный транспорт воспроизведения кассет для схемы ``replay://``."""
 
@@ -407,8 +417,8 @@ class ReplayTransport(CassetteTransportProxy):
         """Инициализировать ReplayTransport из ``ConnectionConfig``."""
         cassette_opt = config.options.get("cassette") or config.options.get("path")
         mode_opt = str(config.options.get("mode", "none"))
-        normalize_opt = str(config.options.get("normalize_temp", "true")).lower() != "false"
-        repeats_opt = str(config.options.get("allow_playback_repeats", "true")).lower() != "false"
+        normalize_opt = _parse_bool_option(config.options.get("normalize_temp"), default=True)
+        repeats_opt = _parse_bool_option(config.options.get("allow_playback_repeats"), default=True)
 
         if cassette_opt:
             cassette_path = Path(str(cassette_opt))

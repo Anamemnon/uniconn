@@ -57,6 +57,7 @@ class BackgroundCleanupManager:
         self._previous_handlers: dict[int, signal.Handlers | Callable | int | None] = {}
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
         self._signal_chain_tasks: set[asyncio.Task[Any]] = set()
+        self._in_signal_handler = 0
 
     @property
     def stale_ttl_seconds(self) -> float | None:
@@ -168,7 +169,11 @@ class BackgroundCleanupManager:
         except RuntimeError:
             running_loop = None
 
-        self.cleanup_local(force=force)
+        self._in_signal_handler += 1
+        try:
+            self.cleanup_local(force=force)
+        finally:
+            self._in_signal_handler -= 1
 
         if not force and running_loop is not None and not running_loop.is_closed():
             with contextlib.suppress(RuntimeError):
@@ -219,15 +224,17 @@ class BackgroundCleanupManager:
 
         if running_loop is None:
             if any(self._session_has_closed_loop(s) for s in self._sessions.values()):
-                self._logger.warning(
-                    "Пропуск atexit-очистки фоновых сессий с уже закрытым event loop; "
-                    "используйте cleanup() до закрытия цикла или серверный cleanup-скрипт."
-                )
+                if self._in_signal_handler == 0:
+                    self._logger.warning(
+                        "Пропуск atexit-очистки фоновых сессий с уже закрытым event loop; "
+                        "используйте cleanup() до закрытия цикла или серверный cleanup-скрипт."
+                    )
                 return
             try:
                 asyncio.run(self.cleanup_all(graceful=not force))
             except Exception as exc:
-                self._logger.warning(f"Ошибка cleanup при завершении процесса: {exc}")
+                if self._in_signal_handler == 0:
+                    self._logger.warning(f"Ошибка cleanup при завершении процесса: {exc}")
             return
 
         def _schedule_cleanup() -> None:
@@ -256,9 +263,10 @@ class BackgroundCleanupManager:
             try:
                 await session.kill(graceful=graceful)
             except Exception as exc:
-                self._logger.warning(
-                    f"Ошибка остановки сессии {session.session_id}: {exc}"
-                )
+                if self._in_signal_handler == 0:
+                    self._logger.warning(
+                        f"Ошибка остановки сессии {session.session_id}: {exc}"
+                    )
 
     def generate_cleanup_script(self, session_ids: Iterable[str] | None = None) -> str:
         """Сгенерировать POSIX-скрипт очистки пула на сервере (tmux, screen, nohup).
@@ -280,18 +288,23 @@ class BackgroundCleanupManager:
 POOL_ID={q_pool_id}
 ART_DIR={q_art_dir}
 if command -v tmux >/dev/null 2>&1; then
-    for s in $(tmux list-sessions -F '#{{session_name}}' 2>/dev/null | grep "^uniconn_${{POOL_ID}}_"); do
-        tmux kill-session -t "=$s" 2>/dev/null
+    tmux list-sessions -F '#{{session_name}}' 2>/dev/null | while IFS= read -r s; do
+        case "$s" in
+            "uniconn_${{POOL_ID}}_"*) tmux kill-session -t "=$s" 2>/dev/null ;;
+        esac
     done
 fi
 if command -v screen >/dev/null 2>&1; then
-    for s in $(screen -ls 2>/dev/null | grep "uniconn_${{POOL_ID}}_" | awk '{{print $1}}'); do
+    screen -ls 2>/dev/null | grep -F -- ".uniconn_${{POOL_ID}}_" | awk '{{print $1}}' | while IFS= read -r s; do
         screen -S "$s" -X kill 2>/dev/null
     done
 fi
 for pf in "$ART_DIR"/uniconn_uniconn_${{POOL_ID}}_*.pid "$ART_DIR"/uniconn_${{POOL_ID}}_*.pid; do
     if [ -s "$pf" ] && [ ! -L "$pf" ]; then
-        pid=$(cat "$pf")
+        pid=$(tr -d ' \\t\\r\\n' < "$pf" 2>/dev/null)
+        case "$pid" in
+            ''|*[!0-9]*|0*) continue ;;
+        esac
         pkill -KILL -P "$pid" 2>/dev/null || true
         kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     fi
@@ -304,9 +317,11 @@ done
             script += f"command -v tmux >/dev/null 2>&1 && tmux kill-session -t {q_tmux_target} 2>/dev/null\n"
             script += f"command -v screen >/dev/null 2>&1 && screen -S {q_name} -X kill 2>/dev/null\n"
             script += (
-                f"if [ -s {q_pid_file} ] && [ ! -L {q_pid_file} ]; then pid=$(cat {q_pid_file}); "
+                f"if [ -s {q_pid_file} ] && [ ! -L {q_pid_file} ]; then "
+                f"pid=$(tr -d ' \\t\\r\\n' < {q_pid_file} 2>/dev/null); "
+                'case "$pid" in \'\'|*[!0-9]*|0*) ;; *) '
                 'pkill -KILL -P "$pid" 2>/dev/null || true; '
-                'kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; fi\n'
+                'kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true ;; esac; fi\n'
             )
             script += (
                 "rm -f "
@@ -407,9 +422,11 @@ if [ "$ART_DIR" != "/tmp" ]; then rmdir "$ART_DIR" 2>/dev/null || true; fi
                 continue
             path_part, _, raw_json = line.partition("\t")
             try:
-                data = json.loads(raw_json) if raw_json.strip() else {}
-            except Exception:
-                data = {}
+                parsed = json.loads(raw_json) if raw_json.strip() else {}
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                self._logger.debug("Некорректный JSON в sentinel-файле %s: %s", path_part, exc)
+                parsed = {}
+            data = parsed if isinstance(parsed, dict) else {}
 
             pool_id = data.get("pool_id")
             if not isinstance(pool_id, str) or not pool_id:

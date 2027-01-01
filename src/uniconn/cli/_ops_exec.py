@@ -26,6 +26,26 @@ def _default_host_uris(uris: tuple[str, ...], inventory: str | None) -> list[str
     return host_uris
 
 
+def _is_json_format(output_format: str) -> bool:
+    return output_format.strip().lower() == "json"
+
+
+def _validate_choice(
+    value: str | None,
+    *,
+    default: str,
+    allowed: tuple[str, ...],
+    option_desc: str,
+) -> str:
+    if value is None:
+        return default
+    norm = value.strip().lower()
+    if norm not in allowed:
+        expected = " or ".join(repr(item) for item in allowed)
+        raise ValueError(f"Invalid {option_desc} {value!r}; expected {expected}")
+    return norm
+
+
 async def _exec_ping(
     cli_pkg: Any,
     console: Any,
@@ -44,7 +64,7 @@ async def _exec_ping(
         ping_map = await pool.ping(timeout=timeout)
         dead_count = sum(1 for r in ping_map.values() if not r.alive)
 
-        if output_format == "json":
+        if _is_json_format(output_format):
             print_json(console, {k: v.to_dict() for k, v in ping_map.items()})
             if dead_count > 0:
                 sys.exit(1)
@@ -89,24 +109,42 @@ async def _exec_bmc(
     try:
         async with cli_pkg.Connection.from_uri(uri, logger=logger) as conn:
             result = await conn.run(operation, timeout=timeout)
-            if output_format == "json":
+            if _is_json_format(output_format):
                 print_json(console, result.to_dict())
+                if not result.ok:
+                    sys.exit(result.exit_code or 1)
                 return
-            console.print(
-                Panel(
-                    f"[green]OK[/green] Operation completed\n[dim]Time:[/dim] {result.duration:.2f}s",
-                    title="BMC Result",
-                    border_style="green",
+            if result.ok:
+                console.print(
+                    Panel(
+                        f"[green]OK[/green] Operation completed\n[dim]Time:[/dim] {result.duration:.2f}s",
+                        title="BMC Result",
+                        border_style="green",
+                    )
                 )
-            )
+            else:
+                console.print(
+                    Panel(
+                        f"[red]FAILED[/red] Operation failed (exit code: {result.exit_code})\n"
+                        f"[dim]Time:[/dim] {result.duration:.2f}s",
+                        title="BMC Result",
+                        border_style="red",
+                    )
+                )
             if result.stdout:
-                console.print(result.stdout)
+                console.print(result.stdout, markup=False)
+            if not result.ok:
+                if result.stderr:
+                    console.print(result.stderr, style="red", markup=False)
+                sys.exit(result.exit_code or 1)
+    except SystemExit:
+        raise
     except Exception as e:
         renderer.print_error_and_exit(e, title="Exception")
 
 
 def _render_facts_diff(console: Any, report: Any, output_format: str) -> None:
-    if output_format == "json":
+    if _is_json_format(output_format):
         print_json(console, report.to_dict())
         return
     if not report.has_drift:
@@ -140,7 +178,7 @@ def _render_facts_diff(console: Any, report: Any, output_format: str) -> None:
 
 
 def _render_facts_table(console: Any, facts_map: dict[str, Any], output_format: str) -> None:
-    if output_format == "json":
+    if _is_json_format(output_format):
         print_json(console, {k: v.to_dict() for k, v in facts_map.items()})
         return
     table = Table(
@@ -226,10 +264,11 @@ async def _exec_tail(
         collected: list[dict[str, str]] = []
         count = 0
 
+        is_json = _is_json_format(output_format)
         async for host_key, line in pool.stream(stream_cmd):
             clean = line.rstrip("\r\n")
             count += 1
-            if output_format == "json":
+            if is_json:
                 collected.append({"host": host_key, "line": clean})
             else:
                 color = host_colors.setdefault(host_key, palette[len(host_colors) % len(palette)])
@@ -237,7 +276,7 @@ async def _exec_tail(
             if max_lines > 0 and count >= max_lines:
                 break
 
-        if output_format == "json":
+        if is_json:
             print_json(console, {"command": stream_cmd, "count": len(collected), "lines": collected})
     except Exception as e:
         renderer.print_error_and_exit(e, title="Tail Stream Error")
@@ -249,7 +288,7 @@ def _render_ensure_results(
     results_map: dict[str, Any],
     output_format: str,
 ) -> None:
-    if output_format == "json":
+    if _is_json_format(output_format):
         print_json(console, {k: v.to_dict() for k, v in results_map.items()})
         return
 
@@ -311,9 +350,10 @@ async def _exec_wait_for(
             batch_size=batch_size,
             max_fail_ratio=max_fail_ratio,
         )
+        is_json = _is_json_format(output_format)
         if kind_lower == "connection":
             ping_map = await pool.wait_for_connection(timeout=timeout, interval=interval, delay=delay)
-            if output_format == "json":
+            if is_json:
                 print_json(console, {k: v.to_dict() for k, v in ping_map.items()})
                 return
             table = Table(
@@ -335,9 +375,24 @@ async def _exec_wait_for(
             return
 
         if kind_lower == "port":
-            port_num = int(target_arg)
-            port_state: Any = state if state in ("open", "closed") else "open"
-            check_from_val: Any = check_from if check_from in ("remote", "local") else "remote"
+            port_text = target_arg.strip()
+            if not (port_text.isascii() and port_text.isdigit()):
+                raise ValueError(f"Invalid TCP port: {target_arg!r}; expected integer 1..65535")
+            port_num = int(port_text)
+            if not (1 <= port_num <= 65535):
+                raise ValueError(f"Invalid TCP port: {port_num}; expected 1..65535")
+            port_state: Any = _validate_choice(
+                state,
+                default="open",
+                allowed=("open", "closed"),
+                option_desc="--state for wait-for port",
+            )
+            check_from_val: Any = _validate_choice(
+                check_from,
+                default="remote",
+                allowed=("remote", "local"),
+                option_desc="--check-from",
+            )
             elapsed_map = await pool.wait_for_port(
                 port_num,
                 host=host,
@@ -347,7 +402,7 @@ async def _exec_wait_for(
                 interval=interval,
                 delay=delay,
             )
-            if output_format == "json":
+            if is_json:
                 print_json(
                     console,
                     {"kind": "port", "port": port_num, "state": port_state, "elapsed": elapsed_map},
@@ -368,7 +423,12 @@ async def _exec_wait_for(
             console.print(table)
             return
 
-        path_state: Any = state if state in ("present", "absent") else "present"
+        path_state: Any = _validate_choice(
+            state,
+            default="present",
+            allowed=("present", "absent"),
+            option_desc="--state for wait-for path",
+        )
         elapsed_map = await pool.wait_for_path(
             target_arg,
             state=path_state,
@@ -378,7 +438,7 @@ async def _exec_wait_for(
             delay=delay,
             sudo=sudo,
         )
-        if output_format == "json":
+        if is_json:
             print_json(
                 console,
                 {"kind": "path", "path": target_arg, "state": path_state, "elapsed": elapsed_map},
@@ -405,7 +465,7 @@ def _render_serial_ports(console: Any, output_format: str) -> None:
     from ..transports._serial import list_serial_ports
 
     ports = list_serial_ports()
-    if output_format.lower() == "json":
+    if _is_json_format(output_format):
         print_json(console, [dataclasses.asdict(p) for p in ports])
         return
 

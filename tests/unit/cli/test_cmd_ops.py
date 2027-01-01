@@ -284,3 +284,77 @@ def test_cli_checksum_and_ensure_sysctl(tmp_path: Path) -> None:
     assert res_sysctl.exit_code == 0
     assert "net.core.somaxconn" in res_sysctl.output
     assert "changed" in res_sysctl.output
+
+
+def test_cli_wait_for_ensure_unit_and_bmc_error_validation(tmp_path: Path) -> None:
+    """Проверки валидации wait-for (--state/--check-from/порт), конфликта --content/--file и ошибок bmc."""
+    app = create_cli_app()
+    runner = CliRunner()
+
+    # Некорректный --state и --check-from, и порт вне 1..65535 должны завершаться с кодом 1
+    res_bad_port = runner.invoke(app, ["wait-for", "port", "99999", "local://"])
+    assert res_bad_port.exit_code == 1
+    assert "1..65535" in res_bad_port.output
+
+    res_underscore_port = runner.invoke(app, ["wait-for", "port", "80_0", "local://"])
+    assert res_underscore_port.exit_code == 1
+    assert "1..65535" in res_underscore_port.output
+
+    res_bad_state = runner.invoke(app, ["wait-for", "port", "80", "local://", "--state", "close"])
+    assert res_bad_state.exit_code == 1
+    assert "Invalid --state" in res_bad_state.output
+
+    res_bad_from = runner.invoke(app, ["wait-for", "port", "80", "local://", "--check-from", "proxy"])
+    assert res_bad_from.exit_code == 1
+    assert "Invalid --check-from" in res_bad_from.output
+
+    res_bad_path_state = runner.invoke(app, ["wait-for", "path", "/tmp/x", "local://", "--state", "open"])
+    assert res_bad_path_state.exit_code == 1
+    assert "Invalid --state" in res_bad_path_state.output
+
+    # Конфликт --content и --file в ensure-unit
+    unit_file = tmp_path / "demo.service"
+    unit_file.write_text("[Unit]\nDescription=demo\n", encoding="utf-8")
+    res_conflict = runner.invoke(
+        app,
+        ["ensure-unit", "demo.service", "local://", "--file", str(unit_file), "--content", "inline"],
+    )
+    assert res_conflict.exit_code == 1
+    assert "not both" in res_conflict.output
+
+    # --format JSON (верхний регистр) поддерживается в ping
+    res_ping = runner.invoke(app, ["ping", "local://", "--format", "JSON"])
+    assert res_ping.exit_code == 0
+    assert json.loads(res_ping.stdout)["local://"]["alive"] is True
+
+    # bmc возвращает ненулевой код при result.ok == False
+    conn = MagicMock()
+    conn.run = AsyncMock(
+        return_value=Result(
+            exit_code=2,
+            stdout="",
+            stderr="[0xC1] BMC auth failed",
+            duration=0.05,
+            command="power status",
+            timestamp=datetime.now(),
+            host="bmc",
+        )
+    )
+    conn_cm = MagicMock()
+    conn_cm.__aenter__ = AsyncMock(return_value=conn)
+    conn_cm.__aexit__ = AsyncMock(return_value=False)
+    conn_cls = MagicMock()
+    conn_cls.from_uri.return_value = conn_cm
+
+    with patch("uniconn.cli.Connection", conn_cls):
+        res_bmc_fail = runner.invoke(app, ["bmc", "ipmi://admin:pass@bmc", "power status"])
+        assert res_bmc_fail.exit_code == 2
+        assert "FAILED" in res_bmc_fail.output
+        assert "[0xC1] BMC auth failed" in res_bmc_fail.output
+
+        res_bmc_fail_json = runner.invoke(
+            app, ["bmc", "ipmi://admin:pass@bmc", "power status", "--format", "JSON"]
+        )
+        assert res_bmc_fail_json.exit_code == 2
+        assert json.loads(res_bmc_fail_json.stdout)["exit_code"] == 2
+

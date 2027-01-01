@@ -304,3 +304,51 @@ async def test_cleanup_manager_quotes_pool_id_and_rejects_traversal_in_stale_sen
     assert fake_conn.run.await_count == 1
 
 
+@pytest.mark.asyncio
+async def test_cleanup_script_validates_pid_and_uses_literal_matching_and_handles_non_dict_sentinel() -> None:
+    """Cleanup-скрипт не использует regex по pool_id, проверяет числовой PID и безопасно разбирает не-dict JSON."""
+    import time
+
+    from uniconn.config.models import ConnectionConfig
+
+    mgr = BackgroundCleanupManager(pool_id="prod.1")
+    script = mgr.generate_cleanup_script(session_ids=["uniconn_prod.1_0", "custom.job"])
+    assert 'grep -F -- ".uniconn_${POOL_ID}_"' in script
+    assert 'grep "^uniconn_${POOL_ID}_"' not in script
+    assert "case \"$pid\" in\n            ''|*[!0-9]*|0*) continue ;;" in script
+    assert "custom.job" in script
+    assert "''|*[!0-9]*|0*) ;; *)" in script
+
+    # _on_signal без активного event loop не вызывает logger.warning
+    fake_logger = MagicMock()
+    sig_mgr = BackgroundCleanupManager(pool_id="sig_noloop", logger=fake_logger)
+    closed_session = make_session("s1")
+    import asyncio
+
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    closed_session._connection = MagicMock()
+    closed_session._connection.transport = MagicMock()
+    closed_session._connection.transport._loop = closed_loop
+    sig_mgr._sessions = {"s1": closed_session}
+    sig_mgr._on_signal(signal.SIGINT, None)
+    fake_logger.warning.assert_not_called()
+
+    # Не-dict JSON (список) и битый JSON в .active файле не роняют cleanup_stale
+    old_ts = time.time() - 7200
+    fake_conn = MagicMock()
+    fake_conn.transport_name = "local"
+    fake_conn.config = ConnectionConfig(transport="local", host="localhost")
+    fake_conn.run = AsyncMock(
+        return_value=make_result(
+            f"/tmp/uniconn_list.active\t[1, 2, 3]\n"
+            f"/tmp/uniconn_bad.active\t{{broken\n"
+            f'/tmp/uniconn_ok.active\t{{"pool_id": "ok", "created_at": {old_ts}}}\n',
+            command="scan",
+        )
+    )
+    cleaned = await mgr.cleanup_stale(fake_conn, max_age_seconds=60.0)
+    assert cleaned == ["ok"]
+
+
+

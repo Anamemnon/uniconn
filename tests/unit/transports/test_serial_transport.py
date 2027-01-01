@@ -1380,3 +1380,40 @@ class TestSerialThreadedAndZmodem:
             writer.close()
             await writer.wait_closed()
 
+    @pytest.mark.asyncio
+    async def test_threaded_serial_rx_error_skips_feed_eof_and_wait_closed_uses_shared_deadline(self) -> None:
+        """При ошибке RX-потока вызывается set_exception без последующего feed_eof, а wait_closed соблюдает дедлайн."""
+        dev = _FakeSerialDevice(port="COM14")
+        dev.read = MagicMock(side_effect=OSError("rx hardware error"))  # type: ignore[method-assign]
+        mock_reader = MagicMock()
+        writer = ThreadedSerialWriter(dev, mock_reader, asyncio.get_running_loop())
+        try:
+            await asyncio.sleep(0.05)
+            await asyncio.sleep(0)
+            mock_reader.set_exception.assert_called_once()
+            mock_reader.feed_eof.assert_not_called()
+        finally:
+            await writer.wait_closed(timeout=0.5)
+            assert writer._closed is True
+
+        # wait_closed() не удваивает timeout при двух медленных потоках
+        dev2 = _FakeSerialDevice(port="COM15")
+        writer2 = ThreadedSerialWriter(dev2, asyncio.StreamReader(), asyncio.get_running_loop())
+        real_tx, real_rx = writer2._tx_thread, writer2._rx_thread
+        hang_tx = MagicMock()
+        hang_tx.is_alive.return_value = True
+        hang_tx.join = MagicMock(side_effect=lambda timeout=None: time.sleep(min(timeout or 0.0, 0.15)))
+        hang_rx = MagicMock()
+        hang_rx.is_alive.return_value = True
+        rx_timeouts: list[float] = []
+        hang_rx.join = MagicMock(side_effect=lambda timeout=None: rx_timeouts.append(float(timeout or 0.0)))
+        writer2._tx_thread = hang_tx  # type: ignore[assignment]
+        writer2._rx_thread = hang_rx  # type: ignore[assignment]
+        try:
+            await writer2.wait_closed(timeout=0.2)
+            assert rx_timeouts and rx_timeouts[0] < 0.12
+        finally:
+            real_tx.join(timeout=0.5)
+            real_rx.join(timeout=0.5)
+
+
