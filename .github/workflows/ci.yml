@@ -12,6 +12,7 @@ concurrency:
 
 jobs:
   qa:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +41,9 @@ jobs:
       - name: Lint and Typecheck
         run: uv run poe check
       - name: Run Unit Tests
-        run: uv run pytest -m "not integration and not slow" -q --tb=short
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: uv run pytest -m "not integration and not slow" -o faulthandler_timeout=45 -q --tb=short
       - name: Core Overhead SLA Check
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
         run: uv run python -m benchmarks.overhead_bench -n 100 -w 10 --check-thresholds
