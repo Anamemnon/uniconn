@@ -1073,3 +1073,32 @@ async def test_ssh_timeout_wrapped_in_domain_timeout_error() -> None:
         await ssh_t.run("hostname", timeout=0.1)
 
 
+def test_openssh_config_parser_bool_port_tab_separator_and_port_range(tmp_path: Path) -> None:
+    """OpenSSHConfigParser отклоняет bool/нечисловой порт, парсит табуляцию с '=' и отбрасывает порт вне 1..65535."""
+    from uniconn.exceptions import ConfigurationError
+    from uniconn.transports.ssh.config_parser import OpenSSHConfigParser
+
+    with pytest.raises(ConfigurationError, match="Invalid port"):
+        OpenSSHConfigParser.expand_proxy_command("nc %h %p", "host", True, "ops")  # type: ignore[arg-type]
+
+    with pytest.raises(ConfigurationError, match="Invalid port"):
+        OpenSSHConfigParser.expand_proxy_command("nc %h %p", "host", 22.9, "ops")  # type: ignore[arg-type]
+
+    with pytest.raises(ConfigurationError, match="Invalid port"):
+        OpenSSHConfigParser.expand_proxy_command("nc %h %p", "host", "abc", "ops")  # type: ignore[arg-type]
+
+    cfg_file = tmp_path / "ssh_config"
+    cfg_file.write_text(
+        "Host\tapp-1\n"
+        "\tHostName\t10.0.0.5\n"
+        "\tPort\t22_0\n"
+        "\tProxyCommand\tssh -o StrictHostKeyChecking=no jump\n",
+        encoding="utf-8",
+    )
+    parsed = OpenSSHConfigParser.parse_file(cfg_file, "app-1")
+    assert parsed["hostname"] == "10.0.0.5"
+    assert "port" not in parsed
+    assert parsed["proxycommand"] == "ssh -o StrictHostKeyChecking=no jump"
+
+
+

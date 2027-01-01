@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -52,28 +53,45 @@ def extract_task_uri_from_response(
 
 def parse_task_summary(task_uri: str, data: dict[str, Any]) -> TaskSummaryDict:
     """Сформировать нормализованную сводку задачи Redfish Task."""
+    safe_data = data if isinstance(data, dict) else {}
+    raw_messages = safe_data.get("Messages")
     messages: list[str] = []
-    for msg in data.get("Messages") or []:
-        if isinstance(msg, dict):
-            text = msg.get("Message") or msg.get("MessageId")
-            if text:
-                messages.append(str(text))
+    if isinstance(raw_messages, list):
+        for msg in raw_messages:
+            if isinstance(msg, dict):
+                text = msg.get("Message") or msg.get("MessageId")
+                if text:
+                    messages.append(str(text))
 
-    pct_raw = data.get("PercentComplete")
+    pct_raw = safe_data.get("PercentComplete")
     pct: int | None = None
-    if isinstance(pct_raw, (int, float)):
+    if isinstance(pct_raw, (int, float)) and not isinstance(pct_raw, bool) and math.isfinite(pct_raw):
         pct = int(pct_raw)
 
-    task_status = (data.get("TaskStatus") or (data.get("Status") or {}).get("Health") or "OK")
+    status_obj = safe_data.get("Status")
+    status_health = status_obj.get("Health") if isinstance(status_obj, dict) else None
+    task_status = safe_data.get("TaskStatus") or status_health or "OK"
     return {
         "task_uri": task_uri,
-        "id": str(data.get("Id") or task_uri.rsplit("/", 1)[-1]),
-        "name": str(data.get("Name") or "Redfish Task"),
-        "task_state": str(data.get("TaskState") or "Unknown"),
+        "id": str(safe_data.get("Id") or task_uri.rsplit("/", 1)[-1]),
+        "name": str(safe_data.get("Name") or "Redfish Task"),
+        "task_state": str(safe_data.get("TaskState") or "Unknown"),
         "task_status": str(task_status),
         "percent_complete": pct,
         "messages": messages,
     }
+
+
+def _validate_task_timeout(value: float, *, raw_label: str | None = None) -> float:
+    """Проверить, что таймаут задачи Redfish является конечным неотрицательным числом."""
+    if isinstance(value, bool):
+        label = raw_label if raw_label is not None else repr(value)
+        raise BMCCapabilityError(f"Invalid timeout value in task wait: {label}")
+    timeout_val = float(value)
+    if not math.isfinite(timeout_val) or timeout_val < 0.0:
+        label = raw_label if raw_label is not None else repr(value)
+        raise BMCCapabilityError(f"Invalid timeout value in task wait: {label}")
+    return timeout_val
 
 
 class RedfishTaskMonitor:
@@ -99,7 +117,9 @@ class RedfishTaskMonitor:
     ) -> tuple[int, TaskSummaryDict]:
         """Ожидать завершения фоновой задачи Redfish до финального состояния или таймаута."""
         task_uri = resolve_task_uri(task_ref)
-        eff_timeout = timeout if timeout is not None else self._default_timeout
+        eff_timeout = _validate_task_timeout(
+            timeout if timeout is not None else self._default_timeout
+        )
         deadline = time.monotonic() + eff_timeout
 
         if isinstance(initial_data, dict) and initial_data.get("TaskState") in TERMINAL_TASK_STATES:
@@ -151,7 +171,8 @@ class RedfishTaskMonitor:
             st, col = await self._request_json(
                 "GET", "/redfish/v1/TaskService/Tasks", timeout=timeout
             )
-            members = col.get("Members") or []
+            raw_members = col.get("Members") if isinstance(col, dict) else None
+            members = raw_members if isinstance(raw_members, list) else []
             tasks: list[dict[str, Any]] = []
             for m in members:
                 if not isinstance(m, dict) or "@odata.id" not in m:
@@ -183,11 +204,12 @@ class RedfishTaskMonitor:
             wait_timeout = timeout
             if len(parts) >= 4:
                 try:
-                    wait_timeout = float(parts[3])
+                    parsed_timeout = float(parts[3])
                 except ValueError as exc:
                     raise BMCCapabilityError(
                         f"Invalid timeout value in task wait: {parts[3]!r}"
                     ) from exc
+                wait_timeout = _validate_task_timeout(parsed_timeout, raw_label=repr(parts[3]))
             st, summary = await self.wait_for_task(parts[2], timeout=wait_timeout)
             return st, {
                 "ok": 200 <= st < 300,

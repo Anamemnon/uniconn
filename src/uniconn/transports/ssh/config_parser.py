@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import fnmatch
 import re
 from collections.abc import Mapping, Sequence
@@ -15,6 +14,7 @@ from ...config.models import ConnectionConfig
 from ...exceptions import ConfigurationError, ConnectionError
 
 _UNSAFE_PROXY_TOKEN_RE = re.compile(r"[\s;|&$`<>()\"'\\\x00-\x1f\x7f]")
+_WHITESPACE_RE = re.compile(r"\s")
 
 
 class OpenSSHConfigParser:
@@ -32,7 +32,17 @@ class OpenSSHConfigParser:
             raise ConfigurationError(f"Unsafe host value for ProxyCommand expansion: {host!r}")
         if username is not None and _UNSAFE_PROXY_TOKEN_RE.search(str(username)):
             raise ConfigurationError(f"Unsafe username value for ProxyCommand expansion: {username!r}")
-        port_val = 22 if port is None else int(port)
+        if port is None:
+            port_val = 22
+        elif isinstance(port, (bool, float)):
+            raise ConfigurationError(f"Invalid port value for ProxyCommand expansion: {port!r}")
+        else:
+            try:
+                port_val = int(port)
+            except (TypeError, ValueError) as exc:
+                raise ConfigurationError(
+                    f"Invalid port value for ProxyCommand expansion: {port!r}"
+                ) from exc
         if not 1 <= port_val <= 65535:
             raise ConfigurationError(f"Invalid port value for ProxyCommand expansion: {port_val!r}")
 
@@ -130,7 +140,9 @@ class OpenSSHConfigParser:
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
-            if "=" in line and (" " not in line or line.index("=") < line.index(" ")):
+            ws_match = _WHITESPACE_RE.search(line)
+            eq_idx = line.find("=")
+            if eq_idx != -1 and (ws_match is None or eq_idx < ws_match.start()):
                 key, val = line.split("=", 1)
             else:
                 parts = line.split(None, 1)
@@ -168,8 +180,11 @@ class OpenSSHConfigParser:
             elif key_lower == "user" and "user" not in matched_directives:
                 matched_directives["user"] = val
             elif key_lower == "port" and "port" not in matched_directives:
-                with contextlib.suppress(ValueError):
-                    matched_directives["port"] = int(val)
+                val_stripped = val.strip()
+                if val_stripped.isascii() and val_stripped.isdigit():
+                    port_num = int(val_stripped)
+                    if 1 <= port_num <= 65535:
+                        matched_directives["port"] = port_num
             elif key_lower == "identityfile" and "identityfile" not in matched_directives:
                 matched_directives["identityfile"] = str(Path(val).expanduser())
             elif key_lower == "proxyjump" and "proxyjump" not in matched_directives:

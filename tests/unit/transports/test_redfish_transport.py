@@ -1716,3 +1716,42 @@ async def test_redfish_collectors_pagination_cycle_guard_and_oem_quirks() -> Non
     assert inv["memory_summary"]["total_system_memory_gib"] == 0.0
 
 
+@pytest.mark.asyncio
+async def test_redfish_tasks_reject_bool_pct_non_dict_status_and_bad_wait_timeout() -> None:
+    """parse_task_summary отклоняет bool/NaN PercentComplete и не-dict Status; task wait отклоняет NaN/Inf/-1."""
+    from uniconn.transports.bmc.redfish.tasks import RedfishTaskMonitor, parse_task_summary
+
+    summary = parse_task_summary(
+        "/redfish/v1/TaskService/Tasks/1",
+        {"Id": "1", "TaskState": "Running", "PercentComplete": True, "Status": "OK"},
+    )
+    assert summary["percent_complete"] is None
+    assert summary["task_status"] == "OK"
+
+    summary_nan = parse_task_summary(
+        "/redfish/v1/TaskService/Tasks/2",
+        {"Id": "2", "TaskState": "Running", "PercentComplete": float("nan"), "Messages": "oops"},
+    )
+    assert summary_nan["percent_complete"] is None
+    assert summary_nan["messages"] == []
+
+    summary_nondict = parse_task_summary("/redfish/v1/TaskService/Tasks/3", "bad")  # type: ignore[arg-type]
+    assert summary_nondict["id"] == "3"
+    assert summary_nondict["task_state"] == "Unknown"
+
+    async def _fake_req(method: str, path: str, timeout: float | None = None) -> tuple[int, dict[str, Any]]:
+        _ = (method, path, timeout)
+        return 200, {"Members": "malformed"}
+
+    mon = RedfishTaskMonitor(_fake_req)
+    _, listed = await mon.handle_task_command("tasks")
+    assert listed == {"count": 0, "tasks": []}
+
+    for bad_timeout in ("nan", "inf", "-5"):
+        with pytest.raises(BMCCapabilityError, match="Invalid timeout"):
+            await mon.handle_task_command(f"task wait 1 {bad_timeout}")
+    with pytest.raises(BMCCapabilityError, match="Invalid timeout"):
+        await mon.wait_for_task("1", timeout=float("nan"))
+
+
+

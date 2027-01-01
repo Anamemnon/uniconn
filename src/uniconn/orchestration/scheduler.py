@@ -155,7 +155,9 @@ def coerce_to_flow(
     """Нормализовать аргумент ``flow`` (``Flow``, ``SyncFlow``, ``Task`` или список задач) в ``Flow``."""
     from .flow import Flow, SyncFlow
 
-    eff_mode: Any = mode if mode in ("barrier", "independent") else "barrier"
+    if mode is not None and mode not in ("barrier", "independent"):
+        raise ValueError(f"Unsupported flow mode {mode!r}; expected 'barrier' or 'independent'")
+    eff_mode: Any = mode if mode is not None else "barrier"
     if isinstance(flow, SyncFlow):
         flow_obj = flow._async_flow
     elif isinstance(flow, Flow):

@@ -443,3 +443,16 @@ class TestBarrierFleetConnectionWindowing:
         await window.release(acquired_entry)
         await window.close_all()
 
+
+def test_coerce_to_flow_rejects_invalid_mode() -> None:
+    """coerce_to_flow() отклоняет неизвестный режим вместо молчаливого fallback на barrier."""
+    from uniconn.orchestration.scheduler import coerce_to_flow
+
+    @task(name="noop")
+    async def noop(conn: Connection) -> str:
+        return "ok"
+
+    with pytest.raises(ValueError, match="Unsupported flow mode"):
+        coerce_to_flow([noop], mode="invalid_mode")
+
+
