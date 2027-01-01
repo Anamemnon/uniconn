@@ -1099,4 +1099,24 @@ def test_flow_schema_enum_literal_optional_and_dataclass_instance() -> None:
     assert merged["retries"] == 1
 
 
+def test_mcp_flow_registry_clears_stale_tool_name_on_reregister() -> None:
+    """Повторная регистрация Flow с expose_as_tool=False удаляет старое имя из _flows_by_tool."""
+    from uniconn.mcp.flows import MCPFlowRegistry
+
+    @task(name="t1")
+    async def t1(conn: Connection) -> str:
+        return "ok"
+
+    reg = MCPFlowRegistry()
+    f1 = Flow(name="my_flow", tasks=[t1], expose_as_tool=True)
+    reg.register(f1, tool_name="custom_flow_tool")
+    assert "custom_flow_tool" in reg._flows_by_tool
+
+    f2 = Flow(name="my_flow", tasks=[t1], expose_as_tool=False)
+    reg.register(f2)
+    assert "custom_flow_tool" not in reg._flows_by_tool
+    assert reg.list_flows() == []
+
+
+
 

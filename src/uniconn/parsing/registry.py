@@ -64,6 +64,27 @@ def _is_dict_spec(spec: Any) -> bool:
     return False
 
 
+def _invoke_callable_parser(
+    parser_fn: Callable[[str], Any],
+    clean_text: str,
+    *,
+    label: str,
+    command: str | None,
+    stdout: str,
+) -> Any:
+    """Вызвать пользовательский callable-парсер с унифицированной обёрткой исключений."""
+    try:
+        return parser_fn(clean_text)
+    except (OptionalDependencyError, ParsingError):
+        raise
+    except Exception as exc:
+        raise ParsingError(
+            f"{label} failed: {exc}",
+            command=command,
+            stdout=stdout,
+        ) from exc
+
+
 class ParsingRegistry:
     """Центральный реестр движков парсинга, пользовательских парсеров и автодетектора."""
 
@@ -140,16 +161,13 @@ class ParsingRegistry:
 
         # 2. Пользовательская функция-парсер Callable[[str], Any]
         if callable(spec):
-            try:
-                return spec(clean_text)
-            except (OptionalDependencyError, ParsingError):
-                raise
-            except Exception as exc:
-                raise ParsingError(
-                    f"Custom parser callable failed: {exc}",
-                    command=command,
-                    stdout=text,
-                ) from exc
+            return _invoke_callable_parser(
+                spec,
+                clean_text,
+                label="Custom parser callable",
+                command=command,
+                stdout=text,
+            )
 
         # 3. Автоопределение при spec in (True, "auto", None)
         resolved_spec: str | None
@@ -179,8 +197,19 @@ class ParsingRegistry:
         if resolved_spec in self._custom_parsers:
             custom_target = self._custom_parsers[resolved_spec]
             if callable(custom_target):
-                return custom_target(clean_text)
-            resolved_spec = custom_target
+                return _invoke_callable_parser(
+                    custom_target,
+                    clean_text,
+                    label=f"Custom parser {resolved_spec!r}",
+                    command=command,
+                    stdout=text,
+                )
+            resolved_spec = custom_target.strip()
+            if not resolved_spec:
+                raise ParserNotFoundError(
+                    "Parser specification cannot be empty.",
+                    command=command,
+                )
 
         # 5. Явный префикс движка вида "engine:sub_spec" (исключая пути Windows C:\ и многострочные шаблоны)
         if (

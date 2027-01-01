@@ -63,7 +63,9 @@ class SyncConnection(SyncProxyMixin):
         self._async_target = async_conn
         cfg_timeout = getattr(getattr(async_conn, "config", None), "timeout", None)
         default_timeout = (
-            float(cfg_timeout) if isinstance(cfg_timeout, (int, float)) else None
+            float(cfg_timeout)
+            if isinstance(cfg_timeout, (int, float)) and not isinstance(cfg_timeout, bool)
+            else None
         )
         self._portal = EventLoopPortal(
             owner_name="SyncConnection",

@@ -800,3 +800,30 @@ def test_iter_async_propagates_base_exception() -> None:
         next(it)
 
 
+def test_sync_connection_bool_timeout_and_pool_apply_closes_portal() -> None:
+    """SyncConnection игнорирует bool-таймаут, а SyncConnectionPool.apply() закрывает временный портал."""
+    from unittest.mock import MagicMock
+
+    from uniconn.sync.connection import SyncConnection
+    from uniconn.sync.pool import SyncConnectionPool
+
+    fake_conn = MagicMock()
+    fake_conn.config = MagicMock()
+    fake_conn.config.timeout = True
+    sc = SyncConnection(fake_conn)
+    assert sc._portal._default_timeout is None
+
+    captured: list[SyncConnection] = []
+    from uniconn.pool.connection_pool import ConnectionPool
+
+    real_pool = SyncConnectionPool(ConnectionPool(["local://"]))
+    try:
+        out = real_pool.apply(lambda c: (captured.append(c), c.run("echo ok").text)[1])
+        assert out == ["ok"]
+        assert len(captured) == 1
+        assert captured[0]._closed is True
+    finally:
+        real_pool.close()
+
+
+

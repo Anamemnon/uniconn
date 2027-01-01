@@ -190,3 +190,20 @@ def test_result_to_dict_and_sensitive_masking() -> None:
     assert sec_d["stdout"] == "***REDACTED***"
     assert sec_d["stderr"] == "***REDACTED***"
     assert sec_d["command"] == "***REDACTED***"
+
+
+def test_diagnostic_summary_from_dict_does_not_iterate_string_fields() -> None:
+    """DiagnosticSummary.from_dict() не дробит строковые relevant_logs/dmesg_tail/suggested_actions по символам."""
+    from uniconn.result import DiagnosticSummary
+
+    summary = DiagnosticSummary.from_dict(
+        {
+            "category": "GENERIC_FAILURE",
+            "relevant_logs": "single log string",
+            "dmesg_tail": "oom string",
+            "suggested_actions": "restart",
+        }
+    )
+    assert summary.relevant_logs == []
+    assert summary.dmesg_tail == []
+    assert summary.suggested_actions == []

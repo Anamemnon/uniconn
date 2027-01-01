@@ -756,7 +756,7 @@ class TestWinRMFileOperationsAndDomainServices:
             if "Stop-Process" in ps_script:
                 alive_state["alive"] = False
                 return b"", b"", 0
-            if "(Get-Item '/tmp/s1.log').Length" in ps_script:
+            if "(Get-Item -LiteralPath '/tmp/s1.log').Length" in ps_script:
                 return b"12\r\n", b"", 0
             if "System.IO.StreamReader" in ps_script:
                 return b"hello winrm\n", b"", 0

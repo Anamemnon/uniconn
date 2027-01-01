@@ -738,3 +738,62 @@ async def test_diagnostic_bg_stream_session_sanitizes_dots_and_long_names(tmp_pa
     assert len(bg_sess.session_id) <= 128
 
 
+@pytest.mark.asyncio
+async def test_signal_guard_rollback_log_collector_windows_chunk_and_sync_wait_timeout() -> None:
+    """Проверки rollback SignalStopGuard, validate=True/-LiteralPath/max_chunk в LogCollector и timeout в sync."""
+    import base64
+    import signal
+    from unittest.mock import MagicMock, patch
+
+    from uniconn.background._log_collector import BackgroundLogCollector
+    from uniconn.background._signals import SignalStopGuard
+    from uniconn.sync._diagnostic import SyncDiagnosticSession
+
+    # 1. SignalStopGuard откатывает уже установленный SIGINT при ошибке установки SIGTERM
+    guard = SignalStopGuard(lambda _r: None)
+    fake_loop = MagicMock()
+    fake_loop.add_signal_handler.side_effect = [None, NotImplementedError("no SIGTERM")]
+    with patch("signal.signal", side_effect=[None, ValueError("not main"), None]) as mock_sig:
+        guard.install(loop=fake_loop)
+    assert guard._installed is False
+    assert guard._loop_signals == []
+    assert guard._previous_handlers == {}
+    fake_loop.remove_signal_handler.assert_called_once_with(signal.SIGINT)
+    assert mock_sig.call_count == 3
+    assert mock_sig.call_args_list[2].args[0] == int(signal.SIGINT)
+
+    # 2. BackgroundLogCollector: -LiteralPath, validate=True base64 и чанкинг > max_chunk_bytes на Windows
+    conn = MagicMock()
+    payload = b"hello-win-chunk"
+    seen_ps: list[str] = []
+
+    async def _win_run(cmd: str, **kwargs: object):
+        _ = kwargs
+        encoded = cmd.split("-EncodedCommand ", 1)[1].strip()
+        ps = base64.b64decode(encoded).decode("utf-16le")
+        seen_ps.append(ps)
+        if "Get-Item -LiteralPath" in ps:
+            return _ok_res("10000\n", cmd)
+        return _ok_res(base64.b64encode(payload).decode("ascii"), cmd)
+
+    conn.run = AsyncMock(side_effect=_win_run)
+    conn.transport_name = "winrm"
+    collector = BackgroundLogCollector(conn, binary_safe=False, max_chunk_bytes=4096)
+    sess = MagicMock()
+    sess.session_id = "s_win"
+    sess.backend_name = "windows_job"
+    sess.remote_log_path = "C:\\logs\\[app].log"
+
+    lines, new_off = await collector.read_chunk(sess)
+    assert lines == ["hello-win-chunk"]
+    assert new_off == len(payload)
+    assert any("ToBase64String" in p for p in seen_ps)
+    assert collector._consume_base64_chunk("s_bad", 0, "!!!not-base64!!!") == ([], 0)
+
+    # 3. SyncDiagnosticSession.wait_until_stopped отвергает bool/NaN/Inf
+    sds = SyncDiagnosticSession.__new__(SyncDiagnosticSession)
+    for bad_t in (True, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="timeout"):
+            sds.wait_until_stopped(timeout=bad_t)  # type: ignore[arg-type]
+
+

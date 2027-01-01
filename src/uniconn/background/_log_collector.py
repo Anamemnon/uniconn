@@ -139,7 +139,7 @@ class BackgroundLogCollector:
         if not b64_txt:
             return [], offset
         try:
-            raw_bytes = base64.b64decode(b64_txt)
+            raw_bytes = base64.b64decode(b64_txt, validate=True)
         except ValueError:
             return [], offset
         text = self._decode_chunk(session_id, raw_bytes)
@@ -179,7 +179,8 @@ class BackgroundLogCollector:
                 raw = await f.read(take)
             data = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
             return data, offset + len(data)
-        except Exception:
+        except Exception as exc:
+            self._logger.debug("SFTP chunk read failed for %s: %s", remote_path, exc)
             return None
 
     def _is_windows_session(self, session: BackgroundSession) -> bool:
@@ -194,7 +195,10 @@ class BackgroundLogCollector:
     ) -> tuple[list[str], int]:
         """Прочитать новую порцию лога на Windows через PowerShell."""
         ps_path = WindowsJobBackend._ps_quote(session.remote_log_path)
-        stat_cmd = f"if (Test-Path {ps_path}) {{ (Get-Item {ps_path}).Length }} else {{ exit 1 }}"
+        stat_cmd = (
+            f"if (Test-Path -LiteralPath {ps_path}) "
+            f"{{ (Get-Item -LiteralPath {ps_path}).Length }} else {{ exit 1 }}"
+        )
         stat_result = await self._run_cmd(WindowsJobBackend._wrap_ps(stat_cmd))
         if not stat_result.ok:
             return [], offset
@@ -208,7 +212,8 @@ class BackgroundLogCollector:
             return [], offset
 
         to_read = min(size - offset, self._max_chunk_bytes)
-        if self._binary_safe:
+        use_base64 = self._binary_safe or (size - offset) > self._max_chunk_bytes
+        if use_base64:
             body_ps = (
                 f"$buf = New-Object byte[] {to_read}; "
                 f"$r = $fs.Read($buf, 0, {to_read}); "
@@ -228,7 +233,7 @@ class BackgroundLogCollector:
         tail_result = await self._run_cmd(WindowsJobBackend._wrap_ps(read_cmd))
         if not tail_result.ok:
             return [], offset
-        if self._binary_safe:
+        if use_base64:
             return self._consume_base64_chunk(session.session_id, offset, tail_result.stdout)
         data = tail_result.stdout
         new_offset = offset + len(data.encode("utf-8"))
@@ -307,7 +312,8 @@ class BackgroundLogCollector:
             ps_path = WindowsJobBackend._ps_quote(session.remote_log_path)
             result = await self._connection.run(
                 WindowsJobBackend._wrap_ps(
-                    f"if (Test-Path {ps_path}) {{ Get-Content -Path {ps_path} -Raw }} else {{ exit 1 }}"
+                    f"if (Test-Path -LiteralPath {ps_path}) "
+                    f"{{ Get-Content -LiteralPath {ps_path} -Raw }} else {{ exit 1 }}"
                 )
             )
         else:

@@ -600,3 +600,13 @@ def test_inventory_loader_resolves_secrets_only_in_secret_fields(
     assert parsed[0]["options"]["banner"] == f"file://{secret_file}"
 
 
+def test_cached_inventory_provider_rejects_bool_and_non_finite_ttl() -> None:
+    """CachedInventoryProvider отклоняет bool, NaN, Inf и отрицательный ttl с ConfigurationError."""
+    from uniconn.config.inventory_providers import CachedInventoryProvider, StaticInventoryProvider
+
+    base = StaticInventoryProvider({"hosts": {}})
+    for bad_ttl in (True, False, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ConfigurationError, match="ttl"):
+            CachedInventoryProvider(base, ttl=bad_ttl)  # type: ignore[arg-type]
+
+

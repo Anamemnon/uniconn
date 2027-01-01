@@ -59,10 +59,17 @@ class TTPEngine:
     @staticmethod
     def _resolve_template(spec: str) -> str:
         """Прочитать содержимое файла шаблона, если передан путь, иначе вернуть строку как шаблон."""
-        if "\n" not in spec and "<group" not in spec and "{{" not in spec:
+        if "\n" not in spec and "\x00" not in spec and "<group" not in spec and "{{" not in spec and len(spec) < 4096:
             path = Path(spec)
-            if path.is_file():
-                return path.read_text(encoding="utf-8")
+            try:
+                is_file = path.is_file()
+            except (OSError, ValueError):
+                is_file = False
+            if is_file:
+                try:
+                    return path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise ParsingError(f"Failed to read TTP template {spec!r}: {exc}") from exc
             if spec.endswith(".ttp"):
                 raise ParserNotFoundError(f"TTP template file not found: {spec!r}")
         return spec

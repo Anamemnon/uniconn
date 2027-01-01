@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import inspect
+import re
 import sys
 import types
 from collections.abc import Sequence
@@ -74,6 +76,9 @@ class MCPFlowRegistry:
             )
         flow_obj.validate()
         t_name = tool_name or normalize_flow_tool_name(flow_obj.name)
+        old_tool_name = self._tool_name_by_flow.get(flow_obj.name)
+        if old_tool_name is not None and (old_tool_name != t_name or not flow_obj.expose_as_tool):
+            self._flows_by_tool.pop(old_tool_name, None)
         self._flows_by_name[flow_obj.name] = flow_obj
         if flow_obj.expose_as_tool:
             self._flows_by_tool[t_name] = flow_obj
@@ -125,7 +130,9 @@ class MCPFlowRegistry:
         resolved = file_path.expanduser().resolve()
         if not resolved.is_file():
             raise ConfigurationError(f"Flow Python file not found: {file_path}")
-        mod_name = f"_uniconn_mcp_flow_{resolved.stem}_{abs(hash(str(resolved))) & 0xFFFF:04x}"
+        digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
+        safe_stem = re.sub(r"[^A-Za-z0-9_]", "_", resolved.stem) or "flow"
+        mod_name = f"_uniconn_mcp_flow_{safe_stem}_{digest}"
         spec = importlib.util.spec_from_file_location(mod_name, str(resolved))
         if spec is None or spec.loader is None:
             raise ConfigurationError(f"Cannot load module specification from {resolved}")

@@ -86,10 +86,17 @@ class TextFSMEngine:
         """Вернуть текст шаблона TextFSM, если передана встроенная строка или путь к файлу."""
         if "Value " in spec and "Start" in spec:
             return spec
-        if "\n" not in spec:
+        if "\n" not in spec and "\x00" not in spec and len(spec) < 4096:
             path = Path(spec)
-            if path.is_file():
-                return path.read_text(encoding="utf-8")
+            try:
+                is_file = path.is_file()
+            except (OSError, ValueError):
+                is_file = False
+            if is_file:
+                try:
+                    return path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise ParsingError(f"Failed to read TextFSM template {spec!r}: {exc}") from exc
             if spec.endswith((".textfsm", ".fsm")):
                 raise ParserNotFoundError(f"TextFSM template file not found: {spec!r}")
         return None

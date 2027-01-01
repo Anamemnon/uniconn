@@ -199,16 +199,17 @@ class DiagnosticSummary:
             if isinstance(raw_pc, Mapping) and "port" in raw_pc
             else None
         )
+        raw_logs = payload.get("relevant_logs")
+        raw_dmesg = payload.get("dmesg_tail")
+        raw_actions = payload.get("suggested_actions")
         return cls(
             category=cat,
             root_cause_hint=str(payload.get("root_cause_hint") or ""),
             vitals=vitals,
-            relevant_logs=[str(x) for x in (payload.get("relevant_logs") or [])],
+            relevant_logs=[str(x) for x in raw_logs] if isinstance(raw_logs, list | tuple) else [],
             port_conflict=port_conflict,
-            dmesg_tail=[str(x) for x in (payload.get("dmesg_tail") or [])],
-            suggested_actions=[
-                str(x) for x in (payload.get("suggested_actions") or [])
-            ],
+            dmesg_tail=[str(x) for x in raw_dmesg] if isinstance(raw_dmesg, list | tuple) else [],
+            suggested_actions=[str(x) for x in raw_actions] if isinstance(raw_actions, list | tuple) else [],
             collection_duration_ms=float(payload.get("collection_duration_ms") or 0.0),
         )
 

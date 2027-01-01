@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -113,7 +114,15 @@ class SyncDiagnosticSession(SyncProxyMixin):
         raise_on_abort: bool = False,
     ) -> bool:
         """Ожидать сигнала остановки/отмены синхронно без ограничения портала 30s."""
-        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        if timeout is not None:
+            if isinstance(timeout, bool):
+                raise ValueError("timeout must be a finite number, not bool")
+            timeout_val = float(timeout)
+            if not math.isfinite(timeout_val):
+                raise ValueError(f"timeout must be finite, got {timeout!r}")
+            deadline: float | None = time.monotonic() + timeout_val
+        else:
+            deadline = None
         ev = self._async_session._sync_stop_event
         while not ev.is_set():
             if deadline is not None:

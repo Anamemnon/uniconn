@@ -619,7 +619,7 @@ class TestPatternTriggerAndTimelineAndWatchdog:
                 return make_result("8888\n", exit_code=0, command=cmd)
             if ".Length" in ps:
                 return make_result("6\n", exit_code=0, command=cmd)
-            if "StreamReader" in ps or ("Get-Content -Path" in ps and "-Raw" in ps):
+            if "StreamReader" in ps or ("Get-Content -LiteralPath" in ps and "-Raw" in ps):
                 return make_result("hello\n", exit_code=0, command=cmd)
             return make_result("", exit_code=0, command=cmd)
 

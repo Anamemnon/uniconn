@@ -49,6 +49,9 @@ class SignalStopGuard:
                     self._loop_signals.append(sig)
                     installed_any = True
                 except (NotImplementedError, RuntimeError, ValueError):
+                    for registered_sig in self._loop_signals:
+                        with contextlib.suppress(RuntimeError, ValueError, NotImplementedError):
+                            loop.remove_signal_handler(registered_sig)
                     self._loop_signals.clear()
                     installed_any = False
                     break
@@ -56,10 +59,14 @@ class SignalStopGuard:
         if not installed_any:
             try:
                 for sig in sigs:
-                    self._previous_handlers[int(sig)] = signal.getsignal(sig)
+                    prev = signal.getsignal(sig)
                     signal.signal(sig, self._handle_sync_signal)
+                    self._previous_handlers[int(sig)] = prev
                 installed_any = True
-            except ValueError:
+            except (ValueError, OSError):
+                for signum, prev in self._previous_handlers.items():
+                    with contextlib.suppress(ValueError, OSError):
+                        signal.signal(signum, prev)
                 self._previous_handlers.clear()
                 logger.debug("Signal handlers unavailable outside main thread")
 

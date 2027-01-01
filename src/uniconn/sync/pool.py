@@ -272,10 +272,13 @@ class SyncConnectionPool(SyncProxyMixin):
 
         async def _sync_or_awaitable_runner(conn: Connection) -> Any:
             sync_conn = SyncConnection(conn)
-            res = await asyncio.to_thread(func, sync_conn)
-            if inspect.isawaitable(res):
-                return await res
-            return res
+            try:
+                res = await asyncio.to_thread(func, sync_conn)
+                if inspect.isawaitable(res):
+                    return await res
+                return res
+            finally:
+                sync_conn._portal.close()
 
         return self._run_coro(
             self._async_pool.apply(

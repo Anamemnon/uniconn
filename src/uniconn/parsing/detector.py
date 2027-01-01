@@ -10,6 +10,7 @@ import shlex
 _ENV_ASSIGN_RE: re.Pattern[str] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 _SUDO_ARG_FLAGS: frozenset[str] = frozenset({"-u", "-g", "-p", "-r", "-t", "-C", "-h", "-U"})
+_MAX_TOKENIZE_DEPTH = 8
 
 _SIMPLE_BINARY_MAP: dict[str, str] = {
     "df": "df",
@@ -26,8 +27,10 @@ _SIMPLE_BINARY_MAP: dict[str, str] = {
 }
 
 
-def _tokenize_command(command: str) -> list[str]:
+def _tokenize_command(command: str, *, _depth: int = 0) -> list[str]:
     """Разбить команду на токены с распаковкой sudo, переменных окружения и sh -c."""
+    if _depth > _MAX_TOKENIZE_DEPTH:
+        return []
     cmd_str = command.strip()
     if not cmd_str:
         return []
@@ -69,7 +72,7 @@ def _tokenize_command(command: str) -> list[str]:
         if base in ("sh", "bash", "zsh", "dash", "ash", "ksh") and len(tokens) >= 3:
             for idx, tok in enumerate(tokens[1:], start=1):
                 if tok == "-c" and idx + 1 < len(tokens):
-                    return _tokenize_command(tokens[idx + 1])
+                    return _tokenize_command(tokens[idx + 1], _depth=_depth + 1)
                 if not tok.startswith("-"):
                     break
 
@@ -81,11 +84,15 @@ def _tokenize_command(command: str) -> list[str]:
 def _has_json_flag(tokens: list[str]) -> bool:
     """Проверить наличие флагов вывода в формате JSON в токенах команды."""
     for idx, tok in enumerate(tokens):
-        if tok in ("-j", "-json", "--json", "--format=json", "--output=json", "-o=json"):
+        if tok in ("-j", "-json", "--json"):
             return True
+        if tok.startswith(("--format=", "--output=", "-o=")):
+            val = tok.split("=", 1)[1].lower()
+            if val in ("json", "jsonl", "ndjson"):
+                return True
         if tok in ("-o", "--output", "--format") and idx + 1 < len(tokens):
             nxt = tokens[idx + 1].lower()
-            if nxt == "json" or nxt.startswith("json"):
+            if nxt in ("json", "jsonl", "ndjson"):
                 return True
     return False
 
@@ -135,11 +142,41 @@ def _detect_from_content(text: str) -> str | None:
     return None
 
 
+def _first_statement(command: str) -> str:
+    """Выделить первую команду цепочки (; / && / ||), не разрывая строки в кавычках."""
+    in_single = False
+    in_double = False
+    escaped = False
+    n = len(command)
+    i = 0
+    while i < n:
+        ch = command[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch == ";":
+                return command[:i].strip()
+            if ch in ("&", "|") and i + 1 < n and command[i + 1] == ch:
+                return command[:i].strip()
+        i += 1
+    return command.strip()
+
+
 def detect_parser_spec(command: str | None, text: str = "") -> str | None:
     """Автоматически определить каноническую спецификацию парсера по команде или выводу."""
     if command:
-        # Если команда содержит пайп, анализируем последний сегмент (например, '... | jq')
-        first_stmt = command.split(";")[0].split("&&")[0].strip()
+        # Анализируем первую команду цепочки (; / && / ||) вне кавычек
+        first_stmt = _first_statement(command)
         tokens = _tokenize_command(first_stmt)
 
         if tokens:

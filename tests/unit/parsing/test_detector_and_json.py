@@ -109,3 +109,39 @@ def test_registry_unknown_engine_and_undetectable_command() -> None:
 
     with pytest.raises(ParserNotFoundError, match="Could not auto-detect parser"):
         default_registry.parse("hello world", "auto", command="echo hello")
+
+
+def test_detector_jsonpath_nested_sh_and_custom_parser_errors() -> None:
+    """jsonpath не считается JSON, глубокий sh -c не падает RecursionError, а ошибки custom-парсера обёрнуты."""
+    from uniconn.parsing.engines.textfsm_engine import TextFSMEngine
+    from uniconn.parsing.engines.ttp_engine import TTPEngine
+    from uniconn.parsing.registry import ParsingRegistry
+
+    assert detect_parser_spec("kubectl get pods -o jsonpath") == "table"
+    assert detect_parser_spec("kubectl get pods -o json") == "json"
+    assert detect_parser_spec("kubectl get pods --output=jsonl") == "json"
+    assert detect_parser_spec("sh -c 'LANG=C df -h; echo done'") == "df"
+    assert detect_parser_spec("sh -c 'echo ok || df -h'") is None
+
+    import shlex
+
+    nested = "df -h"
+    for _ in range(10):
+        nested = f"sh -c {shlex.quote(nested)}"
+    assert detect_parser_spec(nested) is None
+
+    # Длинные/null-byte строки не бросают OSError/ValueError в Path.is_file()
+    assert TextFSMEngine._resolve_direct_template("x\x00bad") is None
+    assert TextFSMEngine._resolve_direct_template("a" * 5000) is None
+    assert TTPEngine._resolve_template("x\x00bad") == "x\x00bad"
+    assert TTPEngine._resolve_template("a" * 5000) == "a" * 5000
+
+    reg = ParsingRegistry()
+
+    def _boom(_text: str) -> object:
+        raise ValueError("parser exploded")
+
+    reg.register_parser("boom_parser", _boom)
+    with pytest.raises(ParsingError, match="parser exploded"):
+        reg.parse("data", "boom_parser")
+

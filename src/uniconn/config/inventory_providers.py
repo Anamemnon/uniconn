@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import math
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -63,10 +64,16 @@ class CachedInventoryProvider:
         """
         if not isinstance(provider, InventoryProvider):
             raise ConfigurationError("provider must implement InventoryProvider protocol (async load())")
-        if ttl < 0.0:
-            raise ConfigurationError("ttl must be >= 0.0")
+        if isinstance(ttl, bool):
+            raise ConfigurationError("ttl must be a finite number >= 0.0, not bool")
+        try:
+            ttl_val = float(ttl)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(f"ttl must be a finite number >= 0.0, got {ttl!r}") from exc
+        if not math.isfinite(ttl_val) or ttl_val < 0.0:
+            raise ConfigurationError("ttl must be >= 0.0 (and finite)")
         self._provider = provider
-        self._ttl = float(ttl)
+        self._ttl = ttl_val
         self._clock: Callable[[], float] = clock or time.monotonic
         self._locks_guard = threading.Lock()
         self._locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
